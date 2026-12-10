@@ -359,6 +359,7 @@ pub struct App {
     pub hits: Vec<Hit>,
     pub hot: Option<Act>,
     drag: Option<Drag>,
+    drag_temporary_focus: bool,
     /// CPU and memory percent for the top bar (when enabled)
     pub stats: Option<(u32, u32)>,
     cpu_prev: (u64, u64),
@@ -570,6 +571,7 @@ impl App {
             hits: Vec::new(),
             hot: None,
             drag: None,
+            drag_temporary_focus: false,
             stats: None,
             cpu_prev: (0, 0),
             seek_frac: None,
@@ -1243,7 +1245,7 @@ impl App {
             }
             T_LEAVE => {
                 self.kill_timer(T_LEAVE);
-                if self.can_auto_close() {
+                if self.can_auto_close() && !self.cursor_inside() {
                     self.set_expanded(false);
                 }
             }
@@ -1793,6 +1795,7 @@ impl App {
 
     pub fn on_lbutton_down(&mut self, px: i32, py: i32) {
         self.cancel_panel_tip();
+        self.kill_timer(T_LEAVE);
         self.mouse_down = true;
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         self.cursor_x = x;
@@ -1874,7 +1877,7 @@ impl App {
 
     pub fn on_capture_lost(&mut self) {
         let slider = self.drag.is_some();
-        let shelf_scroll = matches!(self.drag, Some(Drag::Scroll { pane: ScrollPane::Shelf, .. }));
+        let restore_focus = std::mem::take(&mut self.drag_temporary_focus);
         if matches!(self.drag, Some(Drag::MediaVolume { player: true, .. })) {
             self.native_volume = self.player_volume.volume();
         }
@@ -1888,7 +1891,7 @@ impl App {
         } else {
             false
         };
-        if slider && !shelf_scroll {
+        if restore_focus {
             self.release_panel_focus(true);
         }
         if slider || box_cancelled {
@@ -1930,6 +1933,7 @@ impl App {
         }
         self.apply_drag(x, y);
         let Some(d) = self.drag.take() else { return };
+        let restore_focus = std::mem::take(&mut self.drag_temporary_focus);
         match d {
             Drag::Seek { track_gen, .. } => {
                 if let Some(fraction) = self.seek_frac.take() {
@@ -1943,7 +1947,7 @@ impl App {
             Drag::MediaVolume { .. } | Drag::Scroll { .. } => {}
         }
         unsafe { let _ = ReleaseCapture(); }
-        if !matches!(d, Drag::Scroll { pane: ScrollPane::Shelf, .. }) {
+        if restore_focus {
             self.release_panel_focus(true);
         }
         self.render();
@@ -1985,6 +1989,8 @@ impl App {
     }
 
     fn start_drag(&mut self, d: Drag, x: f32) {
+        self.drag_temporary_focus = !self.is_entering()
+            && self.page != Page::Shelf && self.panel_prev_fg.is_none();
         if !self.is_entering() {
             self.focus_panel();
         }
@@ -2079,10 +2085,10 @@ impl App {
         }
         self.cancel_panel_tip();
         self.finish_entry(false, false);
+        // A tab change is inside the panel. Restoring the previous app here
+        // makes the foreground hook hide the panel when auto-hide is enabled.
+        self.drag_temporary_focus = false;
         self.cancel_pointer_drag();
-        if self.page == Page::Shelf {
-            self.release_panel_focus(true);
-        }
         self.prev_page = self.page;
         self.page = p;
         self.page_t = if self.expanded { 0.0 } else { 1.0 };
@@ -2584,7 +2590,7 @@ impl App {
             return;
         };
         self.ime.clear(self.hwnd);
-        self.make_activatable(false);
+        self.make_activatable(self.panel_prev_fg.is_some());
         let hotkey = self.hotkey_editor.take().is_some();
         let timer = std::mem::take(&mut self.entry_timer);
         let search = std::mem::take(&mut self.entry_search);
@@ -3551,9 +3557,12 @@ impl App {
     pub fn on_foreground(&mut self) {
         if self.shelf_picking { return; }
         self.update_call();
+        self.update_foreground_visibility(unsafe { GetForegroundWindow() });
+    }
+
+    fn update_foreground_visibility(&mut self, fgw: HWND) {
         // Never hide because of our own window (typing a task makes us the
         // foreground window), and never hide while a task is being typed.
-        let fgw = unsafe { GetForegroundWindow() };
         let ours = fgw == self.hwnd || self.pop.as_ref().map(|p| p.hwnd) == Some(fgw);
         self.smart_hit = self.overlaps_notch(fgw);
         let editing = self.entering.is_some() || self.pw.is_some();
@@ -3568,7 +3577,10 @@ impl App {
         };
         let fs_all = self.tucked || kind != 0;
         self.fs_peekable = !self.tucked && kind == 1;
-        if !self.fs_peekable && self.peek {
+        // A slider temporarily takes the foreground for mouse capture. Keep the
+        // edge reveal alive so returning focus after the drag leaves the panel open.
+        let keep_peek = self.fs_peekable || (ours && self.expanded);
+        if self.peek && !keep_peek {
             self.peek = false;
             self.kill_timer(T_PEEK);
         }
@@ -4210,6 +4222,34 @@ mod preview {
 
     #[test]
     #[ignore = "requires a Windows drawing surface and isolated APPDATA"]
+    fn shelf_tab_switch_keeps_focus_with_auto_hide_enabled() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut a = App::new(HWND::default(), 1.0).unwrap();
+        a.cfg.auto_hide = true;
+        a.page = Page::Shelf;
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.panel_prev_fg = Some(HWND::default());
+        assert_eq!(a.target_size(), (EXP_W, EXP_H));
+
+        for next in [Page::Apps, Page::Stats, Page::Clipboard, Page::Todo, Page::Shelf] {
+            a.do_act(Act::Tab(next), 0.0);
+            assert!(a.expanded);
+            assert!(!a.hidden);
+            assert_eq!(a.page, next);
+            assert!(a.panel_prev_fg.is_some());
+            assert_eq!(a.target_size(), (EXP_W, EXP_H));
+        }
+        a.do_act(Act::Tab(Page::Media), 0.0);
+        assert_eq!(a.target_size(), (EXP_W, EXP_H));
+        assert!(a.expanded && !a.hidden);
+        a.set_expanded(false);
+        assert!(a.panel_prev_fg.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a Windows drawing surface and isolated APPDATA"]
     fn media_seek_uses_the_displayed_track_and_release_point() {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
         let mut app = App::new(HWND::default(), 1.0).unwrap();
@@ -4246,6 +4286,44 @@ mod preview {
         assert!((fraction - 0.75).abs() < 0.005);
         assert_eq!(track_gen, 4);
         assert!((app.mstate.progress(sys::filetime_now()).0 - 75.0).abs() < 0.5);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows drawing surface and isolated APPDATA"]
+    fn media_drag_keeps_edge_open_panel_visible_after_returning_focus() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+        let previous_window = unsafe { GetDesktopWindow() };
+        app.cfg.auto_hide = true;
+        app.cfg.auto_close = false;
+        app.page = Page::Media;
+        app.expanded = true;
+        app.sw = Spring::new(EXP_W);
+        app.sh = Spring::new(EXP_H);
+        let rect = Rect::new(200.0, 153.0, 200.0, 20.0);
+
+        for drag in [
+            Drag::Seek { rect, track_gen: 0 },
+            Drag::MediaVolume { rect, player: false },
+        ] {
+            // The edge has revealed the panel while another app is foreground.
+            app.peek = true;
+            app.update_foreground_visibility(previous_window);
+            assert_eq!(app.fade_to, 1.0);
+            app.start_drag(drag, rect.cx());
+            assert!(app.drag_temporary_focus);
+            app.update_foreground_visibility(app.hwnd);
+            app.on_lbutton_up(rect.cx() as i32, rect.cy() as i32);
+            assert!(app.drag.is_none() && app.panel_prev_fg.is_none());
+            app.update_foreground_visibility(previous_window);
+            assert!(app.expanded && !app.hidden);
+            assert_eq!(app.fade_to, 1.0, "releasing the slider must not start hiding the panel");
+        }
+
+        app.set_expanded(false);
+        app.peek = false;
+        app.update_foreground_visibility(previous_window);
+        assert_eq!(app.fade_to, 0.0);
     }
 
     #[test]
