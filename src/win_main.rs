@@ -34,6 +34,9 @@ fn hi(lp: LPARAM) -> i32 {
 }
 
 fn main() -> Result<()> {
+    if chrome_volume::try_run()? {
+        return Ok(());
+    }
     // Release builds abort on panic, which would make the notch silently vanish.
     // Leave a note in %APPDATA%\\Notch\\crash.log so the cause can be found.
     std::panic::set_hook(Box::new(|info| {

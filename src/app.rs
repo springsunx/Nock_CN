@@ -1932,7 +1932,7 @@ impl App {
                 if player {
                     if let Some(volume) = self.native_volume {
                         self.native_volume = Some(volume.with_fraction(fraction));
-                        self.player_volume.set_volume(fraction);
+                        self.player_volume.set_volume(fraction, volume.chrome_token());
                     }
                 } else if let Some(audio) = &self.media_audio {
                     audio.set_volume(fraction);
@@ -2116,7 +2116,7 @@ impl App {
             Act::MediaMute => {
                 if let Some(volume) = self.native_volume.as_mut() {
                     volume.muted = !volume.muted;
-                    self.player_volume.set_mute(volume.muted);
+                    self.player_volume.set_mute(volume.muted, volume.chrome_token());
                 } else if let Some(audio) = &self.media_audio {
                     if let Some((_, muted)) = audio.state() {
                         audio.set_mute(!muted);

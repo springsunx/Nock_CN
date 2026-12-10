@@ -16,6 +16,8 @@ mod bar;
 #[cfg(windows)]
 mod buddy;
 #[cfg(windows)]
+mod chrome_volume;
+#[cfg(windows)]
 mod hotkey;
 #[cfg(windows)]
 mod ime;
