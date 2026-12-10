@@ -1666,7 +1666,7 @@ fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         let (glyph, color) = if t.done { ('\u{E73A}', C_BAT) } else { ('\u{E739}', T2) };
         g.icon(glyph, cb, &f.icon14, color.fade(ca));
         g.text(&t.text, Rect::new(row.x + 40.0, row.y, row.w - 115.0, row.h),
-            &f.small, (if t.done { T2 } else { T1 }).fade(ca), Align::Left);
+            &f.body, (if t.done { T2 } else { T1 }).fade(ca), Align::Left);
         if !t.done {
             g.icon('\u{E768}', fb, &f.icon14, (if hot(a, focus) { a.accent } else { T2 }).fade(ca));
         }
