@@ -17,11 +17,27 @@ const HOVER: Color = Color::white(0.17);
 /// How far the page area sits below the top of the open panel (the tab row is above it).
 pub const CONTENT_Y: f32 = 40.0;
 pub const SHELF_GRID: Rect = Rect::new(12.0, CONTENT_Y, EXP_W - 24.0, 185.0);
+const PANEL_BG: Color = Color(0.098, 0.094, 0.082, 1.0);
+const PANEL_SURFACE: Color = Color(0.137, 0.133, 0.118, 1.0);
+const PANEL_FIELD: Color = Color(0.17, 0.16, 0.14, 1.0);
+const PANEL_X: f32 = 19.0;
+const PANEL_W: f32 = EXP_W - 2.0 * PANEL_X;
+const PANEL_HEAD: Rect = Rect::new(PANEL_X, 8.0, PANEL_W, 35.0);
+const PANEL_FOOTER_Y: f32 = 280.0;
+const PANEL_BODY_Y: f32 = 52.0;
+const PANEL_BODY_END: f32 = PANEL_FOOTER_Y - 10.0;
 
 pub fn draw(a: &App, w: f32, h: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let t = a.t_expand();
-    let rad = a.col_rad() + (36.0 - a.col_rad()) * t;
+    let tall = match (a.prev_page.uses_tall_layout(), a.page.uses_tall_layout()) {
+        (true, true) => 1.0,
+        (false, true) => a.page_t,
+        (true, false) => 1.0 - a.page_t,
+        (false, false) => 0.0,
+    };
+    let expanded_radius = 36.0 - 10.0 * tall;
+    let rad = a.col_rad() + (expanded_radius - a.col_rad()) * t;
 
     // Body. It starts above the window so the top corners are clipped away and
     // the shape hangs flush from the top edge of the screen like a notch.
@@ -29,7 +45,7 @@ pub fn draw(a: &App, w: f32, h: f32, hits: &mut Vec<Hit>) {
     let beat = a.beat_factor();
     let inset = (a.squish * a.squish * 3.0).max(beat * 2.0);
     let body = Rect::new(inset, -rad, w - 2.0 * inset, h + rad - inset);
-    g.fill_rrect(body, rad, BLACK);
+    g.fill_rrect(body, rad, mix(BLACK, PANEL_BG, tall * t));
     g.stroke_rrect(
         Rect::new(body.x + 0.5, -rad, body.w - 1.0, body.h - 0.5),
         rad,
@@ -515,17 +531,20 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             }
         }
     };
-    if a.page_t < 1.0 {
+    let offset = if a.page_t < 1.0 {
         // cross-fade: the old page drifts up and fades out (not clickable), the new one rises in
         let k = 1.0 - (1.0 - a.page_t).powi(3);
         let mut gone = Vec::new();
         g.shifted(0.0, CONTENT_Y - 6.0 * k, || draw_page(a.prev_page, ca * (1.0 - k), &mut gone));
-        g.shifted(0.0, CONTENT_Y + 8.0 * (1.0 - k), || draw_page(a.page, ca * k, hits));
+        let offset = CONTENT_Y + 8.0 * (1.0 - k);
+        g.shifted(0.0, offset, || draw_page(a.page, ca * k, hits));
+        offset
     } else {
         g.shifted(0.0, CONTENT_Y, || draw_page(a.page, ca, hits));
-    }
+        CONTENT_Y
+    };
     for h in &mut hits[start..] {
-        h.r.y += CONTENT_Y;
+        h.r.y += offset;
     }
     if a.page == Page::Shelf {
         if let Some(bounds) = a.shelf_selection_box() {
@@ -779,6 +798,42 @@ fn page_stats(a: &App, ca: f32) {
     stat_tile(g, at(1.0, 1.0), '\u{E916}', "运行时长", &text, "", None, C_UP, ca);
 }
 
+struct PanelSearch<'a> {
+    activate: Act,
+    clear: Option<Act>,
+    value: &'a str,
+    placeholder: &'a str,
+    editing: bool,
+}
+
+fn draw_panel_search(a: &App, r: Rect, search: PanelSearch<'_>, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let background = if search.editing || hot(a, search.activate) { HOVER } else { PANEL_FIELD };
+    g.fill_rrect(r, 15.0, background.fade(ca));
+    g.icon('\u{E721}', Rect::new(r.x + 5.0, r.y, 24.0, r.h), &f.icon14, T2.fade(ca));
+    let clear = search.clear.filter(|_| !search.editing && !search.value.is_empty());
+    let right_pad = if clear.is_some() { 30.0 } else { 10.0 };
+    let field = Rect::new(r.x + 31.0, r.y, r.w - 31.0 - right_pad, r.h);
+    if search.editing {
+        g.edit_text(search.value, "", field, &f.small, T1.fade(ca));
+        return;
+    }
+    hits.push(Hit { r, act: search.activate });
+    let empty = search.value.is_empty();
+    g.text(if empty { search.placeholder } else { search.value }, field, &f.small,
+        (if empty { T3 } else { T1 }).fade(ca), Align::Left);
+    if let Some(act) = clear {
+        let rect = Rect::new(r.x + r.w - 27.0, r.y, 24.0, r.h);
+        hits.push(Hit { r: rect, act });
+        g.icon('\u{E711}', rect, &f.icon14, (if hot(a, act) { T1 } else { T2 }).fade(ca));
+    }
+}
+
+fn panel_footer(g: &Gfx, ca: f32) {
+    g.fill_rrect(Rect::new(PANEL_X, PANEL_BODY_END, PANEL_W, 1.0), 0.0, Color::white(0.14 * ca));
+}
+
 // ------------------------------------------------------------- clipboard ----
 
 fn page_clipboard(a: &App, ca: f32, hits: &mut Vec<Hit>) {
@@ -786,78 +841,50 @@ fn page_clipboard(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let f = &g.fonts;
     let view = a.clip_view();
 
-    let total = a.pins.len() + a.clips.len();
-    let head = if total == 0 {
-        "剪贴板".to_string()
-    } else {
-        format!("剪贴板 · {}", total)
-    };
-    g.text(&head, Rect::new(28.0, 12.0, 200.0, 24.0), &f.small, C_MEM.fade(ca), Align::Left);
+    draw_panel_search(a, Rect::new(PANEL_X, PANEL_HEAD.y, 420.0, PANEL_HEAD.h), PanelSearch {
+        activate: Act::ClipSearch,
+        clear: Some(Act::ClipSearchClear),
+        value: &a.clip_filter,
+        placeholder: "搜索剪贴板",
+        editing: a.page == Page::Clipboard && a.entry_search,
+    }, ca, hits);
+    let count = Rect::new(449.0, PANEL_HEAD.y, 128.0, PANEL_HEAD.h);
+    g.text(&format!("{} 项", view.len()), count, &f.small, T2.fade(ca), Align::Right);
+    panel_footer(g, ca);
     if !a.clips.is_empty() {
-        let r = Rect::new(EXP_W - 112.0, 12.0, 64.0, 24.0);
+        let r = Rect::new(537.0, PANEL_FOOTER_Y, 44.0, 30.0);
         hits.push(Hit { r, act: Act::ClipClear });
         if hot(a, Act::ClipClear) {
-            g.fill_rrect(r, 12.0, Color::white(0.10 * ca));
+            g.fill_rrect(r, 12.0, HOVER.fade(ca));
         }
-        g.text("清空", r, &f.small, C_PINK.fade(ca), Align::Center);
-    }
-    // search chip: click, type to filter, Enter keeps it, Esc clears it
-    let sr = Rect::new(EXP_W - 252.0, 12.0, 132.0, 24.0);
-    let typing = a.page == Page::Clipboard && a.entry_search;
-    if typing || !a.clip_filter.is_empty() {
-        g.fill_rrect(sr, 12.0, Color::white(0.14 * ca));
-        if typing {
-            let field = Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h);
-            g.edit_text(&a.clip_filter, "", field, &f.small, T1.fade(ca));
-        } else {
-            let field = Rect::new(sr.x + 10.0, sr.y, sr.w - 30.0, sr.h);
-            g.text(&a.clip_filter, field, &f.small, T1.fade(ca), Align::Left);
-            let x = Rect::new(sr.x + sr.w - 24.0, sr.y, 24.0, sr.h);
-            hits.push(Hit { r: sr, act: Act::ClipSearch });
-            hits.push(Hit { r: x, act: Act::ClipSearchClear });
-            g.icon('\u{E711}', x, &f.icon14, (if hot(a, Act::ClipSearchClear) { T1 } else { T2 }).fade(ca));
-        }
-    } else {
-        hits.push(Hit { r: sr, act: Act::ClipSearch });
-        if hot(a, Act::ClipSearch) {
-            g.fill_rrect(sr, 12.0, Color::white(0.10 * ca));
-        }
-        g.icon('\u{E721}', Rect::new(sr.x + 4.0, sr.y, 24.0, sr.h), &f.icon14, T3.fade(ca));
-        g.text("搜索", Rect::new(sr.x + 30.0, sr.y, sr.w - 34.0, sr.h), &f.small, T3.fade(ca), Align::Left);
+        g.text("清空", r, &f.small, (if hot(a, Act::ClipClear) { T1 } else { T2 }).fade(ca), Align::Center);
     }
 
     if view.is_empty() {
-        let (l1, l2) = if a.clip_filter.is_empty() {
-            ("复制的内容会显示在这里。", "点击条目即可粘贴，点击星标可将它固定。")
-        } else {
-            ("没有匹配项。", "在搜索框内按 Esc 清除筛选。")
-        };
-        g.text(l1, Rect::new(0.0, 80.0, EXP_W, 24.0), &f.body, T3.fade(ca), Align::Center);
-        g.text(l2, Rect::new(0.0, 104.0, EXP_W, 20.0), &f.small, T3.fade(ca * 0.8), Align::Center);
+        let text = if a.clip_filter.is_empty() { "复制的内容会显示在这里" } else { "没有匹配项" };
+        g.text(text, Rect::new(PANEL_X, 132.0, PANEL_W, 34.0), &f.body, T2.fade(ca), Align::Center);
         return;
     }
 
+    let max = view.len().saturating_sub(CLIP_ROWS);
+    let start = a.clip_scroll.min(max);
     for row in 0..CLIP_ROWS {
-        let idx = a.clip_scroll + row;
+        let idx = start + row;
         let Some((text, pinned)) = view.get(idx) else { break };
-        let r = Rect::new(24.0, 40.0 + row as f32 * 31.0, EXP_W - 48.0, 28.0);
+        let r = Rect::new(PANEL_X, 52.0 + row as f32 * 31.0, PANEL_W, 28.0);
         let act = Act::ClipItem(idx);
         hits.push(Hit { r, act });
         let pin = Rect::new(r.x + r.w - 32.0, r.y, 30.0, r.h);
         let pact = Act::ClipPin(idx);
         hits.push(Hit { r: pin, act: pact });
         let (kind, kc) = clip_kind(text);
-        if hot(a, act) || hot(a, pact) {
-            g.fill_rrect(r, 10.0, Color::white(0.12 * ca));
-        } else {
-            g.fill_rrect(r, 10.0, Color::white(0.04 * ca));
-        }
-        g.fill_rrect(r, 10.0, kc.fade(0.06 * ca));
-        // a round chip in the colour of the kind of thing copied
-        let chip = Rect::new(r.x + 6.0, r.y + 3.0, 22.0, 22.0);
-        g.fill_circle(chip.cx(), chip.cy(), 11.0, kc.fade(0.20 * ca));
+        let k = hot_k(a, act).max(hot_k(a, pact));
+        g.fill_rrect(r, 7.0, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
+        let chip = Rect::new(r.x + 8.0, r.y + 3.0, 22.0, 22.0);
+        g.fill_rrect(chip, 6.0, kc.fade(0.15 * ca));
         g.icon(kind, chip, &f.icon14, kc.fade(ca));
-        g.text(&preview(text), Rect::new(r.x + 38.0, r.y, r.w - 76.0, r.h), &f.body, T1.fade(ca), Align::Left);
+        g.text(&preview(text), Rect::new(r.x + 38.0, r.y, r.w - 76.0, r.h),
+            &f.small, T1.fade(ca), Align::Left);
         let (glyph, col) = if *pinned {
             ('\u{E735}', C_GOLD)
         } else if hot(a, pact) {
@@ -865,17 +892,13 @@ fn page_clipboard(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         } else {
             ('\u{E734}', T3)
         };
-        g.icon(glyph, pin, &f.icon14, col.fade(ca * if *pinned || hot(a, act) || hot(a, pact) { 1.0 } else { 0.6 }));
+        g.icon(glyph, pin, &f.icon14, col.fade(ca));
     }
 
-    // scroll bar: the thumb's size shows how much of the list is on screen, its place where you are
-    if view.len() > CLIP_ROWS {
-        let (top, h) = (40.0, CLIP_ROWS as f32 * 31.0 - 3.0);
-        let track = Rect::new(EXP_W - 17.0, top, 4.0, h);
-        g.fill_rrect(track, 2.0, Color::white(0.07 * ca));
-        let thumb_h = (h * CLIP_ROWS as f32 / view.len() as f32).max(18.0);
-        let frac = a.clip_scroll as f32 / (view.len() - CLIP_ROWS) as f32;
-        g.fill_rrect(Rect::new(track.x, top + (h - thumb_h) * frac.clamp(0.0, 1.0), 4.0, thumb_h), 2.0, C_MEM.fade(0.8 * ca));
+    let track = Rect::new(587.0, 52.0, 4.0, 214.0);
+    if let Some(thumb) = scroll_thumb(track, CLIP_ROWS, max, start) {
+        g.fill_rrect(track, 2.0, Color::white(0.10 * ca));
+        g.fill_rrect(thumb, 2.0, T3.fade(ca));
     }
 }
 
@@ -906,7 +929,7 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
     if a.apps_drop_hover {
-        let area = Rect::new(20.0, 2.0, EXP_W - 40.0, 202.0);
+        let area = Rect::new(PANEL_X, PANEL_HEAD.y, PANEL_W, PANEL_FOOTER_Y + 30.0 - PANEL_HEAD.y);
         g.fill_rrect(area, 18.0, a.accent.fade(0.14 * ca));
         g.stroke_rrect(area, 18.0, a.accent.fade(0.9 * ca), 2.0);
         g.text("松开鼠标即可固定应用", area, &f.body, T1.fade(ca), Align::Center);
@@ -922,11 +945,11 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
     let small = a.cfg.app_small_icons;
     let (columns, rows) = a.app_grid_shape();
-    let (tw, th, row_gap, icon_size) = if small { (64.0, 54.0, 5.0, 24.0) } else { (88.0, 84.0, 8.0, 36.0) };
-    let gap = (EXP_W - 56.0 - columns as f32 * tw) / (columns as f32 - 1.0);
+    let (tw, th, row_gap, icon_size) = if small { (64.0, 57.0, 9.0, 24.0) } else { (86.0, 80.0, 9.0, 34.0) };
+    let gap = (PANEL_W - columns as f32 * tw) / (columns as f32 - 1.0);
     let cell = |i: usize| {
         let (c, r) = (i % columns, i / columns);
-        Rect::new(28.0 + c as f32 * (tw + gap), 6.0 + r as f32 * (th + row_gap), tw, th)
+        Rect::new(PANEL_X + c as f32 * (tw + gap), PANEL_HEAD.y + r as f32 * (th + row_gap), tw, th)
     };
     let start = a.app_grid_start();
     let entries = a.apps.iter().skip(start).take(columns * rows);
@@ -941,7 +964,7 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         hits.push(Hit { r: x, act: xact });
         let over = hot(a, act) || hot(a, xact);
         let k = hot_k(a, act).max(hot_k(a, xact));
-        g.fill_rrect(rect, if small { 10.0 } else { 16.0 }, Color::white((0.05 + 0.07 * k) * ca));
+        g.fill_rrect(rect, if small { 10.0 } else { 13.0 }, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
         let icon_y = rect.y + if small { 5.0 } else { 10.0 };
         let ic = Rect::new(rect.cx() - icon_size * 0.5, icon_y, icon_size, icon_size);
         if crate::hotkey::Hotkey::is_target(&e.target) {
@@ -969,31 +992,32 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         }
     }
     if a.apps.is_empty() {
-        g.text("暂无固定应用", Rect::new(24.0, 65.0, EXP_W - 48.0, 44.0),
-            &f.body, T3.fade(ca), Align::Center);
+        g.text("暂无固定应用", Rect::new(PANEL_X, 132.0, PANEL_W, 34.0),
+            &f.body, T2.fade(ca), Align::Center);
     }
-    let track = Rect::new(EXP_W - 23.0, 8.0, 12.0, 170.0);
+    let track = Rect::new(583.0, PANEL_HEAD.y, 11.0, PANEL_BODY_END - PANEL_HEAD.y);
     if let Some(thumb) = a.apps_thumb(track) {
         draw_scrollbar(a, ca, hits, Act::AppGridScroll, track, thumb);
     }
-    draw_view_switch(a, ca, hits, Rect::new(28.0, 187.0, 124.0, 22.0),
+    panel_footer(g, ca);
+    draw_view_switch(a, ca, hits, Rect::new(PANEL_X, PANEL_FOOTER_Y, 124.0, 30.0),
         [(Act::AppSmallIcons(false), "大图标"), (Act::AppSmallIcons(true), "小图标")],
         Act::AppSmallIcons(small));
-    g.text("可拖入 EXE 或快捷方式", Rect::new(166.0, 188.0, 166.0, 20.0), &f.tiny, T3.fade(ca), Align::Left);
+    g.text("可拖入 EXE 或快捷方式", Rect::new(157.0, PANEL_FOOTER_Y, 166.0, 30.0), &f.tiny, T2.fade(ca), Align::Left);
     for (act, label, x) in [
-        (Act::AppAdd, "添加应用", EXP_W - 254.0),
-        (Act::AddHotkey, "添加快捷键", EXP_W - 138.0),
+        (Act::AppAdd, "添加应用", 351.0),
+        (Act::AddHotkey, "添加快捷键", 471.0),
     ] {
-        let button = Rect::new(x, 187.0, 110.0, 22.0);
+        let button = Rect::new(x, PANEL_FOOTER_Y, 110.0, 30.0);
         hits.push(Hit { r: button, act });
-        g.fill_rrect(button, 11.0, (if hot(a, act) { HOVER } else { SURF }).fade(ca));
+        g.fill_rrect(button, 12.0, (if hot(a, act) { HOVER } else { PANEL_FIELD }).fade(ca));
         g.text(label, button, &f.small, T1.fade(ca), Align::Center);
     }
 }
 
 fn draw_view_switch(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, options: [(Act, &str); 2], active: Act) {
     let g = &a.gfx;
-    g.fill_rrect(r, 11.0, SURF.fade(ca));
+    g.fill_rrect(r, 11.0, PANEL_FIELD.fade(ca));
     for (i, (act, label)) in options.into_iter().enumerate() {
         let half = r.w * 0.5;
         let button = Rect::new(r.x + half * i as f32, r.y, half, r.h);
@@ -1026,7 +1050,7 @@ fn draw_scrollbar(a: &App, ca: f32, hits: &mut Vec<Hit>, act: Act, track: Rect, 
 fn page_hotkey_editor(a: &App, form: &HotkeyEditor, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
-    g.fill_rrect(Rect::new(24.0, 8.0, EXP_W - 48.0, 187.0), 18.0, SURF.fade(ca));
+    g.fill_rrect(Rect::new(PANEL_X, PANEL_HEAD.y, PANEL_W, 151.0), 13.0, PANEL_SURFACE.fade(ca));
     g.text("添加快捷键", Rect::new(44.0, 20.0, 200.0, 28.0), &f.title, T1.fade(ca), Align::Left);
     for (i, (label, placeholder, field)) in [
         ("组合键", "例如 Ctrl+Alt+K", Rect::new(44.0, 76.0, 258.0, 38.0)),
@@ -1035,7 +1059,7 @@ fn page_hotkey_editor(a: &App, form: &HotkeyEditor, ca: f32, hits: &mut Vec<Hit>
         let active = a.page == Page::Apps && form.active == i;
         g.text(label, Rect::new(field.x, 54.0, field.w, 20.0), &f.small, T2.fade(ca), Align::Left);
         hits.push(Hit { r: field, act: Act::HotkeyField(i) });
-        g.fill_rrect(field, 10.0, Color::white(0.08 * ca));
+        g.fill_rrect(field, 10.0, PANEL_FIELD.fade(ca));
         if active {
             g.stroke_rrect(field, 10.0, a.accent.fade(0.85 * ca), 1.0);
         }
@@ -1057,15 +1081,16 @@ fn page_hotkey_editor(a: &App, form: &HotkeyEditor, ca: f32, hits: &mut Vec<Hit>
         None => ("保存后，点击图标发送快捷键。", T3),
     };
     g.text(message, Rect::new(44.0, 124.0, 512.0, 22.0), &f.small, color.fade(ca), Align::Left);
+    panel_footer(g, ca);
     for (act, label, x, primary) in [
-        (Act::CancelHotkey, "取消", 368.0, false),
-        (Act::SaveHotkey, "保存", 466.0, true),
+        (Act::CancelHotkey, "取消", 393.0, false),
+        (Act::SaveHotkey, "保存", 491.0, true),
     ] {
-        let button = Rect::new(x, 154.0, 90.0, 30.0);
+        let button = Rect::new(x, PANEL_FOOTER_Y, 90.0, 30.0);
         hits.push(Hit { r: button, act });
         let on = hot(a, act);
         let fill = if primary { a.accent.fade(if on { 1.0 } else { 0.9 }) }
-            else if on { HOVER } else { SURF };
+            else if on { HOVER } else { PANEL_FIELD };
         let color = if primary { BLACK } else { T1 };
         g.fill_rrect(button, 14.0, fill.fade(ca));
         g.text(label, button, &f.small, color.fade(ca), Align::Center);
@@ -1174,49 +1199,40 @@ fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
-    g.text("添加应用", Rect::new(28.0, 4.0, 160.0, 26.0), &f.body, T1.fade(ca), Align::Left);
-    // search chip (click, then type) and Done
-    let done = Rect::new(EXP_W - 24.0 - 76.0, 4.0, 76.0, 26.0);
+    g.text("添加应用", Rect::new(PANEL_X, PANEL_HEAD.y, 84.0, PANEL_HEAD.h), &f.body, T1.fade(ca), Align::Left);
+    panel_footer(g, ca);
+    let done = Rect::new(491.0, PANEL_FOOTER_Y, 90.0, 30.0);
     hits.push(Hit { r: done, act: Act::AppDone });
-    g.fill_rrect(done, 13.0, (if hot(a, Act::AppDone) { Color::white(1.0) } else { Color::white(0.92) }).fade(ca));
-    g.text("完成", done, &f.small, Color(0.0, 0.0, 0.0, ca), Align::Center);
-    let sr = Rect::new(done.x - 12.0 - 210.0, 4.0, 210.0, 26.0);
-    let typing = a.page == Page::Apps && a.entry_search;
-    if typing || !a.app_filter.is_empty() {
-        g.fill_rrect(sr, 13.0, Color::white(0.14 * ca));
-        let field = Rect::new(sr.x + 12.0, sr.y, sr.w - 22.0, sr.h);
-        if typing {
-            g.edit_text(&a.app_filter, "", field, &f.small, T1.fade(ca));
-        } else {
-            g.text(&a.app_filter, field, &f.small, T1.fade(ca), Align::Left);
-        }
-    } else {
-        g.fill_rrect(sr, 13.0, Color::white((if hot(a, Act::AppSearch) { 0.12 } else { 0.07 }) * ca));
-        g.icon('\u{E721}', Rect::new(sr.x + 6.0, sr.y, 24.0, sr.h), &f.icon14, T3.fade(ca));
-        g.text("搜索应用", Rect::new(sr.x + 34.0, sr.y, sr.w - 40.0, sr.h), &f.small, T3.fade(ca), Align::Left);
-    }
-    hits.push(Hit { r: sr, act: Act::AppSearch });
-    let rf = Rect::new(sr.x - 36.0, 4.0, 26.0, 26.0);
+    g.fill_rrect(done, 13.0, a.accent.fade(if hot(a, Act::AppDone) { ca } else { 0.9 * ca }));
+    g.text("完成", done, &f.small, BLACK.fade(ca), Align::Center);
+    draw_panel_search(a, Rect::new(180.0, PANEL_HEAD.y, 356.0, PANEL_HEAD.h), PanelSearch {
+        activate: Act::AppSearch,
+        clear: None,
+        value: &a.app_filter,
+        placeholder: "搜索应用",
+        editing: a.page == Page::Apps && a.entry_search,
+    }, ca, hits);
+    let rf = Rect::new(546.0, PANEL_HEAD.y, 35.0, PANEL_HEAD.h);
     hits.push(Hit { r: rf, act: Act::AppRefresh });
-    g.fill_rrect(rf, 13.0, Color::white((if hot(a, Act::AppRefresh) { 0.14 } else { 0.07 }) * ca));
+    g.fill_rrect(rf, 13.0, (if hot(a, Act::AppRefresh) { HOVER } else { PANEL_FIELD }).fade(ca));
     let deg = if a.app_loading { a.spin_t * 360.0 } else { 0.0 };
     g.rotated(rf.cx(), rf.cy(), deg, || g.icon('\u{E72C}', rf, &f.icon14, (if a.app_loading { a.accent } else { T2 }).fade(ca)));
     if a.app_loading && a.app_list.is_some() {
-        g.text("正在刷新…", Rect::new(130.0, 4.0, 100.0, 26.0), &f.tiny, T3.fade(ca), Align::Left);
+        g.text("正在刷新…", Rect::new(96.0, PANEL_HEAD.y, 78.0, PANEL_HEAD.h), &f.tiny, T2.fade(ca), Align::Left);
     }
 
-    let list = Rect::new(24.0, 40.0, EXP_W - 48.0, PICK_ROWS as f32 * 32.0);
+    let list = Rect::new(PANEL_X, PANEL_BODY_Y, PANEL_W, PANEL_BODY_END - PANEL_BODY_Y);
     let Some(_) = &a.app_list else {
         // still asking Windows for the list; after 15 s offer to try again
         if a.app_load_t0.is_some_and(|t| t.elapsed().as_secs() >= 15) {
-            g.text("Windows 获取应用列表的时间比平时长。", Rect::new(0.0, 84.0, EXP_W, 24.0), &f.body, T2.fade(ca), Align::Center);
-            let r = Rect::new(EXP_W / 2.0 - 60.0, 120.0, 120.0, 32.0);
+            g.text("Windows 获取应用列表的时间比平时长。", Rect::new(0.0, 120.0, EXP_W, 24.0), &f.body, T2.fade(ca), Align::Center);
+            let r = Rect::new(EXP_W / 2.0 - 60.0, 156.0, 120.0, 32.0);
             hits.push(Hit { r, act: Act::AppRetry });
-            g.fill_rrect(r, 16.0, Color::white((if hot(a, Act::AppRetry) { 1.0 } else { 0.92 }) * ca));
-            g.text("重试", r, &f.small, Color(0.0, 0.0, 0.0, ca), Align::Center);
+            g.fill_rrect(r, 13.0, (if hot(a, Act::AppRetry) { HOVER } else { PANEL_FIELD }).fade(ca));
+            g.text("重试", r, &f.small, T1.fade(ca), Align::Center);
         } else {
-            spinner(g, EXP_W / 2.0, 100.0, 16.0, a.spin_t, a.accent, ca);
-            g.text("正在查找应用…", Rect::new(0.0, 126.0, EXP_W, 22.0), &f.small, T2.fade(ca), Align::Center);
+            spinner(g, EXP_W / 2.0, 124.0, 16.0, a.spin_t, a.accent, ca);
+            g.text("正在查找应用…", Rect::new(0.0, 150.0, EXP_W, 22.0), &f.small, T2.fade(ca), Align::Center);
         }
         return;
     };
@@ -1224,9 +1240,9 @@ fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     if view.is_empty() {
         g.text(
             if a.app_filter.is_empty() { "未找到应用" } else { "没有匹配的应用" },
-            Rect::new(0.0, 90.0, EXP_W, 24.0),
+            Rect::new(PANEL_X, 132.0, PANEL_W, 34.0),
             &f.body,
-            T3.fade(ca),
+            T2.fade(ca),
             Align::Center,
         );
         return;
@@ -1234,7 +1250,7 @@ fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     for row in 0..PICK_ROWS {
         let idx = a.app_scroll + row;
         let Some((name, id)) = view.get(idx) else { break };
-        let r = Rect::new(list.x, list.y + row as f32 * 32.0, list.w - 10.0, 28.0);
+        let r = Rect::new(list.x, list.y + row as f32 * 31.0, list.w, 28.0);
         let target = format!("shell:AppsFolder\\{id}");
         let pinned = a.apps.iter().any(|p| p.target == target);
         let act = Act::AppPick(idx);
@@ -1242,7 +1258,7 @@ fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             hits.push(Hit { r, act });
         }
         let on = hot(a, act) && !pinned;
-        g.fill_rrect(r, 10.0, Color::white((if on { 0.12 } else if row % 2 == 0 { 0.05 } else { 0.0 }) * ca));
+        g.fill_rrect(r, 9.0, mix(PANEL_SURFACE, HOVER, 0.5 * hot_k(a, act)).fade(ca));
         let ic = Rect::new(r.x + 10.0, r.y + 3.0, 22.0, 22.0);
         match a.picker_icons.iter().find(|(k, _)| k == id).and_then(|(_, b)| b.as_ref()) {
             Some(bmp) => g.draw_bitmap(bmp, ic, 0.0, ca),
@@ -1256,7 +1272,7 @@ fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         let (label, col) = if pinned { ("\u{2713} 已固定", T3) } else if on { ("固定到面板", a.accent) } else { ("", T3) };
         g.text(label, Rect::new(r.x + r.w - 130.0, r.y, 120.0, r.h), &f.small, col.fade(ca), Align::Right);
     }
-    let track = Rect::new(list.x + list.w - 8.0, list.y, 12.0, list.h - 4.0);
+    let track = Rect::new(583.0, list.y, 11.0, list.h);
     if let Some(thumb) = scroll_thumb(track, PICK_ROWS, view.len().saturating_sub(PICK_ROWS), a.app_scroll) {
         draw_scrollbar(a, ca, hits, Act::AppPickerScroll, track, thumb);
     }
@@ -1382,95 +1398,56 @@ fn page_today(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
-    let tx = 28.0;
-    let tw = EXP_W - 2.0 * tx;
-    let card = Rect::new(14.0, 2.0, EXP_W - 28.0, 198.0);
-    g.fill_rrect(card, 20.0, Color::white(0.05 * ca));
-    g.fill_rrect(card, 20.0, C_BAT.fade(0.07 * ca));
     let done = a.todos.iter().filter(|t| t.done).count();
-    g.text(
-        &format!("已完成 {done} / {}", a.todos.len()),
-        Rect::new(tx + 4.0, 10.0, 220.0, 22.0),
-        &f.small,
-        C_BAT.fade(ca),
-        Align::Left,
-    );
+    let count = Rect::new(400.0, PANEL_HEAD.y, 177.0, PANEL_HEAD.h);
+    g.text("待办事项", PANEL_HEAD, &f.body, T1.fade(ca), Align::Left);
+    g.text(&format!("已完成 {done} / {}", a.todos.len()), count, &f.small, T2.fade(ca), Align::Right);
+
     let entering = a.page == Page::Todo && a.entering.is_some();
+    panel_footer(g, ca);
     if !entering && a.todos.len() < MAX_TODO {
-        let r = Rect::new(tx + tw - 100.0, 9.0, 100.0, 24.0);
-        hits.push(Hit { r, act: Act::TodoAdd });
-        let fill = if hot(a, Act::TodoAdd) { HOVER } else { SURF };
-        g.fill_rrect(r, 12.0, fill.fade(ca));
-        g.icon('\u{E710}', Rect::new(r.x + 6.0, r.y, 22.0, r.h), &f.icon14, C_BAT.fade(ca));
-        g.text("添加任务", Rect::new(r.x + 28.0, r.y, 64.0, r.h), &f.small, T1.fade(ca), Align::Center);
+        let add = Rect::new(479.0, PANEL_FOOTER_Y, 102.0, 30.0);
+        hits.push(Hit { r: add, act: Act::TodoAdd });
+        if hot(a, Act::TodoAdd) { g.fill_rrect(add, 12.0, HOVER.fade(ca)); }
+        g.icon('\u{E710}', Rect::new(add.x + 6.0, add.y, 22.0, add.h), &f.icon14, a.accent.fade(ca));
+        g.text("添加待办", Rect::new(add.x + 28.0, add.y, add.w - 30.0, add.h), &f.small, T1.fade(ca), Align::Left);
     }
     if a.todos.is_empty() && !entering {
-        g.text("暂无待办事项", Rect::new(tx, 76.0, tw, 48.0), &f.body, T3.fade(ca), Align::Center);
+        g.text("暂无待办事项", Rect::new(PANEL_X, 132.0, PANEL_W, 34.0), &f.body, T2.fade(ca), Align::Center);
     }
+
     for (i, t) in a.todos.iter().enumerate() {
-        let y = 38.0 + i as f32 * 28.0;
-        let row = Rect::new(tx, y, tw, 26.0);
-        let cb = Rect::new(tx, y, 26.0, 26.0);
-        let del = Rect::new(tx + tw - 24.0, y, 24.0, 26.0);
-        let fb = Rect::new(tx + tw - 50.0, y, 24.0, 26.0);
+        let row = Rect::new(PANEL_X, 52.0 + i as f32 * 43.0, PANEL_W, 37.0);
+        let cb = Rect::new(row.x + 4.0, row.y, 32.0, row.h);
+        let del = Rect::new(row.x + row.w - 34.0, row.y, 30.0, row.h);
+        let fb = Rect::new(del.x - 34.0, row.y, 30.0, row.h);
+        let toggle = Act::TodoToggle(i);
+        let remove = Act::TodoDel(i);
+        let focus = Act::TodoFocus(i);
+        hits.push(Hit { r: cb, act: toggle });
+        hits.push(Hit { r: del, act: remove });
         if !t.done {
-            hits.push(Hit { r: fb, act: Act::TodoFocus(i) });
+            hits.push(Hit { r: fb, act: focus });
         }
-        hits.push(Hit {
-            r: cb,
-            act: Act::TodoToggle(i),
-        });
-        hits.push(Hit {
-            r: del,
-            act: Act::TodoDel(i),
-        });
-        let over = hot(a, Act::TodoToggle(i)) || hot(a, Act::TodoDel(i)) || hot(a, Act::TodoFocus(i));
-        if over {
-            g.fill_rrect(row, 9.0, Color::white(0.07 * ca));
-        }
-        let glyph = if t.done { '\u{E73A}' } else { '\u{E739}' };
-        let gc = if t.done { C_BAT } else { T2 };
-        g.icon(glyph, cb, &f.icon14, gc.fade(ca));
-        g.text(
-            &t.text,
-            Rect::new(tx + 30.0, y, tw - 86.0, 26.0),
-            &f.small,
-            (if t.done { T3 } else { T1 }).fade(ca),
-            Align::Left,
-        );
+        let k = hot_k(a, toggle).max(hot_k(a, remove)).max(hot_k(a, focus));
+        g.fill_rrect(row, 10.0, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
+        let (glyph, color) = if t.done { ('\u{E73A}', C_BAT) } else { ('\u{E739}', T2) };
+        g.icon(glyph, cb, &f.icon14, color.fade(ca));
+        g.text(&t.text, Rect::new(row.x + 40.0, row.y, row.w - 115.0, row.h),
+            &f.small, (if t.done { T2 } else { T1 }).fade(ca), Align::Left);
         if !t.done {
-            g.icon(
-                '\u{E768}',
-                fb,
-                &f.icon14,
-                (if hot(a, Act::TodoFocus(i)) { a.accent } else { T3 }).fade(ca),
-            );
+            g.icon('\u{E768}', fb, &f.icon14, (if hot(a, focus) { a.accent } else { T2 }).fade(ca));
         }
-        g.icon(
-            '\u{E711}',
-            del,
-            &f.icon14,
-            (if hot(a, Act::TodoDel(i)) { T1 } else { T3 }).fade(ca),
-        );
+        g.icon('\u{E711}', del, &f.icon14, (if hot(a, remove) { T1 } else { T3 }).fade(ca));
     }
-    let y = 38.0 + a.todos.len() as f32 * 28.0;
     if let (Some(buf), true) = (&a.entering, entering) {
-        let r = Rect::new(tx, y, tw, 26.0);
-        g.fill_rrect(r, 9.0, Color::white(0.14 * ca));
-        g.edit_text(
-            &String::from_utf16_lossy(buf),
-            "",
-            Rect::new(r.x + 10.0, r.y, r.w - 16.0, r.h),
-            &f.small,
-            T1.fade(ca),
-        );
-        g.text(
-            "回车添加 · Esc 取消",
-            Rect::new(tx, y + 28.0, tw, 18.0),
-            &f.tiny,
-            T3.fade(ca),
-            Align::Left,
-        );
+        let y = 52.0 + a.todos.len().min(MAX_TODO - 1) as f32 * 43.0;
+        let r = Rect::new(PANEL_X, y, PANEL_W, 37.0);
+        g.fill_rrect(r, 10.0, PANEL_FIELD.fade(ca));
+        g.edit_text(&String::from_utf16_lossy(buf), "",
+            Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h), &f.small, T1.fade(ca));
+        g.text("回车添加 · Esc 取消", Rect::new(PANEL_X, PANEL_FOOTER_Y, PANEL_W, 30.0),
+            &f.tiny, T2.fade(ca), Align::Left);
     }
 }
 

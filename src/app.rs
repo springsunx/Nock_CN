@@ -26,6 +26,7 @@ use crate::sys;
 
 pub const EXP_W: f32 = 600.0;
 pub const EXP_H: f32 = 250.0;
+pub const TALL_EXP_H: f32 = 366.0;
 pub const COL_H: f32 = 34.0;
 pub const AUTO_HIDE_SPACE: f32 = 34.0;
 pub const COL_IDLE_W: f32 = 176.0 + AUTO_HIDE_SPACE;
@@ -35,7 +36,7 @@ pub const MARGIN: f32 = 24.0; // room for spring overshoot
 pub const MAX_TODO: usize = 5;
 
 /// Rows the app picker shows at once.
-pub const PICK_ROWS: usize = 5;
+pub const PICK_ROWS: usize = 7;
 
 /// Settings pages the Controls tab links to (display, sound, network, power, all settings).
 pub const SETTINGS_PAGES: [&str; 5] = [
@@ -45,7 +46,7 @@ pub const SETTINGS_PAGES: [&str; 5] = [
     "ms-settings:powersleep",
     "ms-settings:",
 ];
-pub const CLIP_ROWS: usize = 5;
+pub const CLIP_ROWS: usize = 7;
 
 /// Posted once per display refresh while something animates (see `pump`).
 pub const WM_FRAME: u32 = 0x8000 + 12; // WM_APP + 12
@@ -155,6 +156,14 @@ pub const PAGES: [Page; 10] = [
 impl Page {
     pub fn visible(self, hidden_tabs: u16) -> bool {
         hidden_tabs & (1 << self as u16) == 0
+    }
+
+    pub fn expanded_height(self) -> f32 {
+        if self.uses_tall_layout() { TALL_EXP_H } else { EXP_H }
+    }
+
+    pub fn uses_tall_layout(self) -> bool {
+        matches!(self, Self::Todo | Self::Clipboard | Self::Apps)
     }
 }
 
@@ -529,7 +538,7 @@ pub const DEFAULT_ACCENT: Color = Color(0.40, 0.62, 1.0, 1.0);
 impl App {
     pub fn new(hwnd: HWND, scale: f32) -> Result<App> {
         let max_w = ((EXP_W + MARGIN) * scale).ceil() as i32 + 2;
-        let max_h = ((EXP_H + MARGIN) * scale).ceil() as i32 + 2;
+        let max_h = ((TALL_EXP_H + MARGIN) * scale).ceil() as i32 + 2;
         let gfx = Gfx::new(max_w, max_h, scale)?;
         let cfg = store::load_config();
         let page = PAGES.into_iter().find(|p| p.visible(cfg.hidden_tabs)).unwrap_or(Page::Media);
@@ -728,7 +737,7 @@ impl App {
     /// Rebuild all GPU-side resources (new DPI).
     pub fn rebuild_gfx(&mut self, scale: f32) {
         let max_w = ((EXP_W + MARGIN) * scale).ceil() as i32 + 2;
-        let max_h = ((EXP_H + MARGIN) * scale).ceil() as i32 + 2;
+        let max_h = ((TALL_EXP_H + MARGIN) * scale).ceil() as i32 + 2;
         if let Ok(g) = Gfx::new(max_w, max_h, scale) {
             self.gfx = g;
             self.scale = scale;
@@ -818,7 +827,7 @@ impl App {
 
     fn target_size(&self) -> (f32, f32) {
         if self.expanded {
-            (EXP_W, EXP_H)
+            (EXP_W, self.page.expanded_height())
         } else if self.alerting() {
             // a meeting hint grows to fit its text
             let w = if self.alert_msg == "Meeting" {
@@ -985,7 +994,8 @@ impl App {
         }
     }
 
-    /// 0 = collapsed pill, 1 = fully expanded.
+    /// The shared panel chrome finishes opening at the compact height.
+    /// Tall pages can continue growing without fading the tabs again.
     pub fn t_expand(&self) -> f32 {
         ((self.sh.x - self.col_h()) / (EXP_H - self.col_h())).clamp(0.0, 1.0)
     }
@@ -1077,7 +1087,7 @@ impl App {
             return;
         }
         let w = self.sw.x.clamp(60.0, EXP_W + MARGIN);
-        let h = self.sh.x.clamp(20.0, EXP_H + MARGIN);
+        let h = self.sh.x.clamp(20.0, TALL_EXP_H + MARGIN);
         // The hover squash grows the pill a few points past its resting size, so the
         // window gets a little spare room (sides and bottom) while it plays.
         let squash = !self.expanded && self.jiggle > 0.0;
@@ -2798,7 +2808,7 @@ impl App {
     }
 
     pub fn app_grid_shape(&self) -> (usize, usize) {
-        if self.cfg.app_small_icons { (8, 3) } else { (6, 2) }
+        if self.cfg.app_small_icons { (8, 4) } else { (6, 3) }
     }
 
     pub fn app_grid_start(&self) -> usize {
@@ -3867,11 +3877,12 @@ mod preview {
         a.page = Page::Apps;
         a.expanded = true;
         a.sw = Spring::new(EXP_W);
-        a.sh = Spring::new(EXP_H);
+        a.sh = Spring::new(a.page.expanded_height());
         a.render();
         assert!(a.rect_of(Act::Launch(last)).is_some());
         let add = a.rect_of(Act::AppAdd).unwrap();
         let hotkey = a.rect_of(Act::AddHotkey).unwrap();
+        assert!(add.y + add.h < TALL_EXP_H && hotkey.y + hotkey.h < TALL_EXP_H);
         for _ in 0..a.max_app_grid_row() {
             a.on_wheel(120, 170);
         }
@@ -3902,14 +3913,14 @@ mod preview {
         assert!(a.rect_of(Act::AppGridScroll).is_some());
 
         a.on_wheel(120 * a.max_app_grid_row() as i32, 170);
-        assert!(a.rect_of(Act::Launch(23)).is_some());
-        assert!(a.rect_of(Act::Launch(24)).is_none());
+        assert!(a.rect_of(Act::Launch(31)).is_some_and(|tile| tile.y + tile.h < add.y));
+        assert!(a.rect_of(Act::Launch(32)).is_none());
         let large = a.rect_of(Act::AppSmallIcons(false)).unwrap();
         a.on_lbutton_down(large.cx() as i32, large.cy() as i32);
         a.on_lbutton_up(large.cx() as i32, large.cy() as i32);
         assert!(!store::load_config().app_small_icons);
-        assert!(a.rect_of(Act::Launch(11)).is_some());
-        assert!(a.rect_of(Act::Launch(12)).is_none());
+        assert!(a.rect_of(Act::Launch(17)).is_some_and(|tile| tile.y + tile.h < add.y));
+        assert!(a.rect_of(Act::Launch(18)).is_none());
 
         a.picking = true;
         a.app_list = Some((0..21).map(|i| (format!("示例应用 {i}"), format!("sample.{i}"))).collect());
@@ -3937,9 +3948,9 @@ mod preview {
         let mut a = App::new(HWND::default(), 1.5).unwrap();
         a.expanded = true;
         a.sw = Spring::new(EXP_W);
-        a.sh = Spring::new(EXP_H);
         a.entering = Some("中文".encode_utf16().collect());
         a.page = Page::Todo;
+        a.sh = Spring::new(a.page.expanded_height());
         a.render();
         let first = a.gfx.caret_rect().unwrap();
         a.entering = Some("中文输入".encode_utf16().collect());
@@ -3948,6 +3959,7 @@ mod preview {
         assert!(first.y > crate::ui::CONTENT_Y);
 
         a.page = Page::Today;
+        a.sh = Spring::new(a.page.expanded_height());
         a.entry_timer = true;
         a.entering = Some("25".encode_utf16().collect());
         a.render();
@@ -3955,6 +3967,7 @@ mod preview {
         a.entry_timer = false;
         a.entry_search = true;
         a.page = Page::Clipboard;
+        a.sh = Spring::new(a.page.expanded_height());
         a.clip_filter = "中文".into();
         a.render();
         let clip = a.gfx.caret_rect().unwrap();
@@ -3967,7 +3980,7 @@ mod preview {
         a.picking = true;
         a.app_filter = "中文".into();
         a.render();
-        assert!(a.gfx.caret_rect().unwrap().x > 286.0);
+        assert!(a.gfx.caret_rect().unwrap().x > 210.0);
         a.picking = false;
         a.entry_search = false;
         a.hotkey_editor = Some(HotkeyEditor::default());
@@ -4002,7 +4015,7 @@ mod preview {
         a.page = Page::Apps;
         a.expanded = true;
         a.sw = Spring::new(EXP_W);
-        a.sh = Spring::new(EXP_H);
+        a.sh = Spring::new(a.page.expanded_height());
         a.render();
         let add = a.rect_of(Act::AddHotkey).unwrap();
         a.on_lbutton_down(add.cx().round() as i32, add.cy().round() as i32);
@@ -4066,7 +4079,7 @@ mod preview {
 
         app.set_expanded(true);
         app.sw = Spring::new(EXP_W);
-        app.sh = Spring::new(EXP_H);
+        app.sh = Spring::new(app.page.expanded_height());
         app.render();
         let focus = app.rect_of(Act::TodoFocus(0)).unwrap();
         assert!(app.rect_of(Act::TimerToggle).is_none());
@@ -4239,7 +4252,7 @@ mod preview {
             assert!(!a.hidden);
             assert_eq!(a.page, next);
             assert!(a.panel_prev_fg.is_some());
-            assert_eq!(a.target_size(), (EXP_W, EXP_H));
+            assert_eq!(a.target_size(), (EXP_W, next.expanded_height()));
         }
         a.do_act(Act::Tab(Page::Media), 0.0);
         assert_eq!(a.target_size(), (EXP_W, EXP_H));
@@ -4413,11 +4426,12 @@ mod preview {
         a.sw = Spring::new(EXP_W);
         a.sh = Spring::new(EXP_H);
         a.todos = vec![
-            Todo { done: false, text: "Review the pull request".into() },
-            Todo { done: true, text: "Buy groceries".into() },
-            Todo { done: false, text: "Call the dentist".into() },
+            Todo { done: false, text: "整理项目资料".into() },
+            Todo { done: true, text: "发送会议纪要".into() },
+            Todo { done: false, text: "复核本周计划".into() },
+            Todo { done: false, text: "备份工作文件".into() },
         ];
-        a.clips = vec!["https://example.com/some/long/link/to/read/later".into(), "Meeting at 11:00 in room 4".into(), "cargo build --release".into()];
+        a.clips = vec!["https://example.com/docs".into(), "上午 11 点在 4 号会议室开会".into(), "cargo build --release".into()];
         a.pins = vec!["hello@example.com".into()];
         a.mstate.has_session = true;
         a.mstate.title = "lofi beats to study and relax".into();
@@ -4431,10 +4445,11 @@ mod preview {
         a.radios.bluetooth = Some(false);
         a.stats = Some((23, 61));
         let render = |a: &App, name: &str| {
-            let (pw, ph) = ((EXP_W * scale) as i32, (EXP_H * scale) as i32);
+            let height = a.page.expanded_height();
+            let (pw, ph) = ((EXP_W * scale) as i32, (height * scale) as i32);
             a.gfx.begin(pw, ph).unwrap();
             let mut hits = Vec::new();
-            crate::ui::draw(a, EXP_W, EXP_H, &mut hits);
+            crate::ui::draw(a, EXP_W, height, &mut hits);
             let _ = a.gfx.end();
             let (bw, _bh, buf) = a.gfx.snapshot();
             let mut out = Vec::new();
@@ -4449,12 +4464,14 @@ mod preview {
         let pages: Vec<(String, Page)> = PAGES.iter().map(|p| (format!("{p:?}").to_lowercase(), *p)).collect();
         for (name, page) in pages {
             a.page = page;
+            a.sh = Spring::new(page.expanded_height());
             a.snap_tab();
             (a.stat_cpu, a.stat_mem, a.bar_cpu, a.bar_mem) = (23, 61, 0.23, 0.61);
             render(&a, &name);
         }
         // Next pressed: the old track stays up with a spinner while the player loads
         a.page = Page::Media;
+        a.sh = Spring::new(EXP_H);
         a.snap_tab();
         a.skip = Some(Skip { t0: Instant::now(), next: true, snap: a.mstate.clone(), art: None });
         a.spin_t = 0.3;
@@ -4478,6 +4495,7 @@ mod preview {
         a.shelf.clear();
         // each game while it is running
         a.page = Page::Game;
+        a.sh = Spring::new(EXP_H);
         for k in 0..4 {
             a.hub.pick(k);
             a.hub.click();
@@ -4489,6 +4507,8 @@ mod preview {
         }
         // the app picker: loading, then the real list from Windows with icons
         a.page = Page::Apps;
+        a.sh = Spring::new(a.page.expanded_height());
+        a.snap_tab();
         a.picking = true;
         a.spin_t = 1.0;
         render(&a, "apps_loading");
