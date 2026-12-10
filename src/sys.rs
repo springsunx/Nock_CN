@@ -11,7 +11,7 @@ use windows::Win32::Globalization::{GetOEMCP, MultiByteToWideChar, MULTI_BYTE_TO
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::*;
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
@@ -27,6 +27,30 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Posted when the background brightness query finished.
 /// WPARAM = 1 if supported, LPARAM = percent.
 pub const WM_BRIGHT: u32 = 0x8000 + 2; // WM_APP + 2
+
+#[derive(Clone, Copy)]
+pub struct DiskSpace {
+    /// A is 0, Z is 25.
+    pub drive: u8,
+    pub total: u64,
+    pub available: u64,
+}
+
+pub fn fixed_disks() -> Vec<DiskSpace> {
+    const DRIVE_FIXED: u32 = 3;
+    let mounted = unsafe { GetLogicalDrives() };
+    (0..26).filter_map(|drive| {
+        if mounted & (1 << drive) == 0 { return None; }
+        let root = [u16::from(b'A' + drive), b':' as u16, b'\\' as u16, 0];
+        let root = PCWSTR(root.as_ptr());
+        let (mut total, mut available) = (0u64, 0u64);
+        unsafe {
+            if GetDriveTypeW(root) != DRIVE_FIXED { return None; }
+            GetDiskFreeSpaceExW(root, Some(&mut available), Some(&mut total), None).ok()?;
+        }
+        (total > 0).then_some(DiskSpace { drive, total, available: available.min(total) })
+    }).collect()
+}
 
 const CF_UNICODETEXT: u32 = 13;
 

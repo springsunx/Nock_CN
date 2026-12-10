@@ -99,6 +99,9 @@ pub struct Config {
     #[cfg(windows)]
     pub shelf_browse_folders: bool,
     #[cfg(windows)]
+    /// Four system cards followed by one bit for each drive letter.
+    pub hidden_status_cards: u32,
+    #[cfg(windows)]
     pub shelf_list_view: bool,
     #[cfg(windows)]
     pub app_small_icons: bool,
@@ -203,6 +206,8 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         shelf_browse_folders: true,
         #[cfg(windows)]
+        hidden_status_cards: 1 << 2,
+        #[cfg(windows)]
         shelf_list_view: false,
         #[cfg(windows)]
         app_small_icons: false,
@@ -245,6 +250,12 @@ pub fn load_config() -> Config {
                 "shelf_double_click" => cfg.shelf_double_click = on,
                 #[cfg(windows)]
                 "shelf_browse_folders" => cfg.shelf_browse_folders = on,
+                #[cfg(windows)]
+                "hidden_status_cards" => {
+                    if let Ok(mask) = v.trim().parse::<u32>() {
+                        cfg.hidden_status_cards = mask & ((1 << 30) - 1);
+                    }
+                }
                 #[cfg(windows)]
                 "shelf_list_view" => cfg.shelf_list_view = on,
                 #[cfg(windows)]
@@ -339,8 +350,9 @@ pub fn save_config(c: &Config) {
     );
     #[cfg(windows)]
     let text = text + &format!(
-        "# 在暂存区内打开目录：1 开启，0 使用资源管理器\nshelf_browse_folders={}\n",
+        "# 在暂存区内打开目录：1 开启，0 使用资源管理器\nshelf_browse_folders={}\n# 隐藏的状态卡片\nhidden_status_cards={}\n",
         b(c.shelf_browse_folders),
+        c.hidden_status_cards,
     );
     let _ = fs::write(data_dir().join("config.ini"), text);
 }

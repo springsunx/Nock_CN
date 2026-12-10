@@ -511,7 +511,7 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         Page::Shelf => page_shelf(a, ca, hits),
         Page::Today => page_today(a, ca, hits),
         Page::Todo => page_todo(a, ca, hits),
-        Page::Stats => page_stats(a, ca),
+        Page::Stats => page_stats(a, ca, hits),
         Page::Power => page_power(a, ca, hits),
         Page::Game => {
             let (ox, oy) = ((EXP_W - crate::game::W) / 2.0, 14.0);
@@ -755,47 +755,208 @@ const C_BAT: Color = Color(0.40, 0.85, 0.50, 1.0);
 const C_UP: Color = Color(0.72, 0.58, 1.0, 1.0);
 const C_FOC: Color = Color(1.0, 0.58, 0.42, 1.0);
 
-/// One inset tile: coloured icon + dim label, bold value, thin bar underneath.
-#[allow(clippy::too_many_arguments)]
-fn stat_tile(g: &Gfx, r: Rect, glyph: char, label: &str, value: &str, note: &str, frac: Option<f32>, col: Color, ca: f32) {
-    let f = &g.fonts;
-    g.fill_rrect(r, 20.0, SURF.fade(ca));
-    g.icon(glyph, Rect::new(r.x + 14.0, r.y + 12.0, 22.0, 22.0), &f.icon14, col.fade(ca));
-    g.text(label, Rect::new(r.x + 42.0, r.y + 12.0, 120.0, 22.0), &f.small, T3.fade(ca), Align::Left);
-    g.text(note, Rect::new(r.x + r.w - 150.0, r.y + 12.0, 136.0, 22.0), &f.tiny, T3.fade(ca), Align::Right);
-    g.text(value, Rect::new(r.x + 16.0, r.y + 36.0, r.w - 32.0, 34.0), &f.big, T1.fade(ca), Align::Left);
-    if let Some(fr) = frac {
-        let bar = Rect::new(r.x + 16.0, r.y + r.h - 18.0, r.w - 32.0, 5.0);
-        g.fill_rrect(bar, 2.5, Color::white(0.10 * ca));
-        g.fill_rrect(Rect::new(bar.x, bar.y, (bar.w * fr.clamp(0.0, 1.0)).max(5.0), bar.h), 2.5, col.fade(ca));
+const STATUS_VIEW: Rect = Rect::new(PANEL_X, PANEL_BODY_Y, PANEL_W, PANEL_BODY_END - PANEL_BODY_Y);
+const STATUS_MENU: Rect = Rect::new(315.0, PANEL_BODY_Y, 266.0, PANEL_BODY_END - PANEL_BODY_Y);
+const STATUS_NAMES: [&str; 4] = ["CPU", "内存", "电源", "运行时长"];
+const STATUS_SYSTEM_H: f32 = 69.0;
+const STATUS_DISK_ROW: f32 = 60.0;
+
+fn status_counts(a: &App) -> (usize, usize) {
+    ((0..4).filter(|&id| a.status_card_visible(id)).count(),
+        a.status_disks.iter().filter(|disk| a.status_card_visible(disk.drive + 4)).count())
+}
+
+fn status_content_height(a: &App, options: bool) -> f32 {
+    if options {
+        return 74.0 + if a.status_disks.is_empty() { 0.0 }
+            else { 20.0 + a.status_disks.len().div_ceil(2) as f32 * 25.0 };
+    }
+    let (system, disks) = status_counts(a);
+    let system_height = if system == 0 { 0.0 } else { STATUS_SYSTEM_H + 7.0 };
+    if disks == 0 { system_height } else { system_height + 21.0 + disks.div_ceil(2) as f32 * STATUS_DISK_ROW }
+}
+
+pub(crate) fn status_max_scroll(a: &App) -> usize {
+    let view = if a.status_options { STATUS_MENU.h } else { STATUS_VIEW.h };
+    (status_content_height(a, a.status_options) - view).ceil().max(0.0) as usize
+}
+
+pub(crate) fn status_thumb(a: &App, track: Rect) -> Option<Rect> {
+    let max = status_max_scroll(a);
+    let visible = if a.status_options { STATUS_MENU.h } else { STATUS_VIEW.h };
+    scroll_thumb(track, visible as usize, max, a.status_scroll_position())
+}
+
+fn disk_size(bytes: u64) -> String {
+    let gb = bytes as f64 / (1u64 << 30) as f64;
+    if gb >= 1024.0 { format!("{:.2} TB", gb / 1024.0) }
+    else { format!("{gb:.1} GB") }
+}
+
+fn status_bar(g: &Gfx, r: Rect, level: f32, color: Color, ca: f32) {
+    g.fill_rrect(r, r.h / 2.0, Color::white(0.15 * ca));
+    let width = r.w * level.clamp(0.0, 1.0);
+    if width > 0.0 {
+        g.fill_rrect(Rect::new(r.x, r.y, width, r.h), r.h / 2.0, color.fade(ca));
     }
 }
 
-fn page_stats(a: &App, ca: f32) {
+fn page_stats(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
-    let (w, h, gap) = (280.0, 92.0, 12.0);
-    let at = |c: f32, r: f32| Rect::new(14.0 + c * (w + gap), 6.0 + r * (h + gap), w, h);
-    stat_tile(g, at(0.0, 0.0), '\u{E9D9}', "CPU", &format!("{}%", a.stat_cpu), "", Some(a.bar_cpu), C_CPU, ca);
-    stat_tile(g, at(1.0, 0.0), '\u{E964}', "内存", &format!("{}%", a.stat_mem), "", Some(a.bar_mem), C_MEM, ca);
-    // CPU history beside the value
-    let r = at(0.0, 0.0);
-    let n = a.stat_hist.len();
-    for (i, v) in a.stat_hist.iter().enumerate() {
-        let bh = 2.0 + v.clamp(0.0, 1.0) * 22.0;
-        g.fill_rrect(Rect::new(r.x + r.w - 16.0 - (n - i) as f32 * 4.6, r.y + 62.0 - bh, 3.0, bh), 1.5, C_CPU.fade(((i + 1) as f32 / n.max(1) as f32) * 0.7 * ca));
-    }
-    match sys::battery_info() {
-        Some(b) => {
-            let state = if b.charging { "正在充电" } else if b.plugged { "已接通电源" } else { "使用电池" };
-            let col = if b.percent <= 20 && !b.charging { Color(1.0, 0.45, 0.4, 1.0) } else { C_BAT };
-            stat_tile(g, at(0.0, 1.0), '\u{E83F}', "电池", &format!("{}%", b.percent), state, Some(b.percent as f32 / 100.0), col, ca);
+    let f = &g.fonts;
+    let (system, disks) = status_counts(a);
+    panel_footer(g, ca);
+    let btn = Rect::new(481.0, PANEL_FOOTER_Y, 100.0, 30.0);
+    hits.push(Hit { r: btn, act: Act::StatusSettings });
+    let bg = if a.status_options { a.accent.fade(0.22) }
+        else if hot(a, Act::StatusSettings) { HOVER } else { PANEL_FIELD };
+    g.fill_rrect(btn, 14.0, bg.fade(ca));
+    g.text("显示卡片", btn, &f.small, (if a.status_options { a.accent } else { T1 }).fade(ca), Align::Center);
+    g.text("系统状态", PANEL_HEAD, &f.body, T1.fade(ca), Align::Left);
+    g.text(&format!("已显示 {} 张卡片", system + disks),
+        Rect::new(401.0, PANEL_HEAD.y, 180.0, PANEL_HEAD.h), &f.small, T2.fade(ca), Align::Right);
+
+    let content = status_content_height(a, false);
+    let offset = (a.status_scroll as f32).min((content - STATUS_VIEW.h).max(0.0));
+    g.clipped(STATUS_VIEW, || g.shifted(STATUS_VIEW.x, STATUS_VIEW.y - offset, || {
+        let w = STATUS_VIEW.w;
+        if system + disks == 0 {
+            g.text("当前没有显示的卡片", Rect::new(0.0, 56.0, w, 30.0), &f.small, T2.fade(ca), Align::Center);
         }
-        None => stat_tile(g, at(0.0, 1.0), '\u{E83F}', "电源", "已接通电源", "无电池", None, C_BAT, ca),
+        let mut y = 0.0;
+        if system != 0 {
+            let width = (w - (system - 1) as f32 * 8.0) / system as f32;
+            for (slot, id) in (0..4).filter(|&id| a.status_card_visible(id)).enumerate() {
+                let r = Rect::new(slot as f32 * (width + 8.0), 0.0, width, STATUS_SYSTEM_H);
+                draw_status_system(a, id, r, ca);
+            }
+            y = STATUS_SYSTEM_H + 7.0;
+        }
+        if disks != 0 {
+            g.text("磁盘空间", Rect::new(3.0, y, 130.0, 18.0), &f.small, T1.fade(ca), Align::Left);
+            let count = if disks == a.status_disks.len() { format!("{disks} 个本地磁盘") }
+                else { format!("显示 {disks} / {} 个磁盘", a.status_disks.len()) };
+            g.text(&count, Rect::new(w - 170.0, y, 166.0, 18.0), &f.tiny, T3.fade(ca), Align::Right);
+            let width = (w - 8.0) / 2.0;
+            for (i, disk) in a.status_disks.iter().filter(|disk| a.status_card_visible(disk.drive + 4)).enumerate() {
+                let r = Rect::new((i % 2) as f32 * (width + 8.0), y + 21.0 + (i / 2) as f32 * STATUS_DISK_ROW, width, 54.0);
+                g.fill_rrect(r, 13.0, PANEL_SURFACE.fade(ca));
+                let used = (disk.total - disk.available) as f32 / disk.total as f32;
+                let left = r.x + 10.0;
+                let text_width = r.w - 20.0;
+                g.text(&format!("{}:", char::from(b'A' + disk.drive)),
+                    Rect::new(left, r.y + 6.0, 50.0, 22.0), &f.body, T1.fade(ca), Align::Left);
+                g.text(&format!("已用 {:.0}%", used * 100.0),
+                    Rect::new(left, r.y + 6.0, text_width, 22.0), &f.tiny, T2.fade(ca), Align::Right);
+                status_bar(g, Rect::new(left, r.y + 27.0, text_width, 5.0), used, a.accent, ca);
+                g.text(&format!("{} 可用", disk_size(disk.available)),
+                    Rect::new(left, r.y + 34.0, text_width / 2.0, 16.0), &f.tiny, T2.fade(ca), Align::Left);
+                g.text(&format!("共 {}", disk_size(disk.total)),
+                    Rect::new(left + text_width / 2.0, r.y + 34.0, text_width / 2.0, 16.0), &f.tiny, T2.fade(ca), Align::Right);
+            }
+        }
+    }));
+
+    if a.status_options {
+        draw_status_options(a, ca, hits);
+    } else {
+        let track = Rect::new(583.0, STATUS_VIEW.y, 11.0, STATUS_VIEW.h);
+        if let Some(thumb) = status_thumb(a, track) {
+            draw_scrollbar(a, ca, hits, Act::StatusScroll, track, thumb);
+        }
     }
-    let up = sys::uptime_secs();
-    let (d, hh, m) = (up / 86400, (up % 86400) / 3600, (up % 3600) / 60);
-    let text = if d > 0 { format!("{d}天{hh}小时{m}分") } else { format!("{hh}小时{m}分") };
-    stat_tile(g, at(1.0, 1.0), '\u{E916}', "运行时长", &text, "", None, C_UP, ca);
+}
+
+fn draw_status_system(a: &App, id: u8, r: Rect, ca: f32) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let (value, note, level, color, glyph) = match id {
+        0 => (format!("{}%", a.stat_cpu), "当前使用率", Some(a.bar_cpu), C_CPU, '\u{E9D9}'),
+        1 => (format!("{}%", a.stat_mem), "当前使用率", Some(a.bar_mem), C_MEM, '\u{E964}'),
+        2 => match sys::battery_info() {
+            Some(b) => {
+                let state = if b.charging { "正在充电" } else if b.plugged { "已接通电源" } else { "使用电池" };
+                let color = if b.percent <= 20 && !b.charging { Color(1.0, 0.45, 0.4, 1.0) } else { C_BAT };
+                (format!("{}%", b.percent), state, Some(b.percent as f32 / 100.0), color, '\u{E83F}')
+            }
+            None => ("无电池".to_owned(), "已接通电源", None, C_BAT, '\u{E83F}'),
+        },
+        _ => {
+            let minutes = sys::uptime_secs() / 60;
+            let (days, hours, minutes) = (minutes / 1440, (minutes % 1440) / 60, minutes % 60);
+            let value = if days == 0 { format!("{hours}小时{minutes}分") } else { format!("{days}天{hours}小时") };
+            (value, "自启动以来", None, C_UP, '\u{E916}')
+        }
+    };
+    g.fill_rrect(r, 13.0, PANEL_SURFACE.fade(ca));
+    let rect = Rect::new(r.x + 10.0, r.y + 5.0, r.w - 20.0, 20.0);
+    g.icon(glyph, Rect::new(rect.x - 2.0, rect.y, 18.0, rect.h), &f.icon14, color.fade(ca));
+    g.text(STATUS_NAMES[id as usize], Rect::new(rect.x + 18.0, rect.y, rect.w - 18.0, rect.h),
+        &f.tiny, T2.fade(ca), Align::Left);
+    g.text(&value, Rect::new(rect.x, r.y + 24.0, rect.w, 23.0),
+        if id < 2 { &f.title } else { &f.small }, T1.fade(ca), Align::Left);
+    if let Some(level) = level {
+        status_bar(g, Rect::new(rect.x, r.y + 46.0, rect.w, 4.0), level, color, ca);
+    }
+    g.text(note, Rect::new(rect.x, r.y + 52.0, rect.w, 15.0), &f.tiny, T2.fade(ca), Align::Left);
+    if id == 0 && r.w > 170.0 {
+        let points = a.stat_hist.iter().rev().take(16);
+        for (i, v) in points.enumerate() {
+            let h = 1.0 + v.clamp(0.0, 1.0) * 10.0;
+            g.fill_rrect(Rect::new(r.x + r.w - 12.0 - i as f32 * 3.5, r.y + 63.0 - h, 2.0, h),
+                1.0, C_CPU.fade(0.52 * ca));
+        }
+    }
+}
+
+fn draw_status_options(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    g.fill_rrect(STATUS_MENU, 12.0, PANEL_FIELD.fade(ca));
+    g.stroke_rrect(STATUS_MENU, 12.0, Color::white(0.14 * ca), 1.0);
+    let offset = a.status_scroll_position().min(status_max_scroll(a)) as f32;
+    let inner = Rect::new(STATUS_MENU.x + 7.0, STATUS_MENU.y + 5.0, STATUS_MENU.w - 22.0, STATUS_MENU.h - 10.0);
+    g.clipped(inner, || {
+        let y0 = STATUS_MENU.y + 5.0 - offset;
+        g.text("系统", Rect::new(inner.x + 4.0, y0, 100.0, 17.0), &f.tiny, T3.fade(ca), Align::Left);
+        for (i, label) in STATUS_NAMES.into_iter().enumerate() {
+            draw_status_option(a, inner, y0 + 17.0, i, i as u8, label, ca, hits);
+        }
+        if !a.status_disks.is_empty() {
+            g.text("磁盘", Rect::new(inner.x + 4.0, y0 + 67.0, 100.0, 17.0), &f.tiny, T3.fade(ca), Align::Left);
+            for (i, disk) in a.status_disks.iter().enumerate() {
+                let label = format!("{}: 盘", char::from(b'A' + disk.drive));
+                draw_status_option(a, inner, y0 + 84.0, i, disk.drive + 4, &label, ca, hits);
+            }
+        }
+    });
+    let track = Rect::new(569.0, inner.y, 10.0, inner.h);
+    if let Some(thumb) = status_thumb(a, track) {
+        draw_scrollbar(a, ca, hits, Act::StatusScroll, track, thumb);
+    }
+}
+
+fn draw_status_option(a: &App, inner: Rect, y: f32, slot: usize, id: u8, label: &str, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let w = inner.w / 2.0;
+    let row = Rect::new(inner.x + (slot % 2) as f32 * w, y + (slot / 2) as f32 * 25.0, w - 2.0, 24.0);
+    let top = row.y.max(inner.y);
+    let bottom = (row.y + row.h).min(inner.y + inner.h);
+    if top >= bottom { return; }
+    let act = Act::StatusCard(id);
+    hits.push(Hit { r: Rect::new(row.x, top, row.w, bottom - top), act });
+    if hot(a, act) {
+        g.fill_rrect(row, 7.0, HOVER.fade(ca));
+    }
+    let check = Rect::new(row.x + 6.0, row.cy() - 6.0, 12.0, 12.0);
+    if a.status_card_visible(id) {
+        g.fill_rrect(check, 3.0, a.accent.fade(ca));
+        g.icon('\u{E73E}', check, &f.icon14, BLACK.fade(ca));
+    } else {
+        g.stroke_rrect(check, 3.0, T3.fade(ca), 1.0);
+    }
+    g.text(label, Rect::new(row.x + 25.0, row.y, row.w - 26.0, row.h), &f.small, T1.fade(ca), Align::Left);
 }
 
 struct PanelSearch<'a> {

@@ -441,6 +441,12 @@ impl Gfx {
         self.with_transform(Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: dx, M32: dy }, f);
     }
 
+    pub fn clipped(&self, rect: Rect, draw: impl FnOnce()) {
+        unsafe { self.rt.PushAxisAlignedClip(&rect.d2d(), D2D1_ANTIALIAS_MODE_ALIASED); }
+        draw();
+        unsafe { self.rt.PopAxisAlignedClip(); }
+    }
+
     /// Run `f` with everything it draws scaled by (sx, sy) about (cx, cy).
     pub fn scaled(&self, cx: f32, cy: f32, sx: f32, sy: f32, f: impl FnOnce()) {
         self.with_transform(

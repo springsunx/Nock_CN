@@ -53,6 +53,7 @@ pub const CLIP_ROWS: usize = 7;
 /// Posted once per display refresh while something animates (see `pump`).
 pub const WM_FRAME: u32 = 0x8000 + 12; // WM_APP + 12
 pub const WM_SHELF_FOLDER: u32 = 0x8000 + 14;
+pub const WM_DISK_SPACE: u32 = 0x8000 + 15;
 
 /// Seconds a page cross-fade takes.
 const PAGE_FADE_S: f32 = 0.20;
@@ -166,7 +167,7 @@ impl Page {
     }
 
     pub fn uses_tall_layout(self) -> bool {
-        matches!(self, Self::Todo | Self::Clipboard | Self::Shelf | Self::Apps)
+        matches!(self, Self::Todo | Self::Stats | Self::Clipboard | Self::Shelf | Self::Apps)
     }
 }
 
@@ -243,6 +244,9 @@ pub enum Act {
     ShelfSearchClear,
     ShelfScroll,
     ShelfListView(bool),
+    StatusSettings,
+    StatusCard(u8),
+    StatusScroll,
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +260,7 @@ enum ScrollPane {
     Apps,
     AppPicker,
     Shelf,
+    Status,
 }
 
 #[derive(Clone, Copy)]
@@ -506,6 +511,12 @@ pub struct App {
     pub stat_mem: u32,
     stat_prev: (u64, u64),
     pub stat_hist: Vec<f32>,
+    pub status_disks: Vec<sys::DiskSpace>,
+    pub status_scroll: usize,
+    pub status_options: bool,
+    status_options_scroll: usize,
+    status_load: Option<Receiver<Vec<sys::DiskSpace>>>,
+    status_last_query: Option<Instant>,
     /// pointer inside the open panel (logical px) and whether the button is held, for the games
     cursor_x: f32,
     cursor_y: f32,
@@ -689,6 +700,12 @@ impl App {
             stat_mem: 0,
             stat_prev: (0, 0),
             stat_hist: Vec::new(),
+            status_disks: Vec::new(),
+            status_scroll: 0,
+            status_options: false,
+            status_options_scroll: 0,
+            status_load: None,
+            status_last_query: None,
             cursor_x: 0.0,
             cursor_y: 0.0,
             mouse_down: false,
@@ -1348,8 +1365,11 @@ impl App {
                 self.refresh_controls();
             } else if self.page == Page::Media {
                 self.read_media_volume();
+            } else if self.page == Page::Stats {
+                self.refresh_disks();
             }
         } else {
+            self.status_options = false;
             self.page_t = 1.0;
             self.finish_entry(false, false);
             self.cancel_pointer_drag();
@@ -1874,7 +1894,12 @@ impl App {
         if self.page == Page::Shelf {
             self.focus_panel();
         }
-        if let Some(act) = self.hit_at(x, y) {
+        let action = self.hit_at(x, y);
+        if self.status_options && !matches!(action, Some(Act::StatusSettings | Act::StatusCard(_) | Act::StatusScroll)) {
+            self.status_options = false;
+            self.scroll_status_to(self.status_scroll);
+        }
+        if let Some(act) = action {
             if let Act::ShelfItem(i) = act {
                 let (ctrl, shift) = shelf_modifiers();
                 self.select_shelf_item(i, ctrl, shift);
@@ -2011,12 +2036,14 @@ impl App {
                     ScrollPane::Apps => self.max_app_grid_row(),
                     ScrollPane::AppPicker => self.max_app_picker_row(),
                     ScrollPane::Shelf => self.max_shelf_row(),
+                    ScrollPane::Status => crate::ui::status_max_scroll(self),
                 };
                 let row = (fraction * max as f32).round() as usize;
                 match pane {
                     ScrollPane::Apps => self.scroll_apps_to(row),
                     ScrollPane::AppPicker => self.scroll_app_picker_to(row),
                     ScrollPane::Shelf => self.scroll_shelf_to(row),
+                    ScrollPane::Status => self.scroll_status_to(row),
                 };
             }
             None => {}
@@ -2080,6 +2107,11 @@ impl App {
             if self.scroll_shelf_to(row) {
                 self.render();
             }
+        } else if self.page == Page::Stats && delta != 0 && self.drag.is_none() {
+            let amount = (delta.unsigned_abs() as usize / 120).max(1) * 44;
+            let offset = self.status_scroll_position();
+            let position = if delta < 0 { offset.saturating_add(amount) } else { offset.saturating_sub(amount) };
+            if self.scroll_status_to(position) { self.render(); }
         } else if self.page == Page::Clipboard {
             let max = self.clip_view().len().saturating_sub(CLIP_ROWS);
             if delta < 0 {
@@ -2124,6 +2156,7 @@ impl App {
         // makes the foreground hook hide the panel when auto-hide is enabled.
         self.drag_temporary_focus = false;
         self.cancel_pointer_drag();
+        self.status_options = false;
         self.prev_page = self.page;
         self.page = p;
         self.page_t = if self.expanded { 0.0 } else { 1.0 };
@@ -2131,6 +2164,8 @@ impl App {
             self.refresh_controls();
         } else if p == Page::Media {
             self.read_media_volume();
+        } else if p == Page::Stats {
+            self.refresh_disks();
         } else if p == Page::Shelf {
             self.load_shelf_icons();
         }
@@ -2387,7 +2422,7 @@ impl App {
                     self.entering = Some(self.app_filter.encode_utf16().collect());
                 }
             }
-            Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll => {
+            Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll => {
                 if let Some(track) = self.rect_of(act) {
                     let (pane, thumb) = match act {
                         Act::AppGridScroll => (ScrollPane::Apps, self.apps_thumb(track)),
@@ -2395,6 +2430,7 @@ impl App {
                             ScrollPane::AppPicker,
                             crate::ui::scroll_thumb(track, PICK_ROWS, self.max_app_picker_row(), self.app_scroll),
                         ),
+                        Act::StatusScroll => (ScrollPane::Status, crate::ui::status_thumb(self, track)),
                         _ => (ScrollPane::Shelf, self.shelf_thumb(track)),
                     };
                     if let Some(thumb) = thumb {
@@ -2471,6 +2507,15 @@ impl App {
                 }
             }
             Act::ShelfSearchClear => self.set_shelf_filter(String::new()),
+            Act::StatusSettings => {
+                self.status_options = !self.status_options;
+                self.status_options_scroll = 0;
+                self.scroll_status_to(self.status_scroll_position());
+            }
+            Act::StatusCard(id) => {
+                self.cfg.hidden_status_cards ^= 1 << id;
+                store::save_config(&self.cfg);
+            }
             Act::ShelfListView(list) => {
                 if self.cfg.shelf_list_view != list {
                     let first = self.shelf_start();
@@ -2515,6 +2560,7 @@ impl App {
                 play_sfx(out.sfx);
             }
             Page::Stats => {
+                self.refresh_disks();
                 let (idle, total) = sys::cpu_times();
                 if self.stat_prev != (0, 0) {
                     let (di, dt) = (idle.wrapping_sub(self.stat_prev.0), total.wrapping_sub(self.stat_prev.1));
@@ -3088,6 +3134,51 @@ impl App {
     }
 
     // ------------------------------------------------------------- shelf --
+
+    pub fn status_card_visible(&self, id: u8) -> bool {
+        self.cfg.hidden_status_cards & (1 << id) == 0
+    }
+
+    pub fn status_scroll_position(&self) -> usize {
+        if self.status_options { self.status_options_scroll } else { self.status_scroll }
+    }
+
+    fn scroll_status_to(&mut self, position: usize) -> bool {
+        let position = position.min(crate::ui::status_max_scroll(self));
+        let stored = if self.status_options { &mut self.status_options_scroll } else { &mut self.status_scroll };
+        let changed = *stored != position;
+        *stored = position;
+        changed
+    }
+
+    fn refresh_disks(&mut self) {
+        if self.status_load.is_some()
+            || self.status_last_query.is_some_and(|last| last.elapsed().as_secs() < 10)
+        {
+            return;
+        }
+        self.status_last_query = Some(Instant::now());
+        let hwnd = self.hwnd.0 as isize;
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new().name("disk-space".into()).spawn(move || {
+            let disks = sys::fixed_disks();
+            if tx.send(disks).is_ok() {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_DISK_SPACE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }).is_ok() {
+            self.status_load = Some(rx);
+        }
+    }
+
+    pub fn on_disk_space_ready(&mut self) {
+        let Some(disks) = self.status_load.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.status_load = None;
+        self.status_disks = disks;
+        self.scroll_status_to(self.status_scroll_position());
+        if self.expanded && self.page == Page::Stats { self.render(); }
+    }
 
     pub fn shelf_shape(&self) -> (usize, usize) {
         if self.cfg.shelf_list_view { (1, 6) } else { (6, 2) }
@@ -4445,13 +4536,50 @@ mod preview {
             assert!(!a.hidden);
             assert_eq!(a.page, next);
             assert!(a.panel_prev_fg.is_some());
-            assert_eq!(a.target_size(), (EXP_W, next.expanded_height()));
+            assert_eq!(a.target_size(), (EXP_W, TALL_EXP_H));
         }
         a.do_act(Act::Tab(Page::Media), 0.0);
         assert_eq!(a.target_size(), (EXP_W, EXP_H));
         assert!(a.expanded && !a.hidden);
         a.set_expanded(false);
         assert!(a.panel_prev_fg.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a Windows drawing surface and isolated NOCK_TEST_APPDATA"]
+    fn status_cards_persist_independent_visibility_and_scroll() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut a = App::new(HWND::default(), 1.0).unwrap();
+        a.status_disks = (2..12).map(|drive| sys::DiskSpace { drive, total: 1024, available: 512 }).collect();
+        a.page = Page::Stats;
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(a.page.expanded_height());
+        a.render();
+        assert!(a.rect_of(Act::StatusScroll).is_some());
+        a.on_wheel(-120, 160);
+        assert!(a.status_scroll > 0);
+        let settings = a.rect_of(Act::StatusSettings).unwrap();
+        assert!(settings.y > TALL_EXP_H * 0.85 && settings.y + settings.h < TALL_EXP_H);
+        a.on_lbutton_down(settings.cx() as i32, settings.cy() as i32);
+        a.on_lbutton_up(settings.cx() as i32, settings.cy() as i32);
+        assert!(!a.status_card_visible(2));
+        for id in [0, 2, 6] {
+            let button = a.rect_of(Act::StatusCard(id)).unwrap();
+            a.on_lbutton_down(button.cx() as i32, button.cy() as i32);
+            a.on_lbutton_up(button.cx() as i32, button.cy() as i32);
+        }
+        assert!(a.status_card_visible(2));
+        assert!(!a.status_card_visible(0));
+        assert!(!a.status_card_visible(6));
+        assert!(a.status_card_visible(7));
+        assert_eq!(store::load_config().hidden_status_cards, (1 << 0) | (1 << 6));
+        a.do_act(Act::StatusSettings, 0.0);
+        a.render();
+        assert!(a.rect_of(Act::StatusScroll).is_some());
+        assert!(sys::fixed_disks().iter().all(|disk| disk.available <= disk.total));
     }
 
     #[test]
@@ -4631,6 +4759,7 @@ mod preview {
         a.mstate.artist = "lofi radio".into();
         a.mstate.app = "Chrome".into();
         a.media_volume = Some((0.46, false));
+        a.status_disks = sys::fixed_disks();
         a.mstate.playing = true;
         a.mstate.dur_ticks = 62 * 60 * 10_000_000 / 60;
         a.mstate.can_seek = true;
