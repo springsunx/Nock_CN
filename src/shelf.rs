@@ -1,7 +1,10 @@
 //! OLE file drops for the app launcher and shelf. Shelf items can also be dragged out.
 
 use std::cell::RefCell;
+use std::io;
+use std::path::Path;
 
+use pinyin::ToPinyinMulti;
 use crate::app::Page;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -11,6 +14,118 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::*;
+
+pub(crate) fn directory_entries(path: &Path) -> io::Result<Vec<String>> {
+    let mut entries: Vec<_> = std::fs::read_dir(path)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| {
+            let is_file = !entry.file_type().is_ok_and(|kind| kind.is_dir());
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            (is_file, name, entry.path().to_string_lossy().into_owned())
+        })
+        .collect();
+    entries.sort_unstable();
+    Ok(entries.into_iter().map(|(_, _, path)| path).collect())
+}
+
+pub(crate) fn item_type(path: &Path) -> &'static str {
+    if path.is_dir() {
+        return "文件夹";
+    }
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    match extension.as_str() {
+        "doc" | "docx" | "odt" | "pdf" | "rtf" => "文档",
+        "xls" | "xlsx" | "ods" | "csv" => "表格",
+        "txt" | "md" | "log" | "json" | "toml" | "ini" => "文本",
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" => "图片",
+        "zip" | "7z" | "rar" | "tar" | "gz" => "压缩包",
+        "mp3" | "flac" | "wav" | "m4a" | "ogg" => "音频",
+        "mp4" | "mkv" | "avi" | "mov" | "webm" => "视频",
+        "exe" | "msi" => "应用",
+        "lnk" | "url" => "快捷方式",
+        _ => "文件",
+    }
+}
+
+fn pinyin_key(text: &str) -> String {
+    text.chars().filter_map(|ch| Some(match ch {
+        'ā' | 'á' | 'ǎ' | 'à' => 'a',
+        'ē' | 'é' | 'ě' | 'è' => 'e',
+        'ī' | 'í' | 'ǐ' | 'ì' => 'i',
+        'ō' | 'ó' | 'ǒ' | 'ò' => 'o',
+        'ū' | 'ú' | 'ǔ' | 'ù' | 'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'v' => 'u',
+        ' ' | '\'' | '’' | '-' => return None,
+        ch => ch,
+    })).collect()
+}
+
+fn matches_pinyin(filename: &str, query: &str, initials: bool) -> bool {
+    // Each offset is a partial match ending at the previous character. This
+    // allows common polyphonic readings without expanding every combination.
+    let mut offsets = vec![false; query.len()];
+    let mut next = offsets.clone();
+    for ch in filename.chars() {
+        let mut literal = [0; 4];
+        let parts: Vec<_> = if let Some(readings) = ch.to_pinyin_multi() {
+            readings.into_iter().map(|reading| {
+                if initials { reading.first_letter() } else { reading.plain() }
+            }).collect()
+        } else {
+            vec![ch.encode_utf8(&mut literal)]
+        };
+        offsets[0] = true;
+        next.fill(false);
+        let mut separator = false;
+        for part in parts {
+            let part = pinyin_key(part);
+            if part.is_empty() {
+                separator = true;
+                continue;
+            }
+            for (offset, _) in offsets.iter().enumerate().filter(|(_, matched)| **matched) {
+                let remainder = &query[offset..];
+                if part.starts_with(remainder) {
+                    return true;
+                }
+                if remainder.starts_with(&part) {
+                    next[offset + part.len()] = true;
+                }
+            }
+        }
+        if !separator {
+            std::mem::swap(&mut offsets, &mut next);
+        }
+    }
+    false
+}
+
+pub(crate) fn matching_indices(paths: &[String], filter: &str) -> Vec<usize> {
+    let query = filter.trim().to_lowercase();
+    let spelling = pinyin_key(&query);
+    let use_pinyin = !spelling.is_empty()
+        && spelling.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
+    paths.iter().enumerate().filter_map(|(i, path)| {
+        let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+        let name = name.to_lowercase();
+        (name.contains(&query) || use_pinyin && !name.is_ascii() &&
+            (matches_pinyin(&name, &spelling, false) || matches_pinyin(&name, &spelling, true)))
+            .then_some(i)
+    }).collect()
+}
+
+#[test]
+fn shelf_search_handles_pinyin_and_polyphonic_names() {
+    let paths = ["项目资料", "E:\\文件\\重庆计划.xlsx", "E:\\文件\\绿色方案.pdf"]
+        .map(str::to_owned);
+    for query in ["项目", "xiang mu zi liao", "XMZL", "zǐ liào", "ziliao"] {
+        assert_eq!(matching_indices(&paths, query), vec![0], "{query}");
+    }
+    for query in ["chongqing", "cqjh", "chongqingjihua.xlsx"] {
+        assert_eq!(matching_indices(&paths, query), vec![1], "{query}");
+    }
+    assert_eq!(matching_indices(&paths, "lvse"), vec![2]);
+    assert!(matching_indices(&paths, "项目nope").is_empty());
+}
 
 fn hdrop_format() -> FORMATETC {
     memory_format(CF_HDROP.0)

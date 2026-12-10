@@ -3,6 +3,8 @@
 //! timers. When nothing is animating the process sits in GetMessage().
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -50,6 +52,7 @@ pub const CLIP_ROWS: usize = 7;
 
 /// Posted once per display refresh while something animates (see `pump`).
 pub const WM_FRAME: u32 = 0x8000 + 12; // WM_APP + 12
+pub const WM_SHELF_FOLDER: u32 = 0x8000 + 14;
 
 /// Seconds a page cross-fade takes.
 const PAGE_FADE_S: f32 = 0.20;
@@ -163,7 +166,7 @@ impl Page {
     }
 
     pub fn uses_tall_layout(self) -> bool {
-        matches!(self, Self::Todo | Self::Clipboard | Self::Apps)
+        matches!(self, Self::Todo | Self::Clipboard | Self::Shelf | Self::Apps)
     }
 }
 
@@ -233,6 +236,11 @@ pub enum Act {
     ShelfClear,
     ShelfAdd,
     ShelfOpenMode,
+    ShelfFolderMode(bool),
+    ShelfBack,
+    ShelfRoot,
+    ShelfSearch,
+    ShelfSearchClear,
     ShelfScroll,
     ShelfListView(bool),
 }
@@ -263,6 +271,11 @@ struct ShelfPress {
     x: f32,
     y: f32,
     plain: bool,
+}
+
+pub struct ShelfTile {
+    pub icon: Option<ID2D1Bitmap>,
+    pub kind: &'static str,
 }
 
 struct ShelfBox {
@@ -402,7 +415,13 @@ pub struct App {
     pub pins: Vec<String>,
     /// files parked on the Shelf tab (full paths) and their icons
     pub shelf: Vec<String>,
-    pub shelf_icons: Vec<Option<ID2D1Bitmap>>,
+    pub shelf_tiles: Vec<ShelfTile>,
+    pub shelf_folders: Vec<PathBuf>,
+    pub shelf_filter: String,
+    pub shelf_folder_error: bool,
+    shelf_folder_files: Vec<String>,
+    shelf_folder_load: Option<Receiver<std::io::Result<Vec<String>>>>,
+    shelf_matches: Option<Vec<usize>>,
     shelf_row: usize,
     /// a file is being dragged over the notch
     pub shelf_hover: bool,
@@ -605,7 +624,13 @@ impl App {
             clips: Vec::new(),
             pins: store::load_pins(),
             shelf: store::load_shelf(),
-            shelf_icons: Vec::new(),
+            shelf_folders: Vec::new(),
+            shelf_filter: String::new(),
+            shelf_folder_error: false,
+            shelf_folder_files: Vec::new(),
+            shelf_folder_load: None,
+            shelf_matches: None,
+            shelf_tiles: Vec::new(),
             shelf_row: 0,
             shelf_hover: false,
             apps_drop_hover: false,
@@ -1862,7 +1887,7 @@ impl App {
             } else {
                 self.do_act(act, x);
             }
-        } else if self.can_focus_shelf() && !self.shelf_hover && !self.shelf.is_empty()
+        } else if self.can_focus_shelf() && !self.shelf_hover && self.shelf_visible_count() != 0
             && crate::ui::SHELF_GRID.contains(x, y)
         {
             self.begin_shelf_box(x, y, shelf_modifiers().0);
@@ -2106,6 +2131,8 @@ impl App {
             self.refresh_controls();
         } else if p == Page::Media {
             self.read_media_volume();
+        } else if p == Page::Shelf {
+            self.load_shelf_icons();
         }
         if p != Page::Apps {
             self.picking = false;
@@ -2418,16 +2445,32 @@ impl App {
             Act::ShelfItem(i) => self.select_shelf_item(i, false, false),
             Act::ShelfDel(i) => self.shelf_remove(&[i]),
             Act::ShelfClear => {
-                self.shelf.clear();
-                self.shelf_selection.clear();
-                self.shelf_anchor = None;
-                self.shelf_changed();
+                if self.shelf_folders.is_empty() {
+                    self.shelf.clear();
+                    self.clear_shelf_selection();
+                    self.shelf_changed();
+                }
             }
             Act::ShelfAdd => self.open_shelf_picker(),
             Act::ShelfOpenMode => {
                 self.cfg.shelf_double_click = !self.cfg.shelf_double_click;
                 store::save_config(&self.cfg);
             }
+            Act::ShelfFolderMode(in_panel) => {
+                self.cfg.shelf_browse_folders = in_panel;
+                store::save_config(&self.cfg);
+            }
+            Act::ShelfBack => self.show_shelf_level(self.shelf_folders.len().saturating_sub(1)),
+            Act::ShelfRoot => self.show_shelf_level(0),
+            Act::ShelfSearch => {
+                if !self.entry_search {
+                    self.finish_entry(false, false);
+                    self.start_entry();
+                    self.entry_search = true;
+                    self.entering = Some(self.shelf_filter.encode_utf16().collect());
+                }
+            }
+            Act::ShelfSearchClear => self.set_shelf_filter(String::new()),
             Act::ShelfListView(list) => {
                 if self.cfg.shelf_list_view != list {
                     let first = self.shelf_start();
@@ -2608,6 +2651,8 @@ impl App {
             // Esc drops the filter; Enter keeps it
             if self.page == Page::Apps {
                 self.app_filter.clear();
+            } else if self.page == Page::Shelf {
+                self.set_shelf_filter(String::new());
             } else {
                 self.clip_filter.clear();
             }
@@ -2683,6 +2728,8 @@ impl App {
                 if self.page == Page::Apps {
                     self.app_filter = t;
                     self.app_scroll = 0;
+                } else if self.page == Page::Shelf {
+                    self.set_shelf_filter(t);
                 } else {
                     self.clip_filter = t;
                     self.clip_scroll = 0;
@@ -3050,9 +3097,96 @@ impl App {
         self.shelf_row * self.shelf_shape().0
     }
 
+    fn shelf_entries(&self) -> &[String] {
+        if self.shelf_folders.is_empty() { &self.shelf } else { &self.shelf_folder_files }
+    }
+
+    fn shelf_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.shelf_visible_count()).map(|i| self.shelf_matches.as_ref().map_or(i, |list| list[i]))
+    }
+
+    pub fn shelf_visible_count(&self) -> usize {
+        self.shelf_matches.as_ref().map_or(self.shelf_entries().len(), Vec::len)
+    }
+
+    pub fn shelf_visible_items(&self) -> impl Iterator<Item = (usize, &str)> + '_ {
+        let (columns, rows) = self.shelf_shape();
+        self.shelf_indices().skip(self.shelf_start()).take(columns * rows)
+            .map(|index| (index, self.shelf_entries()[index].as_str()))
+    }
+
+    fn update_shelf_matches(&mut self) {
+        self.shelf_matches = (!self.shelf_filter.trim().is_empty())
+            .then(|| crate::shelf::matching_indices(self.shelf_entries(), &self.shelf_filter));
+        self.shelf_row = self.shelf_row.min(self.max_shelf_row());
+    }
+
+    fn clear_shelf_selection(&mut self) {
+        self.shelf_selection.clear();
+        self.shelf_anchor = None;
+        if matches!(self.hot, Some(Act::ShelfItem(_) | Act::ShelfDel(_))) {
+            self.hot = None;
+        }
+    }
+
+    fn set_shelf_filter(&mut self, filter: String) {
+        if self.shelf_filter == filter { return; }
+        self.shelf_filter = filter;
+        self.shelf_row = 0;
+        self.clear_shelf_selection();
+        self.update_shelf_matches();
+        self.load_shelf_icons();
+    }
+
+    pub fn shelf_folder_loading(&self) -> bool {
+        self.shelf_folder_load.is_some()
+    }
+
+    fn show_shelf_level(&mut self, depth: usize) {
+        self.finish_entry(true, false);
+        self.shelf_folders.truncate(depth);
+        self.shelf_folder_files.clear();
+        self.shelf_folder_error = false;
+        self.shelf_folder_load = None;
+        self.shelf_filter.clear();
+        self.shelf_row = 0;
+        self.clear_shelf_selection();
+        self.update_shelf_matches();
+        self.load_shelf_icons();
+        if let Some(path) = self.shelf_folders.last().cloned() {
+            let hwnd = self.hwnd.0 as isize;
+            let (tx, rx) = mpsc::channel();
+            if std::thread::Builder::new().name("shelf-folder".into()).spawn(move || {
+                let entries = crate::shelf::directory_entries(&path);
+                if tx.send(entries).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SHELF_FOLDER, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }).is_ok() {
+                self.shelf_folder_load = Some(rx);
+            } else {
+                self.shelf_folder_error = true;
+            }
+        }
+        self.render();
+    }
+
+    pub fn on_shelf_folder_ready(&mut self) {
+        let Some(entries) = self.shelf_folder_load.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.shelf_folder_load = None;
+        self.shelf_folder_error = entries.is_err();
+        self.shelf_folder_files = entries.unwrap_or_default();
+        self.update_shelf_matches();
+        self.load_shelf_icons();
+        if self.expanded && self.page == Page::Shelf {
+            self.render();
+        }
+    }
+
     fn max_shelf_row(&self) -> usize {
         let (columns, rows) = self.shelf_shape();
-        self.shelf.len().div_ceil(columns).saturating_sub(rows)
+        self.shelf_visible_count().div_ceil(columns).saturating_sub(rows)
     }
 
     pub fn shelf_thumb(&self, track: Rect) -> Option<Rect> {
@@ -3073,25 +3207,21 @@ impl App {
     }
 
     fn load_shelf_icons(&mut self) {
-        let (columns, rows) = self.shelf_shape();
-        self.shelf_icons = self
-            .shelf
-            .iter()
-            .skip(self.shelf_start())
-            .take(columns * rows)
-            .map(|p| {
-                let icon = sys::file_icon(std::path::Path::new(p))?;
-                let bmp = self.gfx.bitmap_from_hicon(icon).ok();
-                unsafe {
-                    let _ = DestroyIcon(icon);
-                }
-                bmp
+        self.shelf_tiles = self.shelf_visible_items()
+            .map(|(_, p)| {
+                let path = Path::new(p);
+                let icon = sys::file_icon(path).and_then(|handle| {
+                    let bitmap = self.gfx.bitmap_from_hicon(handle).ok();
+                    unsafe { let _ = DestroyIcon(handle); }
+                    bitmap
+                });
+                ShelfTile { icon, kind: crate::shelf::item_type(path) }
             })
             .collect();
     }
 
     fn shelf_changed(&mut self) {
-        self.shelf_row = self.shelf_row.min(self.max_shelf_row());
+        self.update_shelf_matches();
         store::save_shelf(&self.shelf);
         self.load_shelf_icons();
     }
@@ -3188,12 +3318,17 @@ impl App {
             }
         }
         if self.shelf.len() == before { return false; }
+        if !self.shelf_folders.is_empty() {
+            self.show_shelf_level(0);
+        }
+        self.update_shelf_matches();
         self.shelf_row = self.max_shelf_row();
         self.shelf_changed();
         true
     }
 
     fn shelf_remove(&mut self, indices: &[usize]) {
+        if !self.shelf_folders.is_empty() { return; }
         let indices: HashSet<_> = indices.iter().copied().collect();
         let mut index = 0;
         self.shelf.retain(|_| {
@@ -3201,17 +3336,17 @@ impl App {
             index += 1;
             keep
         });
-        self.shelf_selection.clear();
-        self.shelf_anchor = None;
+        self.clear_shelf_selection();
         self.shelf_changed();
     }
 
     fn select_shelf_item(&mut self, i: usize, ctrl: bool, shift: bool) {
-        if i >= self.shelf.len() { return; }
+        if i >= self.shelf_entries().len() { return; }
         if shift {
             let anchor = self.shelf_anchor.unwrap_or(i);
             if !ctrl { self.shelf_selection.clear(); }
-            for j in anchor.min(i)..=anchor.max(i) {
+            let range: Vec<_> = self.shelf_indices().filter(|j| (anchor.min(i)..=anchor.max(i)).contains(j)).collect();
+            for j in range {
                 if !self.shelf_selection.contains(&j) {
                     self.shelf_selection.push(j);
                 }
@@ -3307,7 +3442,7 @@ impl App {
     }
 
     fn selected_paths(&self) -> Vec<String> {
-        self.shelf.iter().enumerate()
+        self.shelf_entries().iter().enumerate()
             .filter(|(i, _)| self.shelf_selection.contains(i))
             .map(|(_, path)| path.clone()).collect()
     }
@@ -3331,7 +3466,7 @@ impl App {
     fn shelf_key(&mut self, vk: u16, ctrl: bool) -> bool {
         match (ctrl, vk) {
             (true, 0x41) => {
-                self.shelf_selection = (0..self.shelf.len()).collect();
+                self.shelf_selection = self.shelf_indices().collect();
                 self.shelf_anchor = self.shelf_selection.first().copied();
             }
             (true, 0x43) => {
@@ -3346,6 +3481,8 @@ impl App {
                 }
             }
             (false, key) if key == VK_RETURN.0 => self.shelf_open(self.shelf_selection.clone()),
+            (false, key) if key == VK_BACK.0 && !self.shelf_folders.is_empty() =>
+                self.show_shelf_level(self.shelf_folders.len() - 1),
             _ => return false,
         }
         true
@@ -3354,17 +3491,22 @@ impl App {
     fn shelf_open(&mut self, indices: impl IntoIterator<Item = usize>) {
         let (mut files, mut missing) = (Vec::new(), Vec::new());
         for i in indices {
-            if let Some(p) = self.shelf.get(i) {
-                if std::path::Path::new(p).exists() {
+            if let Some(p) = self.shelf_entries().get(i) {
+                if Path::new(p).exists() {
                     files.push(p.clone());
                 } else {
                     missing.push(i);
                 }
             }
         }
-        if !missing.is_empty() {
+        if !missing.is_empty() && self.shelf_folders.is_empty() {
             self.shelf_remove(&missing);
             self.render();
+        }
+        if self.cfg.shelf_browse_folders && files.len() == 1 && Path::new(&files[0]).is_dir() {
+            self.shelf_folders.push(PathBuf::from(&files[0]));
+            self.show_shelf_level(self.shelf_folders.len());
+            return;
         }
         if !files.is_empty() {
             self.pinned = false;
@@ -3380,7 +3522,7 @@ impl App {
         let paths = if self.shelf_selection.contains(&i) {
             self.selected_paths()
         } else {
-            self.shelf.get(i).cloned().into_iter().collect()
+            self.shelf_entries().get(i).cloned().into_iter().collect()
         };
         if paths.is_empty() { return; }
         self.shelf_out = true;
@@ -3391,7 +3533,9 @@ impl App {
         let missing: Vec<_> = self.shelf.iter().enumerate()
             .filter_map(|(i, p)| (paths.contains(p) && !std::path::Path::new(p).exists()).then_some(i))
             .collect();
-        if !missing.is_empty() {
+        if !self.shelf_folders.is_empty() {
+            self.show_shelf_level(self.shelf_folders.len());
+        } else if !missing.is_empty() {
             self.shelf_remove(&missing);
         }
         unsafe {
@@ -4123,7 +4267,7 @@ mod preview {
         app.page = Page::Shelf;
         app.expanded = true;
         app.sw = Spring::new(EXP_W);
-        app.sh = Spring::new(EXP_H);
+        app.sh = Spring::new(TALL_EXP_H);
         app.render();
         let first = app.rect_of(Act::ShelfItem(0)).unwrap();
         let second = app.rect_of(Act::ShelfItem(1)).unwrap();
@@ -4156,7 +4300,8 @@ mod preview {
 
         app.render();
         let mode = app.rect_of(Act::ShelfOpenMode).unwrap();
-        assert!(mode.x < EXP_W / 4.0 && mode.y > EXP_H * 0.85);
+        assert!(mode.x < EXP_W / 4.0 && mode.y > TALL_EXP_H * 0.85);
+        assert!(mode.y + mode.h < TALL_EXP_H);
         app.do_act(Act::ShelfOpenMode, mode.cx());
         assert!(store::load_config().shelf_double_click);
 
@@ -4206,7 +4351,8 @@ mod preview {
         let next = app.rect_of(Act::ShelfItem(first + 1)).unwrap();
         assert!(row.w > tile.w && row.h < tile.h);
         assert_eq!(row.x, next.x);
-        assert!(next.y > row.y);
+        assert_eq!(row.h, 28.0);
+        assert_eq!(next.y - row.y, 31.0);
         assert_eq!(app.rect_of(Act::ShelfAdd), Some(add));
         assert_eq!(app.rect_of(Act::ShelfOpenMode), Some(mode));
 
@@ -4234,6 +4380,53 @@ mod preview {
     }
 
     #[test]
+    #[ignore = "requires a Windows drawing surface and isolated NOCK_TEST_APPDATA"]
+    fn shelf_folder_navigation_search_and_clear_preserve_disk_files() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let document = Path::new(&profile).join("项目资料").join("需求清单.txt");
+        let folder = document.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(&document, "test").unwrap();
+        let pinned = folder.to_string_lossy().into_owned();
+
+        let mut a = App::new(HWND::default(), 1.0).unwrap();
+        assert!(a.shelf_add(vec![pinned.clone()]));
+        a.page = Page::Shelf;
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(TALL_EXP_H);
+        a.render();
+        a.do_act(Act::ShelfSearch, 0.0);
+        for ch in "XMZL\r".encode_utf16() { a.on_char(ch); }
+        assert_eq!(a.shelf_visible_count(), 1);
+        let item = a.rect_of(Act::ShelfItem(0)).unwrap();
+        a.on_lbutton_down(item.cx() as i32, item.cy() as i32);
+        a.on_lbutton_up(item.cx() as i32, item.cy() as i32);
+        assert_eq!(a.shelf_folders.last().map(PathBuf::as_path), Some(folder));
+        for _ in 0..100 {
+            a.on_shelf_folder_ready();
+            if !a.shelf_folder_loading() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(a.shelf_visible_count(), 1);
+        assert_eq!(a.shelf_filter, "");
+        a.set_shelf_filter("xqqd".into());
+        assert_eq!(a.shelf_visible_count(), 1);
+        assert!(a.rect_of(Act::ShelfClear).is_none());
+        assert!(a.shelf_key(0x41, true));
+        assert!(a.shelf_key(VK_DELETE.0, false));
+        assert!(document.is_file());
+        assert_eq!(store::load_shelf(), [pinned]);
+        a.do_act(Act::ShelfBack, 0.0);
+        assert!(a.shelf_folders.is_empty());
+        a.do_act(Act::ShelfClear, 0.0);
+        assert!(store::load_shelf().is_empty());
+        assert!(document.is_file());
+    }
+
+    #[test]
     #[ignore = "requires a Windows drawing surface and isolated APPDATA"]
     fn shelf_tab_switch_keeps_focus_with_auto_hide_enabled() {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
@@ -4242,9 +4435,9 @@ mod preview {
         a.page = Page::Shelf;
         a.expanded = true;
         a.sw = Spring::new(EXP_W);
-        a.sh = Spring::new(EXP_H);
+        a.sh = Spring::new(TALL_EXP_H);
         a.panel_prev_fg = Some(HWND::default());
-        assert_eq!(a.target_size(), (EXP_W, EXP_H));
+        assert_eq!(a.target_size(), (EXP_W, TALL_EXP_H));
 
         for next in [Page::Apps, Page::Stats, Page::Clipboard, Page::Todo, Page::Shelf] {
             a.do_act(Act::Tab(next), 0.0);
@@ -4479,6 +4672,8 @@ mod preview {
         a.skip = None;
         // the shelf with files on it, and while a file is dragged over
         a.page = Page::Shelf;
+        a.sh = Spring::new(TALL_EXP_H);
+        a.snap_tab();
         a.shelf = ["Cargo.toml", "README.md", "docs", "src\\main.rs", "LICENSE", "src\\ui.rs", "src\\app.rs"]
             .iter()
             .map(|f| std::env::current_dir().unwrap().join(f).to_string_lossy().into_owned())

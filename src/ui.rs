@@ -16,7 +16,7 @@ const HOVER: Color = Color::white(0.17);
 
 /// How far the page area sits below the top of the open panel (the tab row is above it).
 pub const CONTENT_Y: f32 = 40.0;
-pub const SHELF_GRID: Rect = Rect::new(12.0, CONTENT_Y, EXP_W - 24.0, 185.0);
+pub const SHELF_GRID: Rect = Rect::new(14.0, CONTENT_Y + 77.0, EXP_W - 28.0, 190.0);
 const PANEL_BG: Color = Color(0.098, 0.094, 0.082, 1.0);
 const PANEL_SURFACE: Color = Color(0.137, 0.133, 0.118, 1.0);
 const PANEL_FIELD: Color = Color(0.17, 0.16, 0.14, 1.0);
@@ -1100,97 +1100,133 @@ fn page_hotkey_editor(a: &App, form: &HotkeyEditor, ca: f32, hits: &mut Vec<Hit>
 fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
-    let area = Rect::new(20.0, 2.0, EXP_W - 40.0, 202.0);
+    let area = Rect::new(19.0, 8.0, EXP_W - 38.0, TALL_EXP_H - CONTENT_Y - 24.0);
     if a.shelf_hover {
-        // a file is being dragged over the notch
         g.fill_rrect(area, 18.0, a.accent.fade(0.14 * ca));
         g.stroke_rrect(area, 18.0, a.accent.fade(0.9 * ca), 2.0);
         g.text("松开鼠标即可暂存文件", area, &f.body, T1.fade(ca), Align::Center);
         return;
     }
-    let mode = Rect::new(26.0, 186.0, 99.0, 22.0);
-    hits.push(Hit { r: mode, act: Act::ShelfOpenMode });
-    g.fill_rrect(mode, 11.0, (if hot(a, Act::ShelfOpenMode) { HOVER } else { SURF }).fade(ca));
-    let double = a.cfg.shelf_double_click;
-    g.text(
-        if double { "双击打开" } else { "单击打开" },
-        Rect::new(mode.x + 7.0, mode.y, 55.0, mode.h),
-        &f.tiny, T1.fade(ca), Align::Center,
-    );
-    let switch = Rect::new(mode.x + 69.0, mode.cy() - 5.0, 22.0, 10.0);
-    g.fill_rrect(switch, 5.0, (if double { a.accent } else { T3 }).fade(ca));
-    g.fill_circle(switch.x + if double { 16.0 } else { 6.0 }, switch.cy(), 3.5, Color::white(ca));
+    draw_panel_search(a, Rect::new(PANEL_X, PANEL_HEAD.y, 420.0, PANEL_HEAD.h), PanelSearch {
+        activate: Act::ShelfSearch,
+        clear: Some(Act::ShelfSearchClear),
+        value: &a.shelf_filter,
+        placeholder: "搜文件名、全拼或首拼",
+        editing: a.page == Page::Shelf && a.entry_search,
+    }, ca, hits);
     let list = a.cfg.shelf_list_view;
-    draw_view_switch(a, ca, hits, Rect::new(137.0, mode.y, 88.0, mode.h),
+    draw_view_switch(a, ca, hits, Rect::new(449.0, 9.0, 132.0, 33.0),
         [(Act::ShelfListView(false), "图标"), (Act::ShelfListView(true), "列表")],
         Act::ShelfListView(list));
-    let selection = if a.shelf_selection.is_empty() {
-        "拖动框选 · Ctrl / Shift 多选".to_owned()
+
+    let count = a.shelf_visible_count();
+    if let Some(path) = a.shelf_folders.last() {
+        let back = Rect::new(19.0, 52.0, 28.0, 24.0);
+        let root = Rect::new(49.0, 52.0, 53.0, 24.0);
+        hits.push(Hit { r: back, act: Act::ShelfBack });
+        hits.push(Hit { r: root, act: Act::ShelfRoot });
+        g.icon('\u{E72B}', back, &f.icon14, (if hot(a, Act::ShelfBack) { T1 } else { T3 }).fade(ca));
+        g.text("暂存区", root, &f.small, (if hot(a, Act::ShelfRoot) { a.accent } else { T2 }).fade(ca), Align::Center);
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        g.text(&format!("›  {name}"), Rect::new(106.0, 52.0, 302.0, 24.0),
+            &f.small, T1.fade(ca), Align::Left);
     } else {
-        format!("已选 {} 项", a.shelf_selection.len())
-    };
-    if !a.shelf.is_empty() {
-        g.text(&selection, Rect::new(237.0, mode.y, 173.0, mode.h), &f.tiny, T3.fade(ca), Align::Left);
-        let clear = Rect::new(EXP_W - 88.0, mode.y, 62.0, mode.h);
-        hits.push(Hit { r: clear, act: Act::ShelfClear });
-        g.text("全部清空", clear, &f.tiny, (if hot(a, Act::ShelfClear) { T1 } else { T3 }).fade(ca), Align::Right);
+        g.text("暂存区", Rect::new(25.0, 52.0, 190.0, 24.0), &f.small, T1.fade(ca), Align::Left);
     }
-    let add = Rect::new(EXP_W - 178.0, mode.y, 82.0, mode.h);
+    let total = if a.shelf_selection.is_empty() { format!("{count} 项") }
+        else { format!("已选 {} / {count} 项", a.shelf_selection.len()) };
+    g.text(&total, Rect::new(425.0, 52.0, 155.0, 24.0), &f.tiny, T2.fade(ca), Align::Right);
+
+    panel_footer(g, ca);
+    let mode = Rect::new(PANEL_X, PANEL_FOOTER_Y, 94.0, 30.0);
+    hits.push(Hit { r: mode, act: Act::ShelfOpenMode });
+    g.fill_rrect(mode, 14.0, (if hot(a, Act::ShelfOpenMode) { HOVER } else { SURF }).fade(ca));
+    g.icon('\u{E962}', Rect::new(mode.x + 7.0, mode.y, 18.0, mode.h), &f.icon14, T2.fade(ca));
+    g.text(if a.cfg.shelf_double_click { "双击打开" } else { "单击打开" },
+        Rect::new(mode.x + 24.0, mode.y, mode.w - 30.0, mode.h), &f.tiny, T1.fade(ca), Align::Center);
+    g.text("目录打开方式", Rect::new(123.0, mode.y, 82.0, mode.h), &f.tiny, T2.fade(ca), Align::Left);
+    draw_view_switch(a, ca, hits, Rect::new(207.0, mode.y, 144.0, mode.h),
+        [(Act::ShelfFolderMode(true), "暂存区"), (Act::ShelfFolderMode(false), "资源管理器")],
+        Act::ShelfFolderMode(a.cfg.shelf_browse_folders));
+    let add = Rect::new(450.0, mode.y, 89.0, mode.h);
     hits.push(Hit { r: add, act: Act::ShelfAdd });
-    g.fill_rrect(add, 11.0, (if hot(a, Act::ShelfAdd) { HOVER } else { SURF }).fade(ca));
-    g.text("添加文件", add, &f.tiny, T1.fade(ca), Align::Center);
-    if a.shelf.is_empty() {
-        g.stroke_rrect(Rect::new(area.x, area.y, area.w, 176.0), 18.0, Color::white(0.14 * ca), 1.0);
-        g.icon('\u{E896}', Rect::new(area.cx() - 20.0, 44.0, 40.0, 40.0), &f.icon22, a.accent.fade(ca));
-        g.text("将文件拖到这里暂存", Rect::new(area.x, 90.0, area.w, 24.0), &f.body, T1.fade(ca), Align::Center);
-        g.text("也可以使用「添加文件」或 Ctrl+V", Rect::new(area.x, 116.0, area.w, 22.0), &f.small, T3.fade(ca), Align::Center);
+    if hot(a, Act::ShelfAdd) {
+        g.fill_rrect(add, 12.0, HOVER.fade(ca));
+    }
+    g.icon('\u{E710}', Rect::new(add.x + 5.0, add.y, 20.0, add.h), &f.icon14, a.accent.fade(ca));
+    g.text("添加文件", Rect::new(add.x + 25.0, add.y, add.w - 28.0, add.h), &f.small, T1.fade(ca), Align::Left);
+    if a.shelf_folders.is_empty() && !a.shelf.is_empty() {
+        let clear = Rect::new(540.0, mode.y, 42.0, mode.h);
+        hits.push(Hit { r: clear, act: Act::ShelfClear });
+        g.text("清空", clear, &f.small, (if hot(a, Act::ShelfClear) { T1 } else { T2 }).fade(ca), Align::Center);
+    }
+
+    if count == 0 {
+        let message = if a.shelf_folder_loading() { "正在读取目录…" }
+            else if a.shelf_folder_error { "无法读取目录" }
+            else if !a.shelf_filter.trim().is_empty() { "没有找到匹配的项目" }
+            else if !a.shelf_folders.is_empty() { "此目录为空" }
+            else { "将文件拖到这里，或点击「添加文件」" };
+        g.text(message, Rect::new(area.x, 145.0, area.w, 40.0), &f.body, T2.fade(ca), Align::Center);
         return;
     }
-    let (columns, rows) = a.shelf_shape();
-    let start = a.shelf_start();
-    let files = a.shelf.iter().skip(start).take(columns * rows);
-    for (slot, path) in files.enumerate() {
-        let i = start + slot;
+
+    let (columns, _) = a.shelf_shape();
+    for (slot, (i, path)) in a.shelf_visible_items().enumerate() {
         let row = (slot / columns) as f32;
         let (rect, radius) = if list {
-            (Rect::new(28.0, 4.0 + row * 30.0, EXP_W - 56.0, 26.0), 8.0)
+            (Rect::new(19.0, 80.0 + row * 31.0, 562.0, 28.0), 7.0)
         } else {
             let column = (slot % columns) as f32;
-            let step = (EXP_W - 56.0 - 88.0) / (columns - 1) as f32;
-            (Rect::new(28.0 + column * step, 4.0 + row * 92.0, 88.0, 86.0), 16.0)
+            let step = (EXP_W - 38.0 - 86.0) / (columns - 1) as f32;
+            (Rect::new(19.0 + column * step, 80.0 + row * 94.0, 86.0, 85.0), 13.0)
         };
         let act = Act::ShelfItem(i);
         hits.push(Hit { r: rect, act });
-        let x = Rect::new(rect.x + rect.w - 22.0, rect.y + if list { 3.5 } else { 3.0 }, 19.0, 19.0);
         let xact = Act::ShelfDel(i);
-        hits.push(Hit { r: x, act: xact });
-        let over = hot(a, act) || hot(a, xact);
+        let del = if list {
+            Rect::new(rect.x + rect.w - 100.0, rect.cy() - 9.0, 18.0, 18.0)
+        } else {
+            Rect::new(rect.x + rect.w - 21.0, rect.y + 3.0, 18.0, 18.0)
+        };
+        if a.shelf_folders.is_empty() {
+            hits.push(Hit { r: del, act: xact });
+        }
         let k = hot_k(a, act).max(hot_k(a, xact));
         if a.shelf_selection.contains(&i) {
             g.fill_rrect(rect, radius, a.accent.fade((0.18 + 0.06 * k) * ca));
             g.stroke_rrect(rect, radius, a.accent.fade(0.55 * ca), 1.0);
         } else {
-            g.fill_rrect(rect, radius, Color::white((0.05 + 0.07 * k) * ca));
+            g.fill_rrect(rect, radius, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
         }
         let (ic, text_rect, align) = if list {
-            (Rect::new(rect.x + 8.0, rect.cy() - 9.0, 18.0, 18.0),
-                Rect::new(rect.x + 34.0, rect.y, rect.w - 64.0, rect.h), Align::Left)
+            (Rect::new(rect.x + 11.0, rect.cy() - 8.0, 16.0, 16.0),
+                Rect::new(rect.x + 37.0, rect.y, rect.w - 146.0, rect.h), Align::Left)
         } else {
-            (Rect::new(rect.cx() - 18.0, rect.y + 10.0, 36.0, 36.0),
-                Rect::new(rect.x + 4.0, rect.y + 52.0, rect.w - 8.0, 24.0), Align::Center)
+            (Rect::new(rect.cx() - 17.0, rect.y + 13.0, 34.0, 34.0),
+                Rect::new(rect.x + 4.0, rect.y + 53.0, rect.w - 8.0, 23.0), Align::Center)
         };
-        let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
-        match a.shelf_icons.get(slot).and_then(|b| b.as_ref()) {
+        let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+        let tile = a.shelf_tiles.get(slot);
+        let kind = tile.map_or("文件", |tile| tile.kind);
+        if list {
+            let well = Rect::new(ic.x - 3.0, ic.y - 3.0, 22.0, 22.0);
+            let tint = if kind == "文件夹" { a.accent } else { T2 };
+            g.fill_rrect(well, 6.0, tint.fade(0.14 * ca));
+            let meta = Rect::new(rect.x + rect.w - 74.0, rect.y, 64.0, rect.h);
+            g.text(kind, meta, &f.tiny, T2.fade(ca), Align::Right);
+        }
+        match tile.and_then(|tile| tile.icon.as_ref()) {
             Some(bmp) => g.draw_bitmap(bmp, ic, 0.0, ca),
             None => g.icon('\u{E8A5}', ic, if list { &f.icon14 } else { &f.icon22 }, T2.fade(ca)),
         }
-        g.text(&name, text_rect, if list { &f.small } else { &f.tiny }, T2.fade(ca), align);
-        if over {
-            g.fill_circle(x.cx(), x.cy(), 8.5, Color(0.0, 0.0, 0.0, 0.75 * ca));
-            g.icon('\u{E711}', x, &f.icon14, (if hot(a, xact) { Color(1.0, 0.5, 0.5, 1.0) } else { T1 }).fade(ca));
+        g.text(name, text_rect, if list { &f.small } else { &f.tiny }, T1.fade(ca), align);
+        if a.shelf_folders.is_empty() && (hot(a, act) || hot(a, xact)) {
+            g.fill_circle(del.cx(), del.cy(), 8.0, Color(0.0, 0.0, 0.0, 0.75 * ca));
+            g.icon('\u{E711}', del, &f.icon14, (if hot(a, xact) { C_PINK } else { T1 }).fade(ca));
         }
     }
-    let track = Rect::new(EXP_W - 23.0, 8.0, 12.0, 170.0);
+    let track = Rect::new(EXP_W - 17.0, 80.0, 11.0, 183.0);
     if let Some(thumb) = a.shelf_thumb(track) {
         draw_scrollbar(a, ca, hits, Act::ShelfScroll, track, thumb);
     }

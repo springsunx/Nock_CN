@@ -97,6 +97,8 @@ pub struct Config {
     #[cfg(windows)]
     pub shelf_double_click: bool,
     #[cfg(windows)]
+    pub shelf_browse_folders: bool,
+    #[cfg(windows)]
     pub shelf_list_view: bool,
     #[cfg(windows)]
     pub app_small_icons: bool,
@@ -199,6 +201,8 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         shelf_double_click: false,
         #[cfg(windows)]
+        shelf_browse_folders: true,
+        #[cfg(windows)]
         shelf_list_view: false,
         #[cfg(windows)]
         app_small_icons: false,
@@ -239,6 +243,8 @@ pub fn load_config() -> Config {
                 "auto_hide" => cfg.auto_hide = on,
                 #[cfg(windows)]
                 "shelf_double_click" => cfg.shelf_double_click = on,
+                #[cfg(windows)]
+                "shelf_browse_folders" => cfg.shelf_browse_folders = on,
                 #[cfg(windows)]
                 "shelf_list_view" => cfg.shelf_list_view = on,
                 #[cfg(windows)]
@@ -330,6 +336,11 @@ pub fn save_config(c: &Config) {
         b(c.shelf_double_click),
         b(c.shelf_list_view),
         b(c.app_small_icons),
+    );
+    #[cfg(windows)]
+    let text = text + &format!(
+        "# 在暂存区内打开目录：1 开启，0 使用资源管理器\nshelf_browse_folders={}\n",
+        b(c.shelf_browse_folders),
     );
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
