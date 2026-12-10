@@ -24,9 +24,10 @@ use crate::sys;
 pub const EXP_W: f32 = 600.0;
 pub const EXP_H: f32 = 250.0;
 pub const COL_H: f32 = 34.0;
-pub const COL_IDLE_W: f32 = 176.0;
-pub const COL_MEDIA_W: f32 = 296.0;
-pub const COL_TIMER_W: f32 = 132.0;
+pub const AUTO_HIDE_SPACE: f32 = 34.0;
+pub const COL_IDLE_W: f32 = 176.0 + AUTO_HIDE_SPACE;
+pub const COL_MEDIA_W: f32 = 296.0 + AUTO_HIDE_SPACE;
+pub const COL_TIMER_W: f32 = 132.0 + AUTO_HIDE_SPACE;
 pub const MARGIN: f32 = 24.0; // room for spring overshoot
 pub const MAX_TODO: usize = 5;
 /// Files the Shelf tab holds.
@@ -117,6 +118,7 @@ const T_EYES: usize = 21;
 const T_DOTS: usize = 22;
 /// One-shot, rare (3 to 8 minutes): the next buddy peek over the notch.
 const T_BPEEK: usize = 23;
+const T_AUTO_HIDE_TIP: usize = 24;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
@@ -149,6 +151,7 @@ pub const PAGES: [Page; 9] = [
 pub enum Act {
     Collapse,
     Pin,
+    AutoHide,
     Tab(Page),
     Prev,
     PlayPause,
@@ -735,7 +738,7 @@ impl App {
             } else {
                 190.0
             };
-            (w, self.col_h())
+            (w + AUTO_HIDE_SPACE, self.col_h())
         } else if self.call_since.is_some() && !self.timer_running() {
             (COL_TIMER_W + 20.0, self.col_h())
         } else if self.has_media() {
@@ -998,6 +1001,12 @@ impl App {
             g.shifted(pad as f32 / self.scale, 0.0, || {
                 g.scaled(w / 2.0, 0.0, sx, sy, || crate::ui::draw(self, w, h, &mut hits))
             });
+            for hit in &mut hits {
+                hit.r.x = pad as f32 / self.scale + w / 2.0 + (hit.r.x - w / 2.0) * sx;
+                hit.r.y *= sy;
+                hit.r.w *= sx;
+                hit.r.h *= sy;
+            }
         } else {
             crate::ui::draw(self, w, h, &mut hits);
         }
@@ -1103,6 +1112,7 @@ impl App {
             crate::scene::T_SCENE => self.on_scene_timer(),
             crate::scene::T_SCENEANIM => self.on_scene_anim(),
             crate::pop::T_TIP => self.on_tip_timer(),
+            T_AUTO_HIDE_TIP => self.on_auto_hide_tip_timer(),
             crate::pop::T_LINKMSG => self.on_linkmsg_timer(),
             T_SEC => {
                 if self.timer_running() && self.timer_remaining_ms() <= 0 {
@@ -1133,13 +1143,13 @@ impl App {
             }
             T_LEAVE => {
                 self.kill_timer(T_LEAVE);
-                if self.expanded && !self.pinned && self.entering.is_none() && self.drag.is_none() && !self.shelf_out && self.cfg.auto_close {
+                if self.can_auto_close() {
                     self.set_expanded(false);
                 }
             }
             T_HOVER => {
                 self.kill_timer(T_HOVER);
-                if !self.expanded && self.cursor_inside() {
+                if !self.expanded && self.hot != Some(Act::AutoHide) && self.cursor_inside() {
                     self.set_expanded(true);
                 }
             }
@@ -1164,6 +1174,11 @@ impl App {
         }
     }
 
+    fn can_auto_close(&self) -> bool {
+        self.expanded && self.cfg.auto_close && !self.pinned && self.entering.is_none()
+            && self.drag.is_none() && !self.shelf_out
+    }
+
     // ------------------------------------------------------ expand/collapse --
 
     pub fn set_expanded(&mut self, on: bool) {
@@ -1172,6 +1187,7 @@ impl App {
         }
         self.expanded = on;
         if on {
+            self.cancel_auto_hide_tip();
             self.alert_until = None;
         }
         self.kill_timer(T_LEAVE);
@@ -1219,11 +1235,14 @@ impl App {
         self.on_foreground();
     }
 
-    /// Tray: hide the notch until the pointer touches the top edge.
+    /// Hide the notch until the pointer touches the top edge.
     pub fn toggle_auto_hide(&mut self) {
         self.cfg.auto_hide = !self.cfg.auto_hide;
+        self.kill_timer(T_HOVER);
+        self.cancel_auto_hide_tip();
         crate::store::save_config(&self.cfg);
         self.on_foreground();
+        self.render();
     }
 
     /// Tray: close the open panel automatically (on by default) or keep it until closed.
@@ -1544,7 +1563,20 @@ impl App {
             }
         }
         if !self.expanded {
-            if self.cfg.hover_expand {
+            let over_switch = self.hit_at(x, y) == Some(Act::AutoHide);
+            let hot = over_switch.then_some(Act::AutoHide);
+            if self.hot != hot {
+                self.hot = hot;
+                if over_switch {
+                    self.set_timer(T_AUTO_HIDE_TIP, 400);
+                } else {
+                    self.cancel_auto_hide_tip();
+                }
+                self.render();
+            }
+            if over_switch {
+                self.kill_timer(T_HOVER);
+            } else if self.cfg.hover_expand {
                 self.set_timer(T_HOVER, 120);
             }
             return;
@@ -1576,21 +1608,55 @@ impl App {
     pub fn on_mouse_leave(&mut self) {
         self.tracking = false;
         self.kill_timer(T_HOVER);
-        if self.hot.is_some() {
-            self.hot = None;
+        self.cancel_auto_hide_tip();
+        if self.hot.take().is_some() {
             if self.expanded && self.anim_ms != 16 {
                 self.retarget();
+            } else if !self.expanded {
+                self.render();
             }
         }
-        if self.expanded && !self.pinned && self.entering.is_none() && self.drag.is_none() && !self.shelf_out && self.cfg.auto_close {
+        if self.can_auto_close() {
             self.set_timer(T_LEAVE, 450);
+        }
+    }
+
+    fn cancel_auto_hide_tip(&mut self) {
+        self.kill_timer(T_AUTO_HIDE_TIP);
+        if self.pop.as_ref().is_some_and(|p| p.auto_hide_tip) {
+            self.close_pop();
+        }
+    }
+
+    fn on_auto_hide_tip_timer(&mut self) {
+        self.kill_timer(T_AUTO_HIDE_TIP);
+        if self.hidden || self.expanded || self.hot != Some(Act::AutoHide) {
+            return;
+        }
+        let Some(hit) = self.rect_of(Act::AutoHide) else { return };
+        let mut cursor = POINT::default();
+        let mut bounds = RECT::default();
+        let found = unsafe { GetCursorPos(&mut cursor).is_ok() && GetWindowRect(self.hwnd, &mut bounds).is_ok() };
+        if found && hit.contains(
+            (cursor.x - bounds.left) as f32 / self.scale,
+            (cursor.y - bounds.top) as f32 / self.scale,
+        ) {
+            let anchor = bounds.left + (hit.cx() * self.scale).round() as i32;
+            self.show_auto_hide_tip(anchor, bounds.bottom);
         }
     }
 
     pub fn on_lbutton_down(&mut self, px: i32, py: i32) {
         self.mouse_down = true;
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
-        if !self.expanded && !self.alerting() && !self.timer_running() && self.call_since.is_some() && x > self.sw.x / 2.0 - 58.0 && x < self.sw.x / 2.0 - 18.0 {
+        self.cursor_x = x;
+        self.cursor_y = y;
+        if !self.expanded && self.hit_at(x, y) == Some(Act::AutoHide) {
+            self.toggle_auto_hide();
+            return;
+        }
+        let mic_mid = (self.sw.x - AUTO_HIDE_SPACE) / 2.0;
+        if !self.expanded && !self.alerting() && !self.timer_running() && self.call_since.is_some() && x > mic_mid - 58.0 && x < mic_mid - 18.0 {
             self.mic_muted = sys::toggle_mic_mute();
             self.render();
             return;
@@ -1745,6 +1811,7 @@ impl App {
                 self.set_expanded(false);
             }
             Act::Pin => self.pinned = !self.pinned,
+            Act::AutoHide => self.toggle_auto_hide(),
             Act::Tab(p) => self.select_page(p),
             Act::Prev => {
                 self.begin_skip(false);
@@ -2691,6 +2758,12 @@ impl App {
             self.kill_timer(T_PEEK);
         }
         let fs = fs_all && !(self.peek && self.fs_peekable);
+        if fs {
+            self.cancel_auto_hide_tip();
+            if self.hot == Some(Act::AutoHide) {
+                self.hot = None;
+            }
+        }
         if fs && !self.hidden && !self.fade_out_done {
             // fade out first; this runs again once the fade has finished
             self.fade_to = 0.0;
@@ -2703,7 +2776,7 @@ impl App {
         // Clicking into any other window closes an open dropdown / unpinned panel.
         if !ours && self.entering.is_none() {
             self.close_pop();
-            if self.expanded && !self.pinned && self.drag.is_none() && !self.cursor_inside() && self.cfg.auto_close {
+            if self.can_auto_close() && !self.cursor_inside() {
                 // the "it closed by itself" case: say which window caused it
                 sys::log_visibility(&format!("panel closed: another window came to the front (class '{}')", sys::class_of(fgw)));
                 self.set_expanded(false);

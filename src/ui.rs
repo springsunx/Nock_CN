@@ -62,7 +62,11 @@ pub fn draw(a: &App, w: f32, h: f32, hits: &mut Vec<Hit>) {
     let c_alpha = (1.0 - t * 3.2).clamp(0.0, 1.0);
     let e_alpha = ((t - 0.45) / 0.55).clamp(0.0, 1.0);
     if c_alpha > 0.0 {
-        draw_collapsed(a, w, c_alpha);
+        let content_w = w - AUTO_HIDE_SPACE;
+        draw_collapsed(a, content_w, c_alpha);
+        if !a.expanded {
+            draw_auto_hide(a, content_w, c_alpha, hits);
+        }
     }
     if e_alpha > 0.0 {
         draw_expanded(a, e_alpha, hits);
@@ -105,6 +109,21 @@ fn draw_confetti(a: &App, w: f32, h: f32, t: f32) {
 
 
 // ------------------------------------------------------------- collapsed ----
+
+fn draw_auto_hide(a: &App, x: f32, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let ch = a.col_h();
+    let y = ch * 0.5;
+    let hit = Rect::new(x, 1.0, AUTO_HIDE_SPACE - 6.0, ch - 4.0);
+    hits.push(Hit { r: hit, act: Act::AutoHide });
+    if hot(a, Act::AutoHide) {
+        g.fill_rrect(hit, 9.0, HOVER.fade(ca));
+    }
+    let track = Rect::new(x + 3.0, y - 6.0, 22.0, 12.0);
+    let (offset, color) = if a.cfg.auto_hide { (16.0, a.accent) } else { (6.0, T3) };
+    g.fill_rrect(track, 6.0, color.fade(ca));
+    g.fill_circle(track.x + offset, y, 4.0, Color::white(ca));
+}
 
 fn draw_collapsed(a: &App, w: f32, ca: f32) {
     let g = &a.gfx;

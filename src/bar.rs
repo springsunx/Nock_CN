@@ -151,7 +151,7 @@ impl App {
                 }
             }
             if let Some(p) = &self.pop {
-                if p.kind.is_some() {
+                if p.kind.is_some() || p.auto_hide_tip {
                     let _ = SetWindowPos(p.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
                 }
             }
