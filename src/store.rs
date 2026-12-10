@@ -372,7 +372,7 @@ Browser|https://www.google.com
 /// Write the pinned apps back (the picker pins and unpins from the panel).
 pub fn save_apps(apps: &[AppEntry]) -> std::io::Result<()> {
     #[cfg(windows)]
-    let header = "# 刘海面板中固定的应用。每行一项，格式为 名称|目标|可选参数\n# 可编辑此文件，也可在「应用」页添加应用。\n";
+    let header = "# 刘海面板中固定的应用。每行一项，格式为 名称|目标|可选参数\n# 可编辑此文件，也可在「应用」页添加应用或快捷键。\n# 快捷键目标示例：hotkey:Ctrl+Alt+K\n";
     #[cfg(not(windows))]
     let header = "# Pinned apps for the notch launcher. One per line:  Name|target|optional arguments\n# You can edit this file, or just use the + and x buttons in the Apps tab.\n";
     let mut text = String::from(header);

@@ -15,6 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::*;
+use crate::hotkey::Hotkey;
 use crate::media::{self, Cmd, MediaState};
 use crate::radio::{self, Kind, Radios, Req};
 use crate::store::{self, AppEntry, Config, Todo};
@@ -118,6 +119,7 @@ const T_DOTS: usize = 22;
 /// One-shot, rare (3 to 8 minutes): the next buddy peek over the notch.
 const T_BPEEK: usize = 23;
 const T_AUTO_HIDE_TIP: usize = 24;
+const T_LAUNCH_HOTKEY: usize = 25;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
@@ -190,6 +192,10 @@ pub enum Act {
     AppGridScroll,
     AppPickerScroll,
     AppSmallIcons(bool),
+    AddHotkey,
+    HotkeyField(usize),
+    SaveHotkey,
+    CancelHotkey,
     /// the app list took too long: ask again
     AppRetry,
     /// look for new / changed apps again (keeps showing the current list meanwhile)
@@ -250,6 +256,13 @@ struct ShelfBox {
     bounds: Option<Rect>,
     previous_selection: Vec<usize>,
     additive: bool,
+}
+
+#[derive(Default)]
+pub struct HotkeyEditor {
+    pub fields: [Vec<u16>; 2],
+    pub active: usize,
+    pub error: Option<&'static str>,
 }
 
 // ------------------------------------------------------------------ spring
@@ -441,6 +454,8 @@ pub struct App {
     pub app_filter: String,
     pub app_scroll: usize,
     pub app_grid_row: usize,
+    pub hotkey_editor: Option<HotkeyEditor>,
+    pending_hotkey: Option<Hotkey>,
     /// icons of the rows shown so far, by app id
     pub picker_icons: Vec<(String, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
     /// seconds, for spinners
@@ -614,6 +629,8 @@ impl App {
             app_filter: String::new(),
             app_scroll: 0,
             app_grid_row: 0,
+            hotkey_editor: None,
+            pending_hotkey: None,
             picker_icons: Vec::new(),
             spin_t: 0.0,
             power_confirm: None,
@@ -1211,6 +1228,14 @@ impl App {
             T_PASTE => {
                 self.kill_timer(T_PASTE);
                 sys::send_ctrl_v();
+            }
+            T_LAUNCH_HOTKEY => {
+                self.kill_timer(T_LAUNCH_HOTKEY);
+                if let Some(hotkey) = self.pending_hotkey.take() {
+                    if !hotkey.send() {
+                        self.pill_alert("快捷键未发送", 6);
+                    }
+                }
             }
             _ => {}
         }
@@ -1928,7 +1953,7 @@ impl App {
             if delta != 0 && self.scroll_app_picker_to(row) {
                 self.render();
             }
-        } else if self.page == Page::Apps && !self.apps_drop_hover {
+        } else if self.page == Page::Apps && self.hotkey_editor.is_none() && !self.apps_drop_hover {
             if delta != 0 {
                 let rows = (delta.unsigned_abs() as usize / 120).max(1);
                 let row = if delta < 0 { self.app_grid_row.saturating_add(rows) }
@@ -2109,7 +2134,17 @@ impl App {
             }
             Act::Launch(i) => {
                 if let Some(e) = self.apps.get(i) {
-                    sys::open_app(&e.target, &e.args);
+                    if Hotkey::is_target(&e.target) {
+                        let Some(hotkey) = Hotkey::from_target(&e.target) else {
+                            self.buddy_say("快捷键格式无效", 4000);
+                            return;
+                        };
+                        self.finish_entry(false, true);
+                        self.pending_hotkey = Some(hotkey);
+                        self.set_timer(T_LAUNCH_HOTKEY, 100);
+                    } else {
+                        sys::open_app(&e.target, &e.args);
+                    }
                     self.pinned = false;
                     self.set_expanded(false);
                 }
@@ -2249,6 +2284,18 @@ impl App {
                     store::save_config(&self.cfg);
                 }
             }
+            Act::AddHotkey => {
+                self.finish_entry(false, false);
+                self.start_entry();
+                self.hotkey_editor = Some(HotkeyEditor::default());
+            }
+            Act::HotkeyField(i) => {
+                if let Some(form) = &mut self.hotkey_editor {
+                    form.active = i.min(form.fields.len() - 1);
+                }
+            }
+            Act::SaveHotkey => self.finish_entry(true, true),
+            Act::CancelHotkey => self.finish_entry(false, true),
             Act::AppPick(i) => {
                 let item = self.app_view().get(i).map(|(n, id)| (n.clone(), id.clone()));
                 if let Some((name, id)) = item {
@@ -2438,13 +2485,17 @@ impl App {
         self.kill_timer(T_LEAVE);
     }
 
-    /// `commit`: keep the text as a new task. `refocus`: hand focus back to the
+    /// `commit`: accept the edit. `refocus`: hand focus back to the
     /// window that had it before.
     pub fn finish_entry(&mut self, commit: bool, refocus: bool) {
+        if commit && self.hotkey_editor.is_some() && !self.save_hotkey() {
+            return;
+        }
         let Some(buf) = self.entering.take() else {
             return;
         };
         self.make_activatable(false);
+        let hotkey = self.hotkey_editor.take().is_some();
         let timer = std::mem::take(&mut self.entry_timer);
         let search = std::mem::take(&mut self.entry_search);
         if search && !commit {
@@ -2465,7 +2516,7 @@ impl App {
                 self.timer_start = Some(Instant::now());
                 self.after_timer_change();
             }
-        } else if commit && !search {
+        } else if commit && !search && !hotkey {
             let s = String::from_utf16_lossy(&buf).trim().to_string();
             if !s.is_empty() && self.todos.len() < MAX_TODO {
                 self.todos.push(Todo {
@@ -2487,6 +2538,10 @@ impl App {
     }
 
     pub fn on_char(&mut self, c: u16) {
+        if self.hotkey_editor.is_some() {
+            self.on_hotkey_char(c);
+            return;
+        }
         enum Do {
             Commit,
             Cancel,
@@ -2616,6 +2671,7 @@ impl App {
             .skip(self.app_grid_start())
             .take(columns * rows)
             .map(|e| {
+                if Hotkey::is_target(&e.target) { return None; }
                 let icon = if e.target.starts_with("shell:AppsFolder") {
                     sys::shell_icon(&e.target)?
                 } else {
@@ -2692,6 +2748,57 @@ impl App {
             }
         }
         apps.len() > self.apps.len() && self.update_apps(apps)
+    }
+
+    fn on_hotkey_char(&mut self, c: u16) {
+        match c {
+            0x0d => self.finish_entry(true, true),
+            0x1b => self.finish_entry(false, true),
+            c => {
+                let Some(form) = &mut self.hotkey_editor else { return };
+                let field = &mut form.fields[form.active];
+                match c {
+                    0x08 => { field.pop(); }
+                    0x09 => form.active = (form.active + 1) % form.fields.len(),
+                    0x16 => {
+                        if let Some(text) = sys::clipboard_text(self.hwnd) {
+                            let limit = 80usize.saturating_sub(field.len());
+                            field.extend(text.lines().next().unwrap_or("").encode_utf16().take(limit));
+                        }
+                    }
+                    0x7f => delete_word(field),
+                    c if c >= 0x20 && field.len() < 80 => field.push(c),
+                    _ => {}
+                }
+                form.error = None;
+            }
+        }
+        self.render();
+    }
+
+    fn save_hotkey(&mut self) -> bool {
+        let Some(form) = &self.hotkey_editor else { return false };
+        let chord = String::from_utf16_lossy(&form.fields[0]);
+        let name = String::from_utf16_lossy(&form.fields[1]).replace('|', " ");
+        let error = match Hotkey::parse(&chord) {
+            None => "请输入有效的组合键，例如 Ctrl+Alt+K",
+            Some(hotkey) => {
+                if self.apps.iter().any(|e| Hotkey::from_target(&e.target).as_ref() == Some(&hotkey)) {
+                    "这个快捷键已经固定"
+                } else {
+                    let name = if name.trim().is_empty() { hotkey.label() } else { name.trim().to_owned() };
+                    if self.pin_apps([AppEntry { name, target: hotkey.target(), args: String::new() }]) {
+                        return true;
+                    }
+                    "无法保存快捷键"
+                }
+            }
+        };
+        if let Some(form) = &mut self.hotkey_editor {
+            form.error = Some(error);
+            form.active = 0;
+        }
+        false
     }
 
     /// Put the tab highlight straight under the current page (no slide).
@@ -4040,6 +4147,18 @@ mod preview {
                 }
             }
         }
+        a.page = Page::Apps;
+        a.snap_tab();
+        a.hotkey_editor = Some(HotkeyEditor::default());
+        page_shot(&a, "app_add_hotkey");
+        a.hotkey_editor = None;
+        a.apps.push(AppEntry {
+            name: "Win+V".into(),
+            target: "hotkey:Win+V".into(),
+            args: String::new(),
+        });
+        page_shot(&a, "apps_with_hotkey");
+        a.apps.pop();
         // Todo: typing and completing a task
         a.page = Page::Todo;
         a.snap_tab();

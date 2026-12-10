@@ -945,6 +945,10 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.text("松开鼠标即可固定应用", area, &f.body, T1.fade(ca), Align::Center);
         return;
     }
+    if let Some(form) = &a.hotkey_editor {
+        page_hotkey_editor(a, form, ca, hits);
+        return;
+    }
     if a.picking {
         page_app_picker(a, ca, hits);
         return;
@@ -973,14 +977,19 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.fill_rrect(rect, if small { 10.0 } else { 16.0 }, Color::white((0.05 + 0.07 * k) * ca));
         let icon_y = rect.y + if small { 5.0 } else { 10.0 };
         let ic = Rect::new(rect.cx() - icon_size * 0.5, icon_y, icon_size, icon_size);
-        match a.app_icons.get(slot).and_then(|b| b.as_ref()) {
-            Some(bmp) => g.draw_bitmap(bmp, ic, 0.0, ca),
-            None => {
-                let hue = name_color(&e.name);
-                g.fill_circle(ic.cx(), ic.cy(), icon_size * 0.5, hue.fade(ca));
-                let letter: String = e.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                g.text(&letter, ic, if small { &f.small } else { &f.title },
-                    Color(0.0, 0.0, 0.0, 0.75 * ca), Align::Center);
+        if crate::hotkey::Hotkey::is_target(&e.target) {
+            g.fill_circle(ic.cx(), ic.cy(), icon_size * 0.5, a.accent.fade(0.20 * ca));
+            g.icon('\u{E765}', ic, if small { &f.icon14 } else { &f.icon22 }, a.accent.fade(ca));
+        } else {
+            match a.app_icons.get(slot).and_then(|b| b.as_ref()) {
+                Some(bmp) => g.draw_bitmap(bmp, ic, 0.0, ca),
+                None => {
+                    let hue = name_color(&e.name);
+                    g.fill_circle(ic.cx(), ic.cy(), icon_size * 0.5, hue.fade(ca));
+                    let letter: String = e.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+                    g.text(&letter, ic, if small { &f.small } else { &f.title },
+                        Color(0.0, 0.0, 0.0, 0.75 * ca), Align::Center);
+                }
             }
         }
         let name_y = ic.y + ic.h + if small { 1.0 } else { 6.0 };
@@ -1005,7 +1014,8 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         Act::AppSmallIcons(small));
     g.text("可拖入 EXE 或快捷方式", Rect::new(166.0, 188.0, 166.0, 20.0), &f.tiny, T3.fade(ca), Align::Left);
     for (act, label, x) in [
-        (Act::AppAdd, "添加应用", EXP_W - 138.0),
+        (Act::AppAdd, "添加应用", EXP_W - 254.0),
+        (Act::AddHotkey, "添加快捷键", EXP_W - 138.0),
     ] {
         let button = Rect::new(x, 187.0, 110.0, 22.0);
         hits.push(Hit { r: button, act });
@@ -1044,6 +1054,55 @@ fn draw_scrollbar(a: &App, ca: f32, hits: &mut Vec<Hit>, act: Act, track: Rect, 
     a.gfx.fill_rrect(rail, 2.0, Color::white(0.10 * ca));
     let color = if hot(a, act) { a.accent } else { T3 };
     a.gfx.fill_rrect(Rect::new(rail.x, thumb.y, rail.w, thumb.h), 2.0, color.fade(ca));
+}
+
+fn page_hotkey_editor(a: &App, form: &HotkeyEditor, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    g.fill_rrect(Rect::new(24.0, 8.0, EXP_W - 48.0, 187.0), 18.0, SURF.fade(ca));
+    g.text("添加快捷键", Rect::new(44.0, 20.0, 200.0, 28.0), &f.title, T1.fade(ca), Align::Left);
+    for (i, (label, placeholder, field)) in [
+        ("组合键", "例如 Ctrl+Alt+K", Rect::new(44.0, 76.0, 258.0, 38.0)),
+        ("图标名称", "可选，默认显示组合键", Rect::new(316.0, 76.0, 240.0, 38.0)),
+    ].into_iter().enumerate() {
+        let active = a.page == Page::Apps && form.active == i;
+        g.text(label, Rect::new(field.x, 54.0, field.w, 20.0), &f.small, T2.fade(ca), Align::Left);
+        hits.push(Hit { r: field, act: Act::HotkeyField(i) });
+        g.fill_rrect(field, 10.0, Color::white(0.08 * ca));
+        if active {
+            g.stroke_rrect(field, 10.0, a.accent.fade(0.85 * ca), 1.0);
+        }
+        let text = String::from_utf16_lossy(&form.fields[i]);
+        let input = Rect::new(field.x + 12.0, field.y, field.w - 24.0, field.h);
+        if text.is_empty() {
+            let inset = if active { 6.0 } else { 0.0 };
+            let hint = Rect::new(input.x + inset, input.y, input.w - inset, input.h);
+            g.text(placeholder, hint, &f.body, T3.fade(ca), Align::Left);
+        }
+        if active {
+            g.text(&format!("{text}│"), input, &f.body, T1.fade(ca), Align::Left);
+        } else if !text.is_empty() {
+            g.text(&text, input, &f.body, T1.fade(ca), Align::Left);
+        }
+    }
+    let (message, color) = match form.error {
+        Some(message) => (message, C_PINK),
+        None => ("保存后，点击图标发送快捷键。", T3),
+    };
+    g.text(message, Rect::new(44.0, 124.0, 512.0, 22.0), &f.small, color.fade(ca), Align::Left);
+    for (act, label, x, primary) in [
+        (Act::CancelHotkey, "取消", 368.0, false),
+        (Act::SaveHotkey, "保存", 466.0, true),
+    ] {
+        let button = Rect::new(x, 154.0, 90.0, 30.0);
+        hits.push(Hit { r: button, act });
+        let on = hot(a, act);
+        let fill = if primary { a.accent.fade(if on { 1.0 } else { 0.9 }) }
+            else if on { HOVER } else { SURF };
+        let color = if primary { BLACK } else { T1 };
+        g.fill_rrect(button, 14.0, fill.fade(ca));
+        g.text(label, button, &f.small, color.fade(ca), Align::Center);
+    }
 }
 
 fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {

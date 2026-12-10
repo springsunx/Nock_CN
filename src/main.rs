@@ -15,6 +15,8 @@ mod app;
 mod bar;
 #[cfg(windows)]
 mod buddy;
+#[cfg(windows)]
+mod hotkey;
 mod cal;
 mod cast;
 mod game;
