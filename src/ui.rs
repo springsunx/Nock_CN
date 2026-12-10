@@ -16,6 +16,7 @@ const HOVER: Color = Color::white(0.17);
 
 /// How far the page area sits below the top of the open panel (the tab row is above it).
 pub const CONTENT_Y: f32 = 40.0;
+pub const SHELF_GRID: Rect = Rect::new(12.0, CONTENT_Y, EXP_W - 24.0, 185.0);
 
 pub fn draw(a: &App, w: f32, h: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
@@ -526,6 +527,12 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     for h in &mut hits[start..] {
         h.r.y += CONTENT_Y;
     }
+    if a.page == Page::Shelf {
+        if let Some(bounds) = a.shelf_selection_box() {
+            g.fill_rrect(bounds, 0.0, a.accent.fade(0.16 * ca));
+            g.stroke_rrect(bounds, 0.0, a.accent.fade(0.9 * ca), 1.0);
+        }
+    }
 }
 
 // ----------------------------------------------------------------- media ----
@@ -929,55 +936,114 @@ fn spinner(g: &Gfx, cx: f32, cy: f32, r: f32, t: f32, col: Color, ca: f32) {
 }
 
 fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    if a.apps_drop_hover {
+        let area = Rect::new(20.0, 2.0, EXP_W - 40.0, 202.0);
+        g.fill_rrect(area, 18.0, a.accent.fade(0.14 * ca));
+        g.stroke_rrect(area, 18.0, a.accent.fade(0.9 * ca), 2.0);
+        g.text("松开鼠标即可固定应用", area, &f.body, T1.fade(ca), Align::Center);
+        return;
+    }
     if a.picking {
         page_app_picker(a, ca, hits);
         return;
     }
-    let g = &a.gfx;
-    let f = &g.fonts;
-    let (cols, tw, th) = (6usize, 88.0, 86.0);
-    let gap = (EXP_W - 56.0 - cols as f32 * tw) / (cols as f32 - 1.0);
+    let small = a.cfg.app_small_icons;
+    let (columns, rows) = a.app_grid_shape();
+    let (tw, th, row_gap, icon_size) = if small { (64.0, 54.0, 5.0, 24.0) } else { (88.0, 84.0, 8.0, 36.0) };
+    let gap = (EXP_W - 56.0 - columns as f32 * tw) / (columns as f32 - 1.0);
     let cell = |i: usize| {
-        let (c, r) = (i % cols, i / cols);
-        Rect::new(28.0 + c as f32 * (tw + gap), 6.0 + r as f32 * (th + 8.0), tw, th)
+        let (c, r) = (i % columns, i / columns);
+        Rect::new(28.0 + c as f32 * (tw + gap), 6.0 + r as f32 * (th + row_gap), tw, th)
     };
-    for (i, e) in a.apps.iter().enumerate().take(12) {
-        let rect = cell(i);
+    let start = a.app_grid_start();
+    let entries = a.apps.iter().skip(start).take(columns * rows);
+    for (slot, e) in entries.enumerate() {
+        let i = start + slot;
+        let rect = cell(slot);
         let act = Act::Launch(i);
         hits.push(Hit { r: rect, act });
-        let x = Rect::new(rect.x + rect.w - 22.0, rect.y + 3.0, 19.0, 19.0);
+        let remove_size = if small { 16.0 } else { 19.0 };
+        let x = Rect::new(rect.x + rect.w - remove_size - 3.0, rect.y + 3.0, remove_size, remove_size);
         let xact = Act::AppUnpin(i);
         hits.push(Hit { r: x, act: xact });
         let over = hot(a, act) || hot(a, xact);
         let k = hot_k(a, act).max(hot_k(a, xact));
-        g.fill_rrect(rect, 16.0, Color::white((0.05 + 0.07 * k) * ca));
-        let ic = Rect::new(rect.cx() - 18.0, rect.y + 10.0, 36.0, 36.0);
-        match a.app_icons.get(i).and_then(|b| b.as_ref()) {
+        g.fill_rrect(rect, if small { 10.0 } else { 16.0 }, Color::white((0.05 + 0.07 * k) * ca));
+        let icon_y = rect.y + if small { 5.0 } else { 10.0 };
+        let ic = Rect::new(rect.cx() - icon_size * 0.5, icon_y, icon_size, icon_size);
+        match a.app_icons.get(slot).and_then(|b| b.as_ref()) {
             Some(bmp) => g.draw_bitmap(bmp, ic, 0.0, ca),
             None => {
                 let hue = name_color(&e.name);
-                g.fill_circle(ic.cx(), ic.cy(), 18.0, hue.fade(ca));
+                g.fill_circle(ic.cx(), ic.cy(), icon_size * 0.5, hue.fade(ca));
                 let letter: String = e.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                g.text(&letter, ic, &g.fonts.title, Color(0.0, 0.0, 0.0, 0.75 * ca), Align::Center);
+                g.text(&letter, ic, if small { &f.small } else { &f.title },
+                    Color(0.0, 0.0, 0.0, 0.75 * ca), Align::Center);
             }
         }
-        g.text(&e.name, Rect::new(rect.x + 4.0, rect.y + 52.0, rect.w - 8.0, 24.0), &f.tiny, T2.fade(ca), Align::Center);
+        let name_y = ic.y + ic.h + if small { 1.0 } else { 6.0 };
+        g.text(&e.name, Rect::new(rect.x + 4.0, name_y, rect.w - 8.0, rect.y + rect.h - name_y - 4.0),
+            &f.tiny, T2.fade(ca), Align::Center);
         if over {
             // unpin
-            g.fill_circle(x.cx(), x.cy(), 8.5, Color(0.0, 0.0, 0.0, 0.75 * ca));
+            g.fill_circle(x.cx(), x.cy(), remove_size * 0.5 - 1.0, Color(0.0, 0.0, 0.0, 0.75 * ca));
             g.icon('\u{E711}', x, &f.icon14, (if hot(a, xact) { Color(1.0, 0.5, 0.5, 1.0) } else { T1 }).fade(ca));
         }
     }
-    if a.apps.len() < 12 {
-        let rect = cell(a.apps.len());
-        hits.push(Hit { r: rect, act: Act::AppAdd });
-        let on = hot(a, Act::AppAdd);
-        g.fill_rrect(rect, 16.0, Color::white((if on { 0.12 } else { 0.04 }) * ca));
-        g.stroke_rrect(rect, 16.0, Color::white((if on { 0.35 } else { 0.14 }) * ca), 1.0);
-        g.fill_circle(rect.cx(), rect.y + 28.0, 18.0, a.accent.fade((if on { 0.4 } else { 0.22 }) * ca));
-        g.icon('\u{E710}', Rect::new(rect.cx() - 18.0, rect.y + 10.0, 36.0, 36.0), &f.icon14, a.accent.fade(ca));
-        g.text("添加应用", Rect::new(rect.x + 4.0, rect.y + 52.0, rect.w - 8.0, 24.0), &f.tiny, T2.fade(ca), Align::Center);
+    if a.apps.is_empty() {
+        g.text("暂无固定应用", Rect::new(24.0, 65.0, EXP_W - 48.0, 44.0),
+            &f.body, T3.fade(ca), Align::Center);
     }
+    let track = Rect::new(EXP_W - 23.0, 8.0, 12.0, 170.0);
+    if let Some(thumb) = a.apps_thumb(track) {
+        draw_scrollbar(a, ca, hits, Act::AppGridScroll, track, thumb);
+    }
+    draw_view_switch(a, ca, hits, Rect::new(28.0, 187.0, 124.0, 22.0),
+        [(Act::AppSmallIcons(false), "大图标"), (Act::AppSmallIcons(true), "小图标")],
+        Act::AppSmallIcons(small));
+    g.text("可拖入 EXE 或快捷方式", Rect::new(166.0, 188.0, 166.0, 20.0), &f.tiny, T3.fade(ca), Align::Left);
+    for (act, label, x) in [
+        (Act::AppAdd, "添加应用", EXP_W - 138.0),
+    ] {
+        let button = Rect::new(x, 187.0, 110.0, 22.0);
+        hits.push(Hit { r: button, act });
+        g.fill_rrect(button, 11.0, (if hot(a, act) { HOVER } else { SURF }).fade(ca));
+        g.text(label, button, &f.small, T1.fade(ca), Align::Center);
+    }
+}
+
+fn draw_view_switch(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, options: [(Act, &str); 2], active: Act) {
+    let g = &a.gfx;
+    g.fill_rrect(r, 11.0, SURF.fade(ca));
+    for (i, (act, label)) in options.into_iter().enumerate() {
+        let half = r.w * 0.5;
+        let button = Rect::new(r.x + half * i as f32, r.y, half, r.h);
+        hits.push(Hit { r: button, act });
+        let selected = act == active;
+        if selected || hot(a, act) {
+            let fill = if selected { a.accent.fade(0.30) } else { HOVER };
+            let inset = Rect::new(button.x + 2.0, button.y + 2.0, button.w - 4.0, button.h - 4.0);
+            g.fill_rrect(inset, 9.0, fill.fade(ca));
+        }
+        g.text(label, button, &g.fonts.tiny, (if selected { T1 } else { T2 }).fade(ca), Align::Center);
+    }
+}
+
+pub(crate) fn scroll_thumb(track: Rect, visible: usize, max: usize, row: usize) -> Option<Rect> {
+    if max == 0 { return None; }
+    let height = (track.h * visible as f32 / (max + visible) as f32).clamp(20.0, track.h - 1.0);
+    let y = track.y + (track.h - height) * row.min(max) as f32 / max as f32;
+    Some(Rect::new(track.x, y, track.w, height))
+}
+
+fn draw_scrollbar(a: &App, ca: f32, hits: &mut Vec<Hit>, act: Act, track: Rect, thumb: Rect) {
+    hits.push(Hit { r: track, act });
+    let rail = Rect::new(track.x + 4.0, track.y, 4.0, track.h);
+    a.gfx.fill_rrect(rail, 2.0, Color::white(0.10 * ca));
+    let color = if hot(a, act) { a.accent } else { T3 };
+    a.gfx.fill_rrect(Rect::new(rail.x, thumb.y, rail.w, thumb.h), 2.0, color.fade(ca));
 }
 
 fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
@@ -991,41 +1057,92 @@ fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.text("松开鼠标即可暂存文件", area, &f.body, T1.fade(ca), Align::Center);
         return;
     }
+    let mode = Rect::new(26.0, 186.0, 99.0, 22.0);
+    hits.push(Hit { r: mode, act: Act::ShelfOpenMode });
+    g.fill_rrect(mode, 11.0, (if hot(a, Act::ShelfOpenMode) { HOVER } else { SURF }).fade(ca));
+    let double = a.cfg.shelf_double_click;
+    g.text(
+        if double { "双击打开" } else { "单击打开" },
+        Rect::new(mode.x + 7.0, mode.y, 55.0, mode.h),
+        &f.tiny, T1.fade(ca), Align::Center,
+    );
+    let switch = Rect::new(mode.x + 69.0, mode.cy() - 5.0, 22.0, 10.0);
+    g.fill_rrect(switch, 5.0, (if double { a.accent } else { T3 }).fade(ca));
+    g.fill_circle(switch.x + if double { 16.0 } else { 6.0 }, switch.cy(), 3.5, Color::white(ca));
+    let list = a.cfg.shelf_list_view;
+    draw_view_switch(a, ca, hits, Rect::new(137.0, mode.y, 88.0, mode.h),
+        [(Act::ShelfListView(false), "图标"), (Act::ShelfListView(true), "列表")],
+        Act::ShelfListView(list));
+    let selection = if a.shelf_selection.is_empty() {
+        "拖动框选 · Ctrl / Shift 多选".to_owned()
+    } else {
+        format!("已选 {} 项", a.shelf_selection.len())
+    };
+    if !a.shelf.is_empty() {
+        g.text(&selection, Rect::new(237.0, mode.y, 173.0, mode.h), &f.tiny, T3.fade(ca), Align::Left);
+        let clear = Rect::new(EXP_W - 88.0, mode.y, 62.0, mode.h);
+        hits.push(Hit { r: clear, act: Act::ShelfClear });
+        g.text("全部清空", clear, &f.tiny, (if hot(a, Act::ShelfClear) { T1 } else { T3 }).fade(ca), Align::Right);
+    }
+    let add = Rect::new(EXP_W - 178.0, mode.y, 82.0, mode.h);
+    hits.push(Hit { r: add, act: Act::ShelfAdd });
+    g.fill_rrect(add, 11.0, (if hot(a, Act::ShelfAdd) { HOVER } else { SURF }).fade(ca));
+    g.text("添加文件", add, &f.tiny, T1.fade(ca), Align::Center);
     if a.shelf.is_empty() {
-        g.stroke_rrect(area, 18.0, Color::white(0.14 * ca), 1.0);
-        g.icon('\u{E896}', Rect::new(area.cx() - 20.0, 62.0, 40.0, 40.0), &f.icon22, a.accent.fade(ca));
-        g.text("将文件拖到这里暂存", Rect::new(area.x, 108.0, area.w, 24.0), &f.body, T1.fade(ca), Align::Center);
-        g.text("拖出即可将文件移交给其他应用，也可以点击打开。", Rect::new(area.x, 132.0, area.w, 22.0), &f.small, T3.fade(ca), Align::Center);
+        g.stroke_rrect(Rect::new(area.x, area.y, area.w, 176.0), 18.0, Color::white(0.14 * ca), 1.0);
+        g.icon('\u{E896}', Rect::new(area.cx() - 20.0, 44.0, 40.0, 40.0), &f.icon22, a.accent.fade(ca));
+        g.text("将文件拖到这里暂存", Rect::new(area.x, 90.0, area.w, 24.0), &f.body, T1.fade(ca), Align::Center);
+        g.text("也可以使用「添加文件」或 Ctrl+V", Rect::new(area.x, 116.0, area.w, 22.0), &f.small, T3.fade(ca), Align::Center);
         return;
     }
-    let (cols, tw, th) = (6usize, 88.0, 86.0);
-    let gap = (EXP_W - 56.0 - cols as f32 * tw) / (cols as f32 - 1.0);
-    for (i, path) in a.shelf.iter().enumerate() {
-        let (c, r) = (i % cols, i / cols);
-        let rect = Rect::new(28.0 + c as f32 * (tw + gap), 4.0 + r as f32 * (th + 6.0), tw, th);
+    let (columns, rows) = a.shelf_shape();
+    let start = a.shelf_start();
+    let files = a.shelf.iter().skip(start).take(columns * rows);
+    for (slot, path) in files.enumerate() {
+        let i = start + slot;
+        let row = (slot / columns) as f32;
+        let (rect, radius) = if list {
+            (Rect::new(28.0, 4.0 + row * 30.0, EXP_W - 56.0, 26.0), 8.0)
+        } else {
+            let column = (slot % columns) as f32;
+            let step = (EXP_W - 56.0 - 88.0) / (columns - 1) as f32;
+            (Rect::new(28.0 + column * step, 4.0 + row * 92.0, 88.0, 86.0), 16.0)
+        };
         let act = Act::ShelfItem(i);
         hits.push(Hit { r: rect, act });
-        let x = Rect::new(rect.x + rect.w - 22.0, rect.y + 3.0, 19.0, 19.0);
+        let x = Rect::new(rect.x + rect.w - 22.0, rect.y + if list { 3.5 } else { 3.0 }, 19.0, 19.0);
         let xact = Act::ShelfDel(i);
         hits.push(Hit { r: x, act: xact });
         let over = hot(a, act) || hot(a, xact);
         let k = hot_k(a, act).max(hot_k(a, xact));
-        g.fill_rrect(rect, 16.0, Color::white((0.05 + 0.07 * k) * ca));
-        let ic = Rect::new(rect.cx() - 18.0, rect.y + 10.0, 36.0, 36.0);
-        let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
-        match a.shelf_icons.get(i).and_then(|b| b.as_ref()) {
-            Some(bmp) => g.draw_bitmap(bmp, ic, 0.0, ca),
-            None => g.icon('\u{E8A5}', ic, &f.icon22, T2.fade(ca)),
+        if a.shelf_selection.contains(&i) {
+            g.fill_rrect(rect, radius, a.accent.fade((0.18 + 0.06 * k) * ca));
+            g.stroke_rrect(rect, radius, a.accent.fade(0.55 * ca), 1.0);
+        } else {
+            g.fill_rrect(rect, radius, Color::white((0.05 + 0.07 * k) * ca));
         }
-        g.text(&name, Rect::new(rect.x + 4.0, rect.y + 52.0, rect.w - 8.0, 24.0), &f.tiny, T2.fade(ca), Align::Center);
+        let (ic, text_rect, align) = if list {
+            (Rect::new(rect.x + 8.0, rect.cy() - 9.0, 18.0, 18.0),
+                Rect::new(rect.x + 34.0, rect.y, rect.w - 64.0, rect.h), Align::Left)
+        } else {
+            (Rect::new(rect.cx() - 18.0, rect.y + 10.0, 36.0, 36.0),
+                Rect::new(rect.x + 4.0, rect.y + 52.0, rect.w - 8.0, 24.0), Align::Center)
+        };
+        let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+        match a.shelf_icons.get(slot).and_then(|b| b.as_ref()) {
+            Some(bmp) => g.draw_bitmap(bmp, ic, 0.0, ca),
+            None => g.icon('\u{E8A5}', ic, if list { &f.icon14 } else { &f.icon22 }, T2.fade(ca)),
+        }
+        g.text(&name, text_rect, if list { &f.small } else { &f.tiny }, T2.fade(ca), align);
         if over {
             g.fill_circle(x.cx(), x.cy(), 8.5, Color(0.0, 0.0, 0.0, 0.75 * ca));
             g.icon('\u{E711}', x, &f.icon14, (if hot(a, xact) { Color(1.0, 0.5, 0.5, 1.0) } else { T1 }).fade(ca));
         }
     }
-    let clear = Rect::new(EXP_W - 24.0 - 78.0, 190.0, 78.0, 18.0);
-    hits.push(Hit { r: clear, act: Act::ShelfClear });
-    g.text("全部清空", clear, &f.tiny, (if hot(a, Act::ShelfClear) { T1 } else { T3 }).fade(ca), Align::Right);
+    let track = Rect::new(EXP_W - 23.0, 8.0, 12.0, 170.0);
+    if let Some(thumb) = a.shelf_thumb(track) {
+        draw_scrollbar(a, ca, hits, Act::ShelfScroll, track, thumb);
+    }
 }
 
 fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
@@ -1112,13 +1229,9 @@ fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         let (label, col) = if pinned { ("\u{2713} 已固定", T3) } else if on { ("固定到面板", a.accent) } else { ("", T3) };
         g.text(label, Rect::new(r.x + r.w - 130.0, r.y, 120.0, r.h), &f.small, col.fade(ca), Align::Right);
     }
-    // a thin scroll bar when there is more than fits
-    if view.len() > PICK_ROWS {
-        let track = Rect::new(list.x + list.w - 5.0, list.y, 3.0, PICK_ROWS as f32 * 32.0 - 4.0);
-        g.fill_rrect(track, 1.5, Color::white(0.08 * ca));
-        let hgt = track.h * PICK_ROWS as f32 / view.len() as f32;
-        let y = track.y + (track.h - hgt) * a.app_scroll as f32 / (view.len() - PICK_ROWS) as f32;
-        g.fill_rrect(Rect::new(track.x, y, 3.0, hgt), 1.5, Color::white(0.3 * ca));
+    let track = Rect::new(list.x + list.w - 8.0, list.y, 12.0, list.h - 4.0);
+    if let Some(thumb) = scroll_thumb(track, PICK_ROWS, view.len().saturating_sub(PICK_ROWS), a.app_scroll) {
+        draw_scrollbar(a, ca, hits, Act::AppPickerScroll, track, thumb);
     }
 }
 

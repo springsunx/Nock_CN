@@ -659,7 +659,7 @@ impl Panel {
             Act::AppUnpin(i) => {
                 if i < self.apps.len() {
                     self.apps.remove(i);
-                    store::save_apps(&self.apps);
+                    let _ = store::save_apps(&self.apps);
                 }
             }
             Act::AppAdd | Act::AppRefresh => {
@@ -682,7 +682,7 @@ impl Panel {
                 if let Some((name, target)) = item {
                     if self.apps.len() < 12 && !self.apps.iter().any(|a| a.target == target) {
                         self.apps.push(AppEntry { name, target, args: String::new() });
-                        store::save_apps(&self.apps);
+                        let _ = store::save_apps(&self.apps);
                     }
                 }
             }

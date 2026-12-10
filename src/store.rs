@@ -94,6 +94,12 @@ pub struct Config {
     /// Windows panel tabs suppressed by the user, keyed by stable Page discriminants.
     #[cfg(windows)]
     pub hidden_tabs: u16,
+    #[cfg(windows)]
+    pub shelf_double_click: bool,
+    #[cfg(windows)]
+    pub shelf_list_view: bool,
+    #[cfg(windows)]
+    pub app_small_icons: bool,
     /// Fade the notch and bar out while a window covers the notch, and back in when it moves away.
     pub smart_hide: bool,
     /// Close the open panel when the pointer leaves it or another window comes to the front.
@@ -190,6 +196,12 @@ pub fn load_config() -> Config {
         auto_hide: false,
         #[cfg(windows)]
         hidden_tabs: 0,
+        #[cfg(windows)]
+        shelf_double_click: false,
+        #[cfg(windows)]
+        shelf_list_view: false,
+        #[cfg(windows)]
+        app_small_icons: false,
         smart_hide: false,
         auto_close: true,
         smart: true,
@@ -225,6 +237,12 @@ pub fn load_config() -> Config {
                 "start_menu" => cfg.start_menu = on,
                 "fs_hide" => cfg.fs_hide = on,
                 "auto_hide" => cfg.auto_hide = on,
+                #[cfg(windows)]
+                "shelf_double_click" => cfg.shelf_double_click = on,
+                #[cfg(windows)]
+                "shelf_list_view" => cfg.shelf_list_view = on,
+                #[cfg(windows)]
+                "app_small_icons" => cfg.app_small_icons = on,
                 #[cfg(windows)]
                 "hidden_tabs" => {
                     let mask = v.trim().parse::<u16>().unwrap_or(0) & WINDOWS_TAB_MASK;
@@ -307,8 +325,11 @@ pub fn save_config(c: &Config) {
     );
     #[cfg(windows)]
     let text = text + &format!(
-        "# 隐藏的面板标签（位掩码）\nhidden_tabs={}\n",
+        "# 隐藏的面板标签（位掩码）\nhidden_tabs={}\n# 暂存文件双击打开：1 开启，0 单击打开\nshelf_double_click={}\n# 暂存区视图：1 列表，0 图标\nshelf_list_view={}\n# 应用区视图：1 小图标，0 大图标\napp_small_icons={}\n",
         c.hidden_tabs,
+        b(c.shelf_double_click),
+        b(c.shelf_list_view),
+        b(c.app_small_icons),
     );
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
@@ -329,7 +350,7 @@ pub struct AppEntry {
 const DEFAULT_APPS: &str = "\
 # 刘海面板中固定的应用。每行一项，格式为 名称|目标|可选参数
 # 目标可以是 EXE 文件名、路径、文件夹、网址或 ms-settings: 等系统链接。
-# 面板显示前 12 项。
+# 应用超过两行时，可以滚动浏览。
 文件资源管理器|explorer.exe
 终端|wt.exe
 记事本|notepad.exe
@@ -349,9 +370,9 @@ Browser|https://www.google.com
 ";
 
 /// Write the pinned apps back (the picker pins and unpins from the panel).
-pub fn save_apps(apps: &[AppEntry]) {
+pub fn save_apps(apps: &[AppEntry]) -> std::io::Result<()> {
     #[cfg(windows)]
-    let header = "# 刘海面板中固定的应用。每行一项，格式为 名称|目标|可选参数\n# 可编辑此文件，也可在「应用」页使用添加和移除按钮。\n";
+    let header = "# 刘海面板中固定的应用。每行一项，格式为 名称|目标|可选参数\n# 可编辑此文件，也可在「应用」页添加应用。\n";
     #[cfg(not(windows))]
     let header = "# Pinned apps for the notch launcher. One per line:  Name|target|optional arguments\n# You can edit this file, or just use the + and x buttons in the Apps tab.\n";
     let mut text = String::from(header);
@@ -362,7 +383,13 @@ pub fn save_apps(apps: &[AppEntry]) {
         }
         text.push('\n');
     }
-    let _ = fs::write(apps_path(), text);
+    let path = apps_path();
+    let pending = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+    let result = fs::write(&pending, text).and_then(|()| fs::rename(&pending, &path));
+    if result.is_err() {
+        let _ = fs::remove_file(&pending);
+    }
+    result
 }
 
 pub fn load_apps() -> Vec<AppEntry> {
@@ -374,7 +401,7 @@ pub fn load_apps() -> Vec<AppEntry> {
             DEFAULT_APPS.to_string()
         }
     };
-    text.lines()
+    let entries = text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| {
@@ -387,9 +414,10 @@ pub fn load_apps() -> Vec<AppEntry> {
             } else {
                 Some(AppEntry { name, target, args })
             }
-        })
-        .take(12)
-        .collect()
+        });
+    #[cfg(not(windows))]
+    let entries = entries.take(12);
+    entries.collect()
 }
 
 // --------------------------------------------------------------- clipboard

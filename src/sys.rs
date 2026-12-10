@@ -1109,15 +1109,31 @@ pub fn reserve_top(hwnd: HWND, mon: &RECT, height_px: i32) {
 // ---------------------------------------------------------------- launching
 
 pub fn open(target: &str, args: &str) {
+    shell_open(target, args, None);
+}
+
+pub fn open_app(target: &str, args: &str) {
+    let path = Path::new(target);
+    let directory = if path.is_absolute() && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+        path.parent()
+    } else {
+        None
+    };
+    shell_open(target, args, directory);
+}
+
+fn shell_open(target: &str, args: &str, directory: Option<&Path>) {
     unsafe {
         let t = HSTRING::from(target);
         let a = HSTRING::from(args);
+        let dir = directory.map(|p| HSTRING::from(p.as_os_str()));
         let params = if args.is_empty() {
             PCWSTR::null()
         } else {
             PCWSTR(a.as_ptr())
         };
-        ShellExecuteW(None, w!("open"), &t, params, PCWSTR::null(), SW_SHOWNORMAL);
+        let dir = dir.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
+        ShellExecuteW(None, w!("open"), &t, params, dir, SW_SHOWNORMAL);
     }
 }
 

@@ -2,6 +2,7 @@
 //! single UI thread, driven purely by window messages and a few short-lived
 //! timers. When nothing is animating the process sits in GetMessage().
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,8 +31,6 @@ pub const COL_MEDIA_W: f32 = 296.0 + AUTO_HIDE_SPACE;
 pub const COL_TIMER_W: f32 = 132.0 + AUTO_HIDE_SPACE;
 pub const MARGIN: f32 = 24.0; // room for spring overshoot
 pub const MAX_TODO: usize = 5;
-/// Files the Shelf tab holds.
-pub const SHELF_MAX: usize = 12;
 
 /// Rows the app picker shows at once.
 pub const PICK_ROWS: usize = 5;
@@ -188,6 +187,9 @@ pub enum Act {
     AppUnpin(usize),
     AppDone,
     AppSearch,
+    AppGridScroll,
+    AppPickerScroll,
+    AppSmallIcons(bool),
     /// the app list took too long: ask again
     AppRetry,
     /// look for new / changed apps again (keeps showing the current list meanwhile)
@@ -210,6 +212,10 @@ pub enum Act {
     ShelfItem(usize),
     ShelfDel(usize),
     ShelfClear,
+    ShelfAdd,
+    ShelfOpenMode,
+    ShelfScroll,
+    ShelfListView(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -219,8 +225,31 @@ pub struct Hit {
 }
 
 #[derive(Clone, Copy)]
+enum ScrollPane {
+    Apps,
+    AppPicker,
+    Shelf,
+}
+
+#[derive(Clone, Copy)]
 enum Drag {
     Seek(Rect),
+    Scroll { track: Rect, thumb_height: f32, grab: f32, pane: ScrollPane },
+}
+
+#[derive(Clone, Copy)]
+struct ShelfPress {
+    index: usize,
+    x: f32,
+    y: f32,
+    plain: bool,
+}
+
+struct ShelfBox {
+    origin: (f32, f32),
+    bounds: Option<Rect>,
+    previous_selection: Vec<usize>,
+    additive: bool,
 }
 
 // ------------------------------------------------------------------ spring
@@ -341,12 +370,18 @@ pub struct App {
     /// files parked on the Shelf tab (full paths) and their icons
     pub shelf: Vec<String>,
     pub shelf_icons: Vec<Option<ID2D1Bitmap>>,
+    shelf_row: usize,
     /// a file is being dragged over the notch
     pub shelf_hover: bool,
+    pub apps_drop_hover: bool,
     /// the drag itself opened the panel, so closing it again if nothing is dropped
-    shelf_auto_open: bool,
-    /// pressed a shelf file: (index, x, y); becomes a drag once the pointer moves
-    shelf_press: Option<(usize, f32, f32)>,
+    drop_auto_open: bool,
+    shelf_press: Option<ShelfPress>,
+    shelf_box: Option<ShelfBox>,
+    pub shelf_selection: Vec<usize>,
+    shelf_anchor: Option<usize>,
+    panel_prev_fg: Option<HWND>,
+    shelf_picking: bool,
     /// our own drag-out is running (no auto-close meanwhile)
     shelf_out: bool,
     pub clip_filter: String,
@@ -405,6 +440,7 @@ pub struct App {
     pub app_load_t0: Option<Instant>,
     pub app_filter: String,
     pub app_scroll: usize,
+    pub app_grid_row: usize,
     /// icons of the rows shown so far, by app id
     pub picker_icons: Vec<(String, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
     /// seconds, for spinners
@@ -529,9 +565,16 @@ impl App {
             pins: store::load_pins(),
             shelf: store::load_shelf(),
             shelf_icons: Vec::new(),
+            shelf_row: 0,
             shelf_hover: false,
-            shelf_auto_open: false,
+            apps_drop_hover: false,
+            drop_auto_open: false,
             shelf_press: None,
+            shelf_box: None,
+            shelf_selection: Vec::new(),
+            shelf_anchor: None,
+            panel_prev_fg: None,
+            shelf_picking: false,
             shelf_out: false,
             clip_filter: String::new(),
             entry_search: false,
@@ -570,6 +613,7 @@ impl App {
             app_load_t0: None,
             app_filter: String::new(),
             app_scroll: 0,
+            app_grid_row: 0,
             picker_icons: Vec::new(),
             spin_t: 0.0,
             power_confirm: None,
@@ -1187,7 +1231,9 @@ impl App {
 
     fn can_auto_close(&self) -> bool {
         self.expanded && self.cfg.auto_close && !self.pinned && self.entering.is_none()
-            && self.drag.is_none() && !self.shelf_out
+            && self.drag.is_none() && self.shelf_press.is_none() && self.shelf_box.is_none()
+            && !self.shelf_picking
+            && !self.shelf_out && !self.shelf_hover && !self.apps_drop_hover
     }
 
     // ------------------------------------------------------ expand/collapse --
@@ -1214,8 +1260,8 @@ impl App {
         } else {
             self.page_t = 1.0;
             self.finish_entry(false, false);
-            self.drag = None;
-            self.seek_frac = None;
+            self.cancel_pointer_drag();
+            self.release_panel_focus(true);
             self.hot = None;
             self.hover.clear();
         }
@@ -1596,17 +1642,21 @@ impl App {
             }
             return;
         }
-        if let Some((i, x0, y0)) = self.shelf_press {
-            if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
-                self.shelf_press = None; // released somewhere we did not see
-            } else if (x - x0).hypot(y - y0) > 6.0 {
+        if self.shelf_box.is_some() {
+            self.update_shelf_box(x, y);
+            self.render();
+            return;
+        }
+        if let Some(press) = self.shelf_press {
+            if (x - press.x).hypot(y - press.y) > 6.0 {
                 self.shelf_press = None;
-                self.shelf_drag_out(i);
+                unsafe { let _ = ReleaseCapture(); }
+                self.shelf_drag_out(press.index);
                 return;
             }
         }
         if self.drag.is_some() {
-            self.apply_drag(x);
+            self.apply_drag(x, y);
             self.render();
             return;
         }
@@ -1702,31 +1752,100 @@ impl App {
             self.set_expanded(true);
             return;
         }
+        if self.page == Page::Shelf {
+            self.focus_panel();
+        }
         if let Some(act) = self.hit_at(x, y) {
             if let Act::ShelfItem(i) = act {
-                // a click opens the file, a drag takes it out: decided on release or move
-                self.shelf_press = Some((i, x, y));
+                let (ctrl, shift) = shelf_modifiers();
+                self.select_shelf_item(i, ctrl, shift);
+                if self.shelf_selection.contains(&i) {
+                    self.shelf_press = Some(ShelfPress {
+                        index: i, x, y, plain: !ctrl && !shift,
+                    });
+                    unsafe { SetCapture(self.hwnd); }
+                }
             } else {
                 self.do_act(act, x);
             }
-        } else if self.entering.is_some() {
-            // clicking elsewhere inside the notch keeps the text box open
+        } else if self.can_focus_shelf() && !self.shelf_hover && !self.shelf.is_empty()
+            && crate::ui::SHELF_GRID.contains(x, y)
+        {
+            self.begin_shelf_box(x, y, shelf_modifiers().0);
         }
         if self.anim_ms == 0 {
             self.render();
         }
     }
 
-    pub fn on_lbutton_up(&mut self) {
+    pub fn on_lbutton_double_click(&mut self, px: i32, py: i32) {
+        let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
+        if self.can_focus_shelf() && self.cfg.shelf_double_click && shelf_modifiers() == (false, false) {
+            if let Some(Act::ShelfItem(i)) = self.hit_at(x, y) {
+                if self.shelf_selection.as_slice() == [i] {
+                    self.shelf_open([i]);
+                    return;
+                }
+            }
+        }
+        self.on_lbutton_down(px, py);
+    }
+
+    pub fn on_capture_lost(&mut self) {
+        let slider = self.drag.is_some();
+        let shelf_scroll = matches!(self.drag, Some(Drag::Scroll { pane: ScrollPane::Shelf, .. }));
         self.mouse_down = false;
-        if let Some((i, ..)) = self.shelf_press.take() {
-            self.shelf_open(i);
+        self.drag = None;
+        self.seek_frac = None;
+        self.shelf_press = None;
+        let box_cancelled = if let Some(selection_box) = self.shelf_box.take() {
+            self.shelf_selection = selection_box.previous_selection;
+            true
+        } else {
+            false
+        };
+        if slider && !shelf_scroll {
+            self.release_panel_focus(true);
+        }
+        if slider || box_cancelled {
+            self.render();
+        }
+    }
+
+    fn cancel_pointer_drag(&mut self) {
+        let captured = self.drag.is_some() || self.shelf_press.is_some() || self.shelf_box.is_some();
+        self.on_capture_lost();
+        if captured && unsafe { GetCapture() == self.hwnd } {
+            unsafe { let _ = ReleaseCapture(); }
+        }
+    }
+
+    pub fn on_lbutton_up(&mut self, px: i32, py: i32) {
+        self.mouse_down = false;
+        let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
+        if self.shelf_box.is_some() {
+            self.update_shelf_box(x, y);
+            self.shelf_box = None;
+            self.shelf_anchor = self.shelf_selection.first().copied();
+            unsafe { let _ = ReleaseCapture(); }
+            self.render();
             return;
         }
-        let Some(d) = self.drag.take() else { return };
-        unsafe {
-            let _ = ReleaseCapture();
+        if let Some(press) = self.shelf_press.take() {
+            unsafe { let _ = ReleaseCapture(); }
+            if press.plain && self.hit_at(x, y) == Some(Act::ShelfItem(press.index)) {
+                if self.cfg.shelf_double_click {
+                    self.shelf_selection = vec![press.index];
+                    self.shelf_anchor = Some(press.index);
+                    self.render();
+                } else {
+                    self.shelf_open([press.index]);
+                }
+            }
+            return;
         }
+        self.apply_drag(x, y);
+        let Some(d) = self.drag.take() else { return };
         match d {
             Drag::Seek(_) => {
                 if let Some(f) = self.seek_frac.take() {
@@ -1740,25 +1859,47 @@ impl App {
                     }
                 }
             }
+            Drag::Scroll { .. } => {}
+        }
+        unsafe { let _ = ReleaseCapture(); }
+        if !matches!(d, Drag::Scroll { pane: ScrollPane::Shelf, .. }) {
+            self.release_panel_focus(true);
         }
         self.render();
     }
 
-    fn apply_drag(&mut self, x: f32) {
+    fn apply_drag(&mut self, x: f32, y: f32) {
         match self.drag {
             Some(Drag::Seek(r)) => {
                 self.seek_frac = Some(((x - r.x) / r.w).clamp(0.0, 1.0));
+            }
+            Some(Drag::Scroll { track, thumb_height, grab, pane }) => {
+                let fraction = ((y - track.y - grab) / (track.h - thumb_height)).clamp(0.0, 1.0);
+                let max = match pane {
+                    ScrollPane::Apps => self.max_app_grid_row(),
+                    ScrollPane::AppPicker => self.max_app_picker_row(),
+                    ScrollPane::Shelf => self.max_shelf_row(),
+                };
+                let row = (fraction * max as f32).round() as usize;
+                match pane {
+                    ScrollPane::Apps => self.scroll_apps_to(row),
+                    ScrollPane::AppPicker => self.scroll_app_picker_to(row),
+                    ScrollPane::Shelf => self.scroll_shelf_to(row),
+                };
             }
             None => {}
         }
     }
 
     fn start_drag(&mut self, d: Drag, x: f32) {
+        if !self.is_entering() {
+            self.focus_panel();
+        }
         self.drag = Some(d);
         unsafe {
             SetCapture(self.hwnd);
         }
-        self.apply_drag(x);
+        self.apply_drag(x, self.cursor_y);
     }
 
     pub fn on_wheel(&mut self, delta: i32, py: i32) {
@@ -1783,10 +1924,28 @@ impl App {
                 self.select_page(self.first_visible_page());
             }
         } else if self.page == Page::Apps && self.picking {
-            let max = self.app_view().len().saturating_sub(PICK_ROWS);
-            self.app_scroll = if delta < 0 { (self.app_scroll + 1).min(max) } else { self.app_scroll.saturating_sub(1) };
-            self.ensure_picker_icons();
-            self.render();
+            let row = if delta < 0 { self.app_scroll.saturating_add(1) } else { self.app_scroll.saturating_sub(1) };
+            if delta != 0 && self.scroll_app_picker_to(row) {
+                self.render();
+            }
+        } else if self.page == Page::Apps && !self.apps_drop_hover {
+            if delta != 0 {
+                let rows = (delta.unsigned_abs() as usize / 120).max(1);
+                let row = if delta < 0 { self.app_grid_row.saturating_add(rows) }
+                    else { self.app_grid_row.saturating_sub(rows) };
+                if self.scroll_apps_to(row) {
+                    self.render();
+                }
+            }
+        } else if self.page == Page::Shelf && delta != 0 && !self.shelf_hover && !self.shelf_out
+            && self.shelf_press.is_none() && self.shelf_box.is_none() && self.drag.is_none()
+        {
+            let rows = (delta.unsigned_abs() as usize / 120).max(1);
+            let row = if delta < 0 { self.shelf_row.saturating_add(rows) }
+                else { self.shelf_row.saturating_sub(rows) };
+            if self.scroll_shelf_to(row) {
+                self.render();
+            }
         } else if self.page == Page::Clipboard {
             let max = self.clip_view().len().saturating_sub(CLIP_ROWS);
             if delta < 0 {
@@ -1826,6 +1985,10 @@ impl App {
             return;
         }
         self.finish_entry(false, false);
+        self.cancel_pointer_drag();
+        if self.page == Page::Shelf {
+            self.release_panel_focus(true);
+        }
         self.prev_page = self.page;
         self.page = p;
         self.page_t = if self.expanded { 0.0 } else { 1.0 };
@@ -1854,7 +2017,12 @@ impl App {
             }
             Act::Pin => self.pinned = !self.pinned,
             Act::AutoHide => self.toggle_auto_hide(),
-            Act::Tab(p) => self.select_page(p),
+            Act::Tab(p) => {
+                self.select_page(p);
+                if p == Page::Shelf {
+                    self.focus_panel();
+                }
+            }
             Act::Prev => {
                 self.begin_skip(false);
                 let _ = self.media.tx.send(Cmd::Prev);
@@ -1941,7 +2109,7 @@ impl App {
             }
             Act::Launch(i) => {
                 if let Some(e) = self.apps.get(i) {
-                    sys::open(&e.target, &e.args);
+                    sys::open_app(&e.target, &e.args);
                     self.pinned = false;
                     self.set_expanded(false);
                 }
@@ -2052,34 +2220,70 @@ impl App {
                     self.entering = Some(self.app_filter.encode_utf16().collect());
                 }
             }
+            Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll => {
+                if let Some(track) = self.rect_of(act) {
+                    let (pane, thumb) = match act {
+                        Act::AppGridScroll => (ScrollPane::Apps, self.apps_thumb(track)),
+                        Act::AppPickerScroll => (
+                            ScrollPane::AppPicker,
+                            crate::ui::scroll_thumb(track, PICK_ROWS, self.max_app_picker_row(), self.app_scroll),
+                        ),
+                        _ => (ScrollPane::Shelf, self.shelf_thumb(track)),
+                    };
+                    if let Some(thumb) = thumb {
+                        let grab = if self.cursor_y >= thumb.y && self.cursor_y < thumb.y + thumb.h {
+                            self.cursor_y - thumb.y
+                        } else {
+                            thumb.h * 0.5
+                        };
+                        self.start_drag(Drag::Scroll { track, thumb_height: thumb.h, grab, pane }, x);
+                    }
+                }
+            }
+            Act::AppSmallIcons(small) => {
+                if self.cfg.app_small_icons != small {
+                    let first = self.app_grid_start();
+                    self.cfg.app_small_icons = small;
+                    self.app_grid_row = (first / self.app_grid_shape().0).min(self.max_app_grid_row());
+                    self.load_app_icons();
+                    store::save_config(&self.cfg);
+                }
+            }
             Act::AppPick(i) => {
                 let item = self.app_view().get(i).map(|(n, id)| (n.clone(), id.clone()));
                 if let Some((name, id)) = item {
                     let target = format!("shell:AppsFolder\\{id}");
-                    if !self.apps.iter().any(|a| a.target == target) {
-                        self.apps.push(store::AppEntry { name, target, args: String::new() });
-                        store::save_apps(&self.apps);
-                        self.load_app_icons();
-                    }
+                    self.pin_apps([AppEntry { name, target, args: String::new() }]);
                 }
             }
             Act::AppUnpin(i) => {
                 if i < self.apps.len() {
-                    self.apps.remove(i);
-                    store::save_apps(&self.apps);
-                    self.load_app_icons();
+                    let mut apps = self.apps.clone();
+                    apps.remove(i);
+                    self.update_apps(apps);
                 }
             }
-            Act::ShelfItem(i) => self.shelf_open(i),
-            Act::ShelfDel(i) => {
-                if i < self.shelf.len() {
-                    self.shelf.remove(i);
-                    self.shelf_changed();
-                }
-            }
+            Act::ShelfItem(i) => self.select_shelf_item(i, false, false),
+            Act::ShelfDel(i) => self.shelf_remove(&[i]),
             Act::ShelfClear => {
                 self.shelf.clear();
+                self.shelf_selection.clear();
+                self.shelf_anchor = None;
                 self.shelf_changed();
+            }
+            Act::ShelfAdd => self.open_shelf_picker(),
+            Act::ShelfOpenMode => {
+                self.cfg.shelf_double_click = !self.cfg.shelf_double_click;
+                store::save_config(&self.cfg);
+            }
+            Act::ShelfListView(list) => {
+                if self.cfg.shelf_list_view != list {
+                    let first = self.shelf_start();
+                    self.cfg.shelf_list_view = list;
+                    self.shelf_row = (first / self.shelf_shape().0).min(self.max_shelf_row());
+                    self.load_shelf_icons();
+                    store::save_config(&self.cfg);
+                }
             }
             Act::OpenSettings(k) => sys::open(SETTINGS_PAGES[k.min(SETTINGS_PAGES.len() - 1)], ""),
             Act::PowerRestart => self.power_press(1),
@@ -2337,6 +2541,9 @@ impl App {
 
     /// Our window lost focus while typing a task: cancel quietly.
     pub fn on_kill_focus(&mut self) {
+        if !self.shelf_picking {
+            self.release_panel_focus(false);
+        }
         if self.entering.is_some() {
             self.finish_entry(false, false);
             self.render();
@@ -2402,9 +2609,12 @@ impl App {
     }
 
     fn load_app_icons(&mut self) {
+        let (columns, rows) = self.app_grid_shape();
         self.app_icons = self
             .apps
             .iter()
+            .skip(self.app_grid_start())
+            .take(columns * rows)
             .map(|e| {
                 let icon = if e.target.starts_with("shell:AppsFolder") {
                     sys::shell_icon(&e.target)?
@@ -2420,7 +2630,69 @@ impl App {
             .collect();
     }
 
+    pub fn app_grid_shape(&self) -> (usize, usize) {
+        if self.cfg.app_small_icons { (8, 3) } else { (6, 2) }
+    }
+
+    pub fn app_grid_start(&self) -> usize {
+        self.app_grid_row * self.app_grid_shape().0
+    }
+
+    fn max_app_grid_row(&self) -> usize {
+        let (columns, rows) = self.app_grid_shape();
+        self.apps.len().div_ceil(columns).saturating_sub(rows)
+    }
+
+    pub fn apps_thumb(&self, track: Rect) -> Option<Rect> {
+        crate::ui::scroll_thumb(track, self.app_grid_shape().1, self.max_app_grid_row(), self.app_grid_row)
+    }
+
+    fn scroll_apps_to(&mut self, row: usize) -> bool {
+        let row = row.min(self.max_app_grid_row());
+        if row == self.app_grid_row { return false; }
+        self.app_grid_row = row;
+        self.hot = self.hit_at(self.cursor_x, self.cursor_y)
+            .filter(|act| *act == Act::AppGridScroll);
+        self.load_app_icons();
+        true
+    }
+
+    fn max_app_picker_row(&self) -> usize {
+        self.app_view().len().saturating_sub(PICK_ROWS)
+    }
+
+    fn scroll_app_picker_to(&mut self, row: usize) -> bool {
+        let row = row.min(self.max_app_picker_row());
+        if row == self.app_scroll { return false; }
+        self.app_scroll = row;
+        self.ensure_picker_icons();
+        true
+    }
+
+    fn update_apps(&mut self, apps: Vec<AppEntry>) -> bool {
+        if store::save_apps(&apps).is_err() {
+            self.buddy_say("无法保存固定的应用", 4000);
+            return false;
+        }
+        let added = apps.len() > self.apps.len();
+        self.apps = apps;
+        let max = self.max_app_grid_row();
+        self.app_grid_row = if added { max } else { self.app_grid_row.min(max) };
+        self.load_app_icons();
+        true
+    }
+
     // ------------------------------------------------------ motion polish --
+
+    fn pin_apps(&mut self, entries: impl IntoIterator<Item = AppEntry>) -> bool {
+        let mut apps = self.apps.clone();
+        for entry in entries {
+            if !apps.iter().any(|a| a.target.eq_ignore_ascii_case(&entry.target) && a.args == entry.args) {
+                apps.push(entry);
+            }
+        }
+        apps.len() > self.apps.len() && self.update_apps(apps)
+    }
 
     /// Put the tab highlight straight under the current page (no slide).
     pub(crate) fn snap_tab(&mut self) {
@@ -2542,10 +2814,43 @@ impl App {
 
     // ------------------------------------------------------------- shelf --
 
+    pub fn shelf_shape(&self) -> (usize, usize) {
+        if self.cfg.shelf_list_view { (1, 6) } else { (6, 2) }
+    }
+
+    pub fn shelf_start(&self) -> usize {
+        self.shelf_row * self.shelf_shape().0
+    }
+
+    fn max_shelf_row(&self) -> usize {
+        let (columns, rows) = self.shelf_shape();
+        self.shelf.len().div_ceil(columns).saturating_sub(rows)
+    }
+
+    pub fn shelf_thumb(&self, track: Rect) -> Option<Rect> {
+        crate::ui::scroll_thumb(track, self.shelf_shape().1, self.max_shelf_row(), self.shelf_row)
+    }
+
+    fn scroll_shelf_to(&mut self, row: usize) -> bool {
+        let row = row.min(self.max_shelf_row());
+        if row == self.shelf_row {
+            return false;
+        }
+        self.shelf_row = row;
+        if matches!(self.hot, Some(Act::ShelfItem(_) | Act::ShelfDel(_))) {
+            self.hot = None;
+        }
+        self.load_shelf_icons();
+        true
+    }
+
     fn load_shelf_icons(&mut self) {
+        let (columns, rows) = self.shelf_shape();
         self.shelf_icons = self
             .shelf
             .iter()
+            .skip(self.shelf_start())
+            .take(columns * rows)
             .map(|p| {
                 let icon = sys::file_icon(std::path::Path::new(p))?;
                 let bmp = self.gfx.bitmap_from_hicon(icon).ok();
@@ -2558,6 +2863,7 @@ impl App {
     }
 
     fn shelf_changed(&mut self) {
+        self.shelf_row = self.shelf_row.min(self.max_shelf_row());
         store::save_shelf(&self.shelf);
         self.load_shelf_icons();
     }
@@ -2566,65 +2872,299 @@ impl App {
         self.shelf_out
     }
 
-    /// A file drag from another program reached the notch: open the Shelf tab.
-    pub fn on_shelf_enter(&mut self) {
-        self.shelf_hover = true;
+    pub fn file_drop_target(&self, point: POINTL, has_apps: bool, all_apps: bool) -> Option<Page> {
+        let apps_visible = Page::Apps.visible(self.cfg.hidden_tabs);
+        let shelf_visible = Page::Shelf.visible(self.cfg.hidden_tabs);
         if !self.expanded {
-            self.shelf_auto_open = true;
-            self.tucked = false;
-            self.set_expanded(true);
-        }
-        self.select_page(Page::Shelf);
-        if self.anim_ms == 0 {
-            self.render();
-        }
-    }
-
-    /// The drag left without dropping: fold the panel again if the drag opened it.
-    pub fn on_shelf_leave(&mut self) {
-        self.shelf_hover = false;
-        if std::mem::take(&mut self.shelf_auto_open) && !self.pinned {
-            self.set_expanded(false);
-        } else if self.anim_ms == 0 {
-            self.render();
-        }
-    }
-
-    pub fn on_shelf_drop(&mut self, paths: Vec<String>) {
-        self.shelf_hover = false;
-        self.shelf_auto_open = false;
-        for p in paths {
-            if self.shelf.len() < SHELF_MAX && !self.shelf.contains(&p) {
-                self.shelf.push(p);
+            if apps_visible && (all_apps || (has_apps && !shelf_visible)) {
+                return Some(Page::Apps);
             }
+            return shelf_visible.then_some(Page::Shelf);
         }
-        self.shelf_changed();
+        let mut client = POINT { x: point.x, y: point.y };
+        let tab = if unsafe { ScreenToClient(self.hwnd, &mut client) }.as_bool() {
+            self.hit_at(client.x as f32 / self.scale, client.y as f32 / self.scale)
+        } else {
+            None
+        };
+        match tab {
+            Some(Act::Tab(Page::Apps)) if apps_visible => has_apps.then_some(Page::Apps),
+            Some(Act::Tab(Page::Shelf)) if shelf_visible => Some(Page::Shelf),
+            _ if self.page == Page::Apps && apps_visible => has_apps.then_some(Page::Apps),
+            _ if shelf_visible => Some(Page::Shelf),
+            _ => (apps_visible && has_apps).then_some(Page::Apps),
+        }
+    }
+
+    pub fn on_file_drag_hover(&mut self, target: Option<Page>) {
+        let apps = target == Some(Page::Apps);
+        let shelf = target == Some(Page::Shelf);
+        if (apps, shelf) == (self.apps_drop_hover, self.shelf_hover) {
+            return;
+        }
+        self.apps_drop_hover = apps;
+        self.shelf_hover = shelf;
+        if let Some(page) = target {
+            if !self.expanded {
+                self.drop_auto_open = true;
+                self.tucked = false;
+                self.set_expanded(true);
+            }
+            self.select_page(page);
+        }
         self.render();
     }
 
-    fn shelf_open(&mut self, i: usize) {
-        let Some(p) = self.shelf.get(i).cloned() else { return };
-        if !std::path::Path::new(&p).exists() {
-            self.shelf.remove(i);
-            self.shelf_changed();
-            return;
+    /// Fold the panel if the drag opened it and ended without a successful drop.
+    pub fn on_file_drag_leave(&mut self) {
+        self.on_file_drag_hover(None);
+        if std::mem::take(&mut self.drop_auto_open) && !self.pinned {
+            self.set_expanded(false);
         }
-        sys::open(&p, "");
-        self.pinned = false;
-        self.set_expanded(false);
     }
 
-    /// Drag the i-th shelf file out into another program.
+    pub fn on_file_drop(&mut self, target: Page, paths: Vec<String>) -> bool {
+        let added = if target == Page::Apps {
+            let entries = paths.into_iter().filter_map(|target| {
+                let path = std::path::Path::new(&target);
+                if !crate::shelf::is_app_path(&target) || !path.is_file() {
+                    return None;
+                }
+                let name = path.file_stem()?.to_str()?.to_owned();
+                Some(AppEntry { name, target, args: String::new() })
+            });
+            let added = self.pin_apps(entries);
+            if added && self.picking {
+                self.finish_entry(false, false);
+                self.picking = false;
+                self.app_filter.clear();
+                self.sync_timers();
+            }
+            added
+        } else {
+            self.shelf_add(paths)
+        };
+        if added {
+            self.drop_auto_open = false;
+        }
+        self.on_file_drag_leave();
+        added
+    }
+
+    fn shelf_add(&mut self, paths: Vec<String>) -> bool {
+        let before = self.shelf.len();
+        let mut seen: HashSet<_> = self.shelf.iter().map(|path| path.to_ascii_lowercase()).collect();
+        for path in paths {
+            if !path.is_empty() && seen.insert(path.to_ascii_lowercase()) {
+                self.shelf.push(path);
+            }
+        }
+        if self.shelf.len() == before { return false; }
+        self.shelf_row = self.max_shelf_row();
+        self.shelf_changed();
+        true
+    }
+
+    fn shelf_remove(&mut self, indices: &[usize]) {
+        let indices: HashSet<_> = indices.iter().copied().collect();
+        let mut index = 0;
+        self.shelf.retain(|_| {
+            let keep = !indices.contains(&index);
+            index += 1;
+            keep
+        });
+        self.shelf_selection.clear();
+        self.shelf_anchor = None;
+        self.shelf_changed();
+    }
+
+    fn select_shelf_item(&mut self, i: usize, ctrl: bool, shift: bool) {
+        if i >= self.shelf.len() { return; }
+        if shift {
+            let anchor = self.shelf_anchor.unwrap_or(i);
+            if !ctrl { self.shelf_selection.clear(); }
+            for j in anchor.min(i)..=anchor.max(i) {
+                if !self.shelf_selection.contains(&j) {
+                    self.shelf_selection.push(j);
+                }
+            }
+            self.shelf_anchor = Some(anchor);
+        } else if ctrl {
+            if let Some(pos) = self.shelf_selection.iter().position(|&j| i == j) {
+                self.shelf_selection.remove(pos);
+            } else {
+                self.shelf_selection.push(i);
+            }
+            self.shelf_anchor = Some(i);
+        } else if !self.shelf_selection.contains(&i) {
+            self.shelf_selection = vec![i];
+            self.shelf_anchor = Some(i);
+        }
+    }
+
+    fn begin_shelf_box(&mut self, x: f32, y: f32, additive: bool) {
+        self.shelf_box = Some(ShelfBox {
+            origin: (x, y),
+            bounds: None,
+            previous_selection: self.shelf_selection.clone(),
+            additive,
+        });
+        self.hot = None;
+        unsafe { SetCapture(self.hwnd); }
+    }
+
+    fn update_shelf_box(&mut self, x: f32, y: f32) {
+        let Some(selection_box) = &mut self.shelf_box else { return };
+        let grid = crate::ui::SHELF_GRID;
+        let x = x.clamp(grid.x, grid.x + grid.w);
+        let y = y.clamp(grid.y, grid.y + grid.h);
+        let (x0, y0) = selection_box.origin;
+        let (width, height) = ((x - x0).abs(), (y - y0).abs());
+        selection_box.bounds = (width > 0.0 && height > 0.0 && width.hypot(height) >= 3.0)
+            .then(|| Rect::new(x.min(x0), y.min(y0), width, height));
+        self.shelf_selection = if selection_box.additive {
+            selection_box.previous_selection.clone()
+        } else {
+            Vec::new()
+        };
+        if let Some(bounds) = selection_box.bounds {
+            for hit in &self.hits {
+                if let Act::ShelfItem(i) = hit.act {
+                    let r = hit.r;
+                    let intersects = bounds.x < r.x + r.w && r.x < bounds.x + bounds.w
+                        && bounds.y < r.y + r.h && r.y < bounds.y + bounds.h;
+                    if intersects && !self.shelf_selection.contains(&i) {
+                        self.shelf_selection.push(i);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn shelf_selection_box(&self) -> Option<Rect> {
+        self.shelf_box.as_ref().and_then(|selection_box| selection_box.bounds)
+    }
+
+    fn can_focus_shelf(&self) -> bool {
+        self.expanded && self.page == Page::Shelf
+    }
+
+    fn focus_panel(&mut self) {
+        if self.panel_prev_fg.is_none() {
+            let previous = unsafe { GetForegroundWindow() };
+            self.panel_prev_fg = Some(previous);
+            self.make_activatable(true);
+            if previous != self.hwnd {
+                unsafe { let _ = SetForegroundWindow(self.hwnd); }
+            }
+        }
+    }
+
+    fn release_panel_focus(&mut self, refocus: bool) {
+        if let Some(previous) = self.panel_prev_fg.take() {
+            self.make_activatable(false);
+            if refocus && !previous.is_invalid() && previous != self.hwnd
+                && unsafe { GetForegroundWindow() } == self.hwnd
+            {
+                unsafe { let _ = SetForegroundWindow(previous); }
+            }
+        }
+    }
+
+    fn open_shelf_picker(&mut self) {
+        self.shelf_picking = true;
+        let paths = crate::shelf::pick_files(self.hwnd);
+        self.shelf_picking = false;
+        self.shelf_add(paths);
+    }
+
+    fn selected_paths(&self) -> Vec<String> {
+        self.shelf.iter().enumerate()
+            .filter(|(i, _)| self.shelf_selection.contains(i))
+            .map(|(_, path)| path.clone()).collect()
+    }
+
+    pub fn on_shelf_key(&mut self, vk: u16) -> bool {
+        if !self.can_focus_shelf() || self.shelf_picking || self.is_entering() {
+            return false;
+        }
+        if self.shelf_box.is_some() {
+            if vk == VK_ESCAPE.0 {
+                self.cancel_pointer_drag();
+            }
+            return true;
+        }
+        let (ctrl, _) = shelf_modifiers();
+        let handled = self.shelf_key(vk, ctrl);
+        if handled { self.render(); }
+        handled
+    }
+
+    fn shelf_key(&mut self, vk: u16, ctrl: bool) -> bool {
+        match (ctrl, vk) {
+            (true, 0x41) => {
+                self.shelf_selection = (0..self.shelf.len()).collect();
+                self.shelf_anchor = self.shelf_selection.first().copied();
+            }
+            (true, 0x43) => {
+                crate::shelf::copy_files(&self.selected_paths());
+            }
+            (true, 0x56) => {
+                self.shelf_add(crate::shelf::clipboard_files());
+            }
+            (false, key) if key == VK_DELETE.0 => {
+                if !self.shelf_selection.is_empty() {
+                    self.shelf_remove(&self.shelf_selection.clone());
+                }
+            }
+            (false, key) if key == VK_RETURN.0 => self.shelf_open(self.shelf_selection.clone()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn shelf_open(&mut self, indices: impl IntoIterator<Item = usize>) {
+        let (mut files, mut missing) = (Vec::new(), Vec::new());
+        for i in indices {
+            if let Some(p) = self.shelf.get(i) {
+                if std::path::Path::new(p).exists() {
+                    files.push(p.clone());
+                } else {
+                    missing.push(i);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            self.shelf_remove(&missing);
+            self.render();
+        }
+        if !files.is_empty() {
+            self.pinned = false;
+            self.set_expanded(false);
+            for path in files {
+                sys::open(&path, "");
+            }
+        }
+    }
+
+    /// Drag the selected shelf files out into another program.
     fn shelf_drag_out(&mut self, i: usize) {
-        let Some(p) = self.shelf.get(i).cloned() else { return };
+        let paths = if self.shelf_selection.contains(&i) {
+            self.selected_paths()
+        } else {
+            self.shelf.get(i).cloned().into_iter().collect()
+        };
+        if paths.is_empty() { return; }
         self.shelf_out = true;
-        crate::shelf::drag_out(self.hwnd, &p);
+        crate::shelf::drag_out(self.hwnd, &paths);
         self.shelf_out = false;
         self.mouse_down = false;
         // the target may have moved the file away
-        if !std::path::Path::new(&p).exists() {
-            self.shelf.retain(|s| *s != p);
-            self.shelf_changed();
+        let missing: Vec<_> = self.shelf.iter().enumerate()
+            .filter_map(|(i, p)| (paths.contains(p) && !std::path::Path::new(p).exists()).then_some(i))
+            .collect();
+        if !missing.is_empty() {
+            self.shelf_remove(&missing);
         }
         unsafe {
             let (mut pt, mut r) = (POINT::default(), RECT::default());
@@ -2679,6 +3219,7 @@ impl App {
 
     pub fn reload_apps(&mut self) {
         self.apps = store::load_apps();
+        self.app_grid_row = self.app_grid_row.min(self.max_app_grid_row());
         self.load_app_icons();
         self.render();
     }
@@ -2796,6 +3337,7 @@ impl App {
     }
 
     pub fn on_foreground(&mut self) {
+        if self.shelf_picking { return; }
         self.update_call();
         // Never hide because of our own window (typing a task makes us the
         // foreground window), and never hide while a task is being typed.
@@ -2924,6 +3466,10 @@ struct Hint {
 
 /// What the pill says about something just copied: a link, a colour, a file path or
 /// a short numeric (one-time) code. Links and paths can be opened by clicking the pill.
+fn shelf_modifiers() -> (bool, bool) {
+    unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0) }
+}
+
 fn clip_hint(t: &str) -> Option<Hint> {
     let t = t.trim();
     let hint = |msg, act, swatch| Some(Hint { msg, act, swatch });
@@ -3115,12 +3661,16 @@ mod preview {
         a.skip = None;
         // the shelf with files on it, and while a file is dragged over
         a.page = Page::Shelf;
-        a.shelf = ["Cargo.toml", "README.md", "docs", "src\\main.rs", "LICENSE"]
+        a.shelf = ["Cargo.toml", "README.md", "docs", "src\\main.rs", "LICENSE", "src\\ui.rs", "src\\app.rs"]
             .iter()
             .map(|f| std::env::current_dir().unwrap().join(f).to_string_lossy().into_owned())
             .collect();
         a.load_shelf_icons();
         render(&a, "shelf_full");
+        a.cfg.shelf_list_view = true;
+        a.load_shelf_icons();
+        render(&a, "shelf_list");
+        a.cfg.shelf_list_view = false;
         a.shelf_hover = true;
         render(&a, "shelf_drop");
         a.shelf_hover = false;
@@ -3168,6 +3718,9 @@ mod preview {
         a.picking = false;
         a.app_filter.clear();
         render(&a, "apps_grid");
+        a.cfg.app_small_icons = true;
+        a.load_app_icons();
+        render(&a, "apps_small_icons");
         // the collapsed pill, idle and with media (cropped to the pill)
         a.expanded = false;
         a.mstate.has_session = false;

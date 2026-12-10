@@ -1,21 +1,24 @@
-//! File shelf plumbing: files dragged onto the notch arrive through an OLE drop
-//! target, and a shelf file is dragged back out with a shell data object.
+//! OLE file drops for the app launcher and shelf. Shelf items can also be dragged out.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::RefCell;
 
+use crate::app::Page;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::*;
 
-/// The drag in progress carries files, so the notch accepts it.
-static ACCEPT: AtomicBool = AtomicBool::new(false);
-
 fn hdrop_format() -> FORMATETC {
+    memory_format(CF_HDROP.0)
+}
+
+fn memory_format(cf_format: u16) -> FORMATETC {
     FORMATETC {
-        cfFormat: CF_HDROP.0,
+        cfFormat: cf_format,
         ptd: std::ptr::null_mut(),
         dwAspect: DVASPECT_CONTENT.0,
         lindex: -1,
@@ -42,63 +45,305 @@ fn paths_of(data: &IDataObject) -> Vec<String> {
 }
 
 #[implement(IDropTarget)]
-struct Target;
+struct Target {
+    drag: RefCell<Option<FileDrag>>,
+}
+
+struct FileDrag {
+    paths: Vec<String>,
+    has_apps: bool,
+    all_apps: bool,
+    last_point: Option<(i32, i32)>,
+    target: Option<Page>,
+}
+
+impl FileDrag {
+    fn new(paths: Vec<String>) -> Option<Self> {
+        if paths.is_empty() {
+            return None;
+        }
+        let app_count = paths.iter().filter(|p| is_app_path(p)).count();
+        Some(Self {
+            has_apps: app_count > 0,
+            all_apps: app_count == paths.len(),
+            paths,
+            last_point: None,
+            target: None,
+        })
+    }
+}
+
+pub(crate) fn is_app_path(path: &str) -> bool {
+    std::path::Path::new(path).extension().and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk"))
+}
+
+impl Target_Impl {
+    fn update_hover(&self, pt: &POINTL) -> Option<Page> {
+        let coords = (pt.x, pt.y);
+        let mut drag = self.drag.borrow_mut();
+        let file_drag = drag.as_mut()?;
+        // Expansion can move a tab under a stationary pointer. Keep its first destination
+        // until the pointer actually moves so releasing there still drops in the shown page.
+        if file_drag.last_point == Some(coords) {
+            return file_drag.target;
+        }
+        let app = crate::app()?;
+        let target = app.file_drop_target(*pt, file_drag.has_apps, file_drag.all_apps);
+        file_drag.last_point = Some(coords);
+        file_drag.target = target;
+        drop(drag);
+        app.on_file_drag_hover(target);
+        target
+    }
+}
 
 #[allow(non_snake_case)]
 impl IDropTarget_Impl for Target_Impl {
-    fn DragEnter(&self, pdataobj: Ref<'_, IDataObject>, _keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let files = pdataobj.as_ref().is_some_and(|d| unsafe { d.QueryGetData(&hdrop_format()) } == S_OK);
+    fn DragEnter(&self, pdataobj: Ref<'_, IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         // our own drag-out passing over the notch is not a new drop
         let ours = crate::app().is_some_and(|a| a.shelf_dragging());
-        let ok = files && !ours;
-        ACCEPT.store(ok, Ordering::Relaxed);
-        unsafe { *effect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
-        if ok {
-            if let Some(a) = crate::app() {
-                a.on_shelf_enter();
-            }
-        }
-        Ok(())
+        let drag = if ours { None } else {
+            pdataobj.as_ref().and_then(|data| FileDrag::new(paths_of(data)))
+        };
+        *self.drag.borrow_mut() = drag;
+        self.DragOver(_keys, pt, effect)
     }
 
-    fn DragOver(&self, _keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        unsafe { *effect = if ACCEPT.load(Ordering::Relaxed) { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
+    fn DragOver(&self, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        let target = self.update_hover(pt);
+        let allowed = matches!(target, Some(Page::Apps | Page::Shelf));
+        unsafe { *effect &= if allowed { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
-        if ACCEPT.swap(false, Ordering::Relaxed) {
+        if self.drag.borrow_mut().take().is_some() {
             if let Some(a) = crate::app() {
-                a.on_shelf_leave();
+                a.on_file_drag_leave();
             }
         }
         Ok(())
     }
 
-    fn Drop(&self, pdataobj: Ref<'_, IDataObject>, _keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let accepted = ACCEPT.swap(false, Ordering::Relaxed);
-        let paths = pdataobj.as_ref().map(paths_of).unwrap_or_default();
-        unsafe { *effect = if accepted && !paths.is_empty() { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
+    fn Drop(&self, _pdataobj: Ref<'_, IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        let target = self.update_hover(pt);
+        let drag = self.drag.borrow_mut().take();
+        let copy_allowed = unsafe { (*effect & DROPEFFECT_COPY) == DROPEFFECT_COPY };
+        let mut added = false;
         if let Some(a) = crate::app() {
-            a.on_shelf_drop(paths);
+            if let (true, Some(target), Some(drag)) = (copy_allowed, target, drag) {
+                added = a.on_file_drop(target, drag.paths);
+            } else {
+                a.on_file_drag_leave();
+            }
         }
+        unsafe { *effect = if added { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
         Ok(())
     }
 }
 
 /// Let the notch window receive dropped files. Needs OleInitialize on this thread.
 pub fn register(hwnd: HWND) {
-    let target: IDropTarget = Target.into();
+    let target: IDropTarget = Target { drag: RefCell::new(None) }.into();
     unsafe {
         let _ = RegisterDragDrop(hwnd, &target);
     }
 }
 
-/// Start dragging `path` out of the notch. Blocks until the drop or cancel.
-pub fn drag_out(hwnd: HWND, path: &str) {
+/// A Windows file data object, including selections across different folders.
+fn file_data(paths: &[String]) -> Result<IDataObject> {
+    let mut names: Vec<u16> = paths.iter()
+        .flat_map(|p| p.encode_utf16().chain(std::iter::once(0)))
+        .collect();
+    names.push(0); // CF_HDROP requires a second terminator after the final path.
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let data: IDataObject = unsafe { SHCreateDataObject(None, None, None::<&IDataObject>)? };
+    set_file_data(&data, hdrop_format(), header_size + names.len() * 2, |buffer| unsafe {
+        buffer.cast::<DROPFILES>().write_unaligned(DROPFILES {
+            pFiles: header_size as u32,
+            fWide: true.into(),
+            ..Default::default()
+        });
+        std::ptr::copy_nonoverlapping(names.as_ptr(), buffer.add(header_size).cast(), names.len());
+    })?;
+    Ok(data)
+}
+
+fn set_file_data(data: &IDataObject, format: FORMATETC, size: usize, write: impl FnOnce(*mut u8)) -> Result<()> {
     unsafe {
-        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path), None::<&IBindCtx>) else { return };
-        let Ok(data) = item.BindToHandler::<_, IDataObject>(None::<&IBindCtx>, &BHID_DataObject) else { return };
+        let mem = GlobalAlloc(GMEM_MOVEABLE, size)?;
+        let buffer = GlobalLock(mem);
+        if buffer.is_null() {
+            let err = Error::from_thread();
+            let _ = GlobalFree(Some(mem));
+            return Err(err);
+        }
+        write(buffer.cast());
+        let _ = GlobalUnlock(mem);
+        let mut medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: mem },
+            ..Default::default()
+        };
+        if let Err(err) = data.SetData(&format, &medium, true) {
+            ReleaseStgMedium(&mut medium);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+pub fn copy_files(paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    unsafe {
+        file_data(paths).and_then(|data| {
+            let copy = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+            if copy == 0 { return Err(Error::from_thread()); }
+            set_file_data(&data, memory_format(copy as u16), std::mem::size_of::<u32>(), |buffer| {
+                buffer.cast::<u32>().write(DROPEFFECT_COPY.0);
+            })?;
+            OleSetClipboard(&data)?;
+            // Commit the file list so it is still pasteable after Nock exits.
+            let _ = OleFlushClipboard();
+            Ok(())
+        }).is_ok()
+    }
+}
+
+pub fn clipboard_files() -> Vec<String> {
+    unsafe { OleGetClipboard().map(|data| paths_of(&data)).unwrap_or_default() }
+}
+
+pub fn pick_files(hwnd: HWND) -> Vec<String> {
+    fn pick(hwnd: HWND) -> Result<Vec<String>> {
+        unsafe {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(dialog.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR)?;
+            dialog.SetTitle(w!("添加暂存文件"))?;
+            dialog.SetOkButtonLabel(w!("添加"))?;
+            dialog.Show(Some(hwnd))?;
+            let items = dialog.GetResults()?;
+            let mut paths = Vec::new();
+            for index in 0..items.GetCount()? {
+                if let Ok(path) = items.GetItemAt(index).and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH)) {
+                    let name = path.to_string();
+                    CoTaskMemFree(Some(path.0.cast()));
+                    if let Ok(name) = name {
+                        paths.push(name);
+                    }
+                }
+            }
+            Ok(paths)
+        }
+    }
+    pick(hwnd).unwrap_or_default()
+}
+
+/// Drag selected shelf files into another program. Blocks until drop or cancel.
+pub fn drag_out(hwnd: HWND, paths: &[String]) {
+    unsafe {
+        let Ok(data) = file_data(paths) else { return };
         let _ = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Act, App};
+    use crate::store;
+    use std::{fs, path::Path, sync::atomic::Ordering};
+
+    fn shell_data(path: &Path) -> IDataObject {
+        unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None::<&IBindCtx>).unwrap();
+            item.BindToHandler(None::<&IBindCtx>, &BHID_DataObject).unwrap()
+        }
+    }
+
+    fn drop_file(target: &IDropTarget, path: &Path) -> DROPEFFECT {
+        let data = shell_data(path);
+        let keys = MODIFIERKEYS_FLAGS(0);
+        let point = POINTL::default();
+        let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        unsafe {
+            target.DragEnter(&data, keys, point, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            target.Drop(&data, keys, point, &mut effect).unwrap();
+        }
+        effect
+    }
+
+    #[test]
+    fn shell_file_data_supports_multiple_folders_and_unicode() {
+        unsafe { OleInitialize(None).unwrap() };
+        let files = vec![r"C:\用户\资料\一.txt".into(), r"D:\其他文件夹\二.txt".into()];
+        let data = file_data(&files).unwrap();
+        assert_eq!(paths_of(&data), files);
+        drop(data);
+        unsafe { OleUninitialize() };
+    }
+
+    #[test]
+    #[ignore = "requires an isolated NOCK_TEST_APPDATA that matches APPDATA"]
+    fn pin_apps_through_native_drop_and_save_panel_preferences() {
+        let root = std::path::PathBuf::from(std::env::var_os("NOCK_TEST_APPDATA").unwrap());
+        assert_eq!(Some(root.as_os_str()), std::env::var_os("APPDATA").as_deref());
+        unsafe { OleInitialize(None).unwrap() };
+        let a = Box::into_raw(Box::new(App::new(HWND::default(), 1.0).unwrap()));
+        assert!(crate::APP.swap(a, Ordering::Relaxed).is_null());
+        let target: IDropTarget = Target { drag: RefCell::new(None) }.into();
+        let exe = root.join("拖入的工具.EXE");
+        fs::write(&exe, b"drop test").unwrap();
+        let shortcut = root.join("快捷方式.lnk");
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(&HSTRING::from(exe.as_os_str())).unwrap();
+            link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(shortcut.as_os_str()), true).unwrap();
+        }
+        let note = root.join("暂存.txt");
+        fs::write(&note, "普通文件").unwrap();
+
+        {
+            let app = crate::app().unwrap();
+            app.cfg.auto_hide = false;
+            app.cfg.hidden_tabs = 0;
+            app.pop = crate::pop::Pop::new(HWND::default(), app.scale);
+            app.render();
+            let switch = app.hits.iter().find(|h| h.act == Act::AutoHide).unwrap().r;
+            assert!(switch.w < 32.0);
+            app.show_auto_hide_tip(100, 34);
+            assert!(app.pop.as_ref().unwrap().auto_hide_tip);
+            app.on_mouse_leave();
+            assert!(!app.pop.as_ref().unwrap().auto_hide_tip);
+            app.on_lbutton_down(switch.cx().round() as i32, switch.cy().round() as i32);
+            assert!(store::load_config().auto_hide);
+            assert!(!app.expanded);
+            app.on_lbutton_down(switch.cx().round() as i32, switch.cy().round() as i32);
+            assert!(!store::load_config().auto_hide);
+            app.toggle_tab(Page::Media);
+            assert!(!Page::Media.visible(store::load_config().hidden_tabs));
+            assert_eq!(app.page, Page::Controls);
+            assert!(!crate::ui::tab_rects(app.cfg.hidden_tabs).iter().any(|(p, _)| *p == Page::Media));
+        }
+
+        assert_eq!(drop_file(&target, &exe), DROPEFFECT_COPY);
+        assert_eq!(crate::app().unwrap().page, Page::Apps);
+        assert_eq!(drop_file(&target, &shortcut), DROPEFFECT_COPY);
+        assert_eq!(drop_file(&target, &shortcut), DROPEFFECT_NONE);
+        let apps = store::load_apps();
+        assert!(apps.iter().any(|a| a.target == exe.to_string_lossy()));
+        assert_eq!(apps.iter().filter(|a| a.target == shortcut.to_string_lossy()).count(), 1);
+
+        crate::app().unwrap().set_expanded(false);
+        assert_eq!(drop_file(&target, &note), DROPEFFECT_COPY);
+        assert_eq!(crate::app().unwrap().page, Page::Shelf);
+        assert!(store::load_shelf().iter().any(|p| p == &note.to_string_lossy()));
+        crate::APP.store(std::ptr::null_mut(), Ordering::Relaxed);
+        unsafe { drop(Box::from_raw(a)); }
     }
 }

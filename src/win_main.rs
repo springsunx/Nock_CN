@@ -58,6 +58,7 @@ fn main() -> Result<()> {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = w!("NockWindow");
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             lpszClassName: class,
@@ -278,7 +279,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => a.on_mouse_move(lo(lp), hi(lp)),
         WM_MOUSELEAVE => a.on_mouse_leave(),
         WM_LBUTTONDOWN => a.on_lbutton_down(lo(lp), hi(lp)),
-        WM_LBUTTONUP => a.on_lbutton_up(),
+        WM_LBUTTONUP => a.on_lbutton_up(lo(lp), hi(lp)),
+        WM_LBUTTONDBLCLK => a.on_lbutton_double_click(lo(lp), hi(lp)),
+        WM_CAPTURECHANGED => a.on_capture_lost(),
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32;
             let mut p = POINT {
@@ -288,6 +291,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = ScreenToClient(hwnd, &mut p);
             a.on_wheel(delta, p.y);
         }
+        WM_KEYDOWN if a.on_shelf_key(wp.0 as u16) => {}
         WM_CHAR => a.on_char(wp.0 as u16),
         WM_KILLFOCUS => a.on_kill_focus(),
         WM_MOUSEACTIVATE => {

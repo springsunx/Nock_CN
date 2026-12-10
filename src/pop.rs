@@ -1232,7 +1232,7 @@ impl App {
         }
     }
 
-    fn set_vol_from(&mut self, r: Rect, x: f32) {
+    pub(crate) fn set_vol_from(&mut self, r: Rect, x: f32) {
         let v = ((x - r.x) / r.w).clamp(0.0, 1.0);
         self.volume = v;
         if self.muted {
