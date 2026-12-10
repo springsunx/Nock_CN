@@ -211,6 +211,31 @@ pub fn soon(events: &[Event], now: i64) -> Option<&Event> {
     events.iter().find(|e| (-60..=300).contains(&(e.start - now)))
 }
 
+#[cfg(windows)]
+pub(crate) const WEEKDAY_INITIALS: [&str; 7] = ["日", "一", "二", "三", "四", "五", "六"];
+
+#[cfg(windows)]
+pub(crate) fn weekday_text(wday: u32) -> &'static str {
+    const DAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+    DAYS[(wday % 7) as usize]
+}
+
+#[cfg(windows)]
+pub(crate) fn date_text(month: u32, day: u32, wday: u32) -> String {
+    format!("{month}月{day}日 {}", weekday_text(wday))
+}
+
+#[cfg(windows)]
+pub(crate) fn clock_text(hour: u32, min: u32, clock24: bool) -> String {
+    if clock24 {
+        format!("{hour:02}:{min:02}")
+    } else {
+        let period = if hour < 12 { "上午" } else { "下午" };
+        let hour12 = (hour + 11) % 12 + 1;
+        format!("{period} {hour12}:{min:02}")
+    }
+}
+
 /// Weekday (0 = Sunday) of the 1st of the month, given today's day and weekday.
 pub(crate) fn first_weekday(day: u32, wday: u32) -> u32 {
     (wday + 7 - (day - 1) % 7) % 7

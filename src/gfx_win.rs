@@ -53,6 +53,7 @@ pub struct Fonts {
 
 pub struct Gfx {
     d2d: ID2D1Factory,
+    dw: IDWriteFactory,
     pub wic: IWICImagingFactory,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
@@ -107,6 +108,7 @@ impl Gfx {
             let fonts = make_fonts(&dw)?;
             Ok(Gfx {
                 d2d,
+                dw,
                 wic,
                 rt,
                 brush,
@@ -277,6 +279,21 @@ impl Gfx {
                 radiusY: rad,
             };
             self.rt.FillEllipse(&e, &self.brush);
+        }
+    }
+
+    pub fn text_width(&self, s: &str, f: &IDWriteTextFormat) -> f32 {
+        let text: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.dw.CreateTextLayout(&text, f, 4096.0, 64.0) else {
+                return f.GetFontSize() * s.chars().count() as f32;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.width
+            } else {
+                f.GetFontSize() * s.chars().count() as f32
+            }
         }
     }
 
@@ -490,7 +507,7 @@ fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
-                    w!("en-us"),
+                    w!("zh-CN"),
                 )?;
                 f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -504,7 +521,11 @@ fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
                 }
                 Ok(f)
             };
-        let ui = w!("Segoe UI");
+        let ui = if font_exists(dw, w!("Microsoft YaHei UI")) {
+            w!("Microsoft YaHei UI")
+        } else {
+            w!("Segoe UI")
+        };
         Ok(Fonts {
             title: text(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0)?,
             body: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,

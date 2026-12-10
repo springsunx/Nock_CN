@@ -112,14 +112,6 @@ impl Pop {
     }
 }
 
-const MONTHS: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
-];
-const DAYS_LONG: [&str; 7] = [
-    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
-];
-
 impl App {
     pub fn is_pop(&self, h: HWND) -> bool {
         self.pop.as_ref().map(|p| p.hwnd == h).unwrap_or(false)
@@ -278,10 +270,10 @@ impl App {
     pub fn on_bt_done(&mut self, ok: bool) {
         let Some((_, on, name)) = self.bt_busy.take() else { return };
         let text = match (ok, on) {
-            (true, true) => format!("Connected to {name}"),
-            (true, false) => format!("Disconnected from {name}"),
-            (false, true) => format!("Couldn't connect to {name}"),
-            (false, false) => format!("Couldn't disconnect {name}"),
+            (true, true) => format!("已连接到 {name}"),
+            (true, false) => format!("已断开与 {name} 的连接"),
+            (false, true) => format!("无法连接到 {name}"),
+            (false, false) => format!("无法断开与 {name} 的连接"),
         };
         self.notify_result(BarAct::Bluetooth, text, ok);
         self.sync_link_timer();
@@ -399,7 +391,7 @@ impl App {
         if key.chars().count() < 8 {
             self.link_msg = Some((
                 BarAct::Wifi,
-                "Password must be at least 8 characters".into(),
+                "密码至少需要 8 个字符".into(),
                 false,
             ));
             self.set_timer(T_LINKMSG, 4000);
@@ -523,13 +515,13 @@ impl App {
                 let (txt, col) = if let Some(m) = msg {
                     m
                 } else if let Some(n) = &wifi.busy {
-                    (format!("Connecting to {}\u{2026}", n), th.t2)
+                    (format!("正在连接 {}…", n), th.t2)
                 } else {
                     match (radios.wifi, &wifi.connected) {
-                        (None, _) => ("Not available".to_string(), th.t2),
-                        (Some(false), _) => ("Off".to_string(), th.t2),
-                        (Some(true), Some(n)) => (format!("Connected to {}", n), th.t1),
-                        (Some(true), None) => ("Not connected".to_string(), th.t2),
+                        (None, _) => ("不可用".to_string(), th.t2),
+                        (Some(false), _) => ("已关闭".to_string(), th.t2),
+                        (Some(true), Some(n)) => (format!("已连接到 {}", n), th.t1),
+                        (Some(true), None) => ("未连接".to_string(), th.t2),
                     }
                 };
                 ops.push(note(txt, y, col));
@@ -537,7 +529,7 @@ impl App {
                 if wifi.busy.is_none() {
                     if let Some(c) = &wifi.connected {
                         if let Some(n) = wifi.nets.iter().find(|n| &n.ssid == c) {
-                            ops.push(note(format!("Signal {}%", n.signal), y, th.t2));
+                            ops.push(note(format!("信号强度 {}%", n.signal), y, th.t2));
                             y += 24.0;
                         }
                     }
@@ -545,7 +537,7 @@ impl App {
                 y += 6.0;
             }
             BarAct::Bluetooth if tip_mode => {
-                ops.push(title("Bluetooth", y));
+                ops.push(title("蓝牙", y));
                 y += 28.0;
                 let msg = match &link_msg {
                     Some((BarAct::Bluetooth, t, ok)) => Some((t.clone(), if *ok { GREEN } else { RED })),
@@ -555,12 +547,12 @@ impl App {
                     ops.push(note(t, y, c));
                     y += 26.0;
                 } else if let Some((_, on, name)) = &bt_busy {
-                    let v = if *on { "Connecting to" } else { "Disconnecting" };
+                    let v = if *on { "正在连接" } else { "正在断开" };
                     ops.push(note(format!("{} {}\u{2026}", v, name), y, th.t2));
                     y += 26.0;
                 }
                 if radios.bluetooth != Some(true) {
-                    let t = if radios.bluetooth.is_none() { "Not available" } else { "Off" };
+                    let t = if radios.bluetooth.is_none() { "不可用" } else { "已关闭" };
                     ops.push(note(t.into(), y, th.t2));
                     y += 26.0;
                 } else {
@@ -570,7 +562,7 @@ impl App {
                         .map(|d| d.name.clone())
                         .collect();
                     if conn.is_empty() {
-                        ops.push(note("No devices connected".into(), y, th.t2));
+                        ops.push(note("未连接设备".into(), y, th.t2));
                         y += 26.0;
                     }
                     for name in conn {
@@ -589,12 +581,12 @@ impl App {
                 ops.push(switch(radios.wifi == Some(true), 0, y));
                 y += 36.0;
                 let status = match radios.wifi {
-                    None => "Wi-Fi isn't available on this PC".to_string(),
-                    Some(false) => "Off".to_string(),
+                    None => "此电脑无法使用 Wi-Fi".to_string(),
+                    Some(false) => "已关闭".to_string(),
                     Some(true) => match (&wifi.busy, &wifi.connected) {
-                        (Some(n), _) => format!("Connecting to {}\u{2026}", n),
-                        (None, Some(n)) => format!("Connected to {}", n),
-                        (None, None) => "Not connected".to_string(),
+                        (Some(n), _) => format!("正在连接 {}…", n),
+                        (None, Some(n)) => format!("已连接到 {}", n),
+                        (None, None) => "未连接".to_string(),
                     },
                 };
                 ops.push(note(status, y, th.t2));
@@ -608,7 +600,7 @@ impl App {
                     if let Some(entry) = &pw {
                         // password form
                         let ssid = entry.ssid.clone();
-                        ops.push(note(format!("Password for {}", ssid), y, th.t1));
+                        ops.push(note(format!("{} 的密码", ssid), y, th.t1));
                         y += 26.0;
                         let shown: String = if entry.show {
                             String::from_utf16_lossy(&entry.buf)
@@ -621,7 +613,7 @@ impl App {
                             g.fill_rrect(field, 8.0, th.hover);
                             g.stroke_rrect(field, 8.0, accent, 1.5);
                             let (t, c) = if empty {
-                                ("Enter password".to_string(), th.t2)
+                                ("输入密码".to_string(), th.t2)
                             } else {
                                 (format!("{}|", shown), th.t1)
                             };
@@ -629,7 +621,7 @@ impl App {
                         }));
                         y += 42.0;
                         let ready = entry.buf.len() >= 8;
-                        let show_label = if entry.show { "Hide" } else { "Show" };
+                        let show_label = if entry.show { "隐藏" } else { "显示" };
                         let by = y;
                         ops.push(Box::new(move |g, h, hot| {
                             let sr = Rect::new(12.0, by, 56.0, 28.0);
@@ -644,19 +636,19 @@ impl App {
                             if hot == Some(i) {
                                 g.fill_rrect(cr, 7.0, th.hover);
                             }
-                            g.text("Cancel", cr, &g.fonts.small, th.t1, Align::Center);
+                            g.text("取消", cr, &g.fonts.small, th.t1, Align::Center);
                             h.push((cr, PopAct::PwCancel));
                             let jr = Rect::new(w - 16.0 - 80.0, by, 80.0, 28.0);
                             let bg = if ready { accent } else { th.hover };
                             g.fill_rrect(jr, 7.0, bg);
                             let tc = if ready { Color::white(1.0) } else { th.t2 };
-                            g.text("Join", jr, &g.fonts.small, tc, Align::Center);
+                            g.text("连接", jr, &g.fonts.small, tc, Align::Center);
                             h.push((jr, PopAct::PwJoin));
                         }));
                         y += 36.0;
                     } else {
                         if wifi.nets.is_empty() {
-                            ops.push(note("Looking for networks\u{2026}".into(), y, th.t2));
+                            ops.push(note("正在搜索网络…".into(), y, th.t2));
                             y += 28.0;
                         }
                         let busy_ssid = wifi.busy.clone();
@@ -696,11 +688,11 @@ impl App {
                 }
                 ops.push(line(y));
                 y += 6.0;
-                ops.push(link("Wi-Fi settings\u{2026}", "ms-settings:network-wifi", y));
+                ops.push(link("Wi-Fi 设置…", "ms-settings:network-wifi", y));
                 y += 36.0;
             }
             BarAct::Bluetooth => {
-                ops.push(title("Bluetooth", y));
+                ops.push(title("蓝牙", y));
                 ops.push(switch(radios.bluetooth == Some(true), 1, y));
                 y += 36.0;
                 if let Some((BarAct::Bluetooth, t, ok)) = &link_msg {
@@ -709,7 +701,7 @@ impl App {
                 }
                 if radios.bluetooth == Some(true) {
                     if devices.is_empty() {
-                        ops.push(note("No paired devices".into(), y, th.t2));
+                        ops.push(note("无已配对设备".into(), y, th.t2));
                         y += 28.0;
                     }
                     let busy_addr = bt_busy.as_ref().map(|b| (b.0, b.1));
@@ -732,14 +724,14 @@ impl App {
                             let nc = if dim { th.t2 } else { th.t1 };
                             g.text(&name, Rect::new(34.0, yy, w - 150.0, 28.0), &g.fonts.small, nc, Align::Left);
                             if is_busy {
-                                let t = if connecting { "Connecting\u{2026}" } else { "Disconnecting\u{2026}" };
+                                let t = if connecting { "正在连接…" } else { "正在断开…" };
                                 g.text(t, Rect::new(w - 150.0, yy, 100.0, 28.0), &g.fonts.tiny, th.t2, Align::Right);
                                 spinner(g, w - 30.0, yy + 14.0, phase, accent);
                             } else {
                                 let label = match (connected, hovered) {
-                                    (true, true) => "Disconnect",
-                                    (true, false) => "Connected",
-                                    (false, true) => "Connect",
+                                    (true, true) => "断开",
+                                    (true, false) => "已连接",
+                                    (false, true) => "连接",
                                     (false, false) => "",
                                 };
                                 let c = if connected && !hovered { accent } else { th.t2 };
@@ -753,17 +745,17 @@ impl App {
                     }
                     y += 2.0;
                 } else {
-                    let t = if radios.bluetooth.is_none() { "Bluetooth isn't available on this PC" } else { "Off" };
+                    let t = if radios.bluetooth.is_none() { "此电脑无法使用蓝牙" } else { "已关闭" };
                     ops.push(note(t.into(), y, th.t2));
                     y += 28.0;
                 }
                 ops.push(line(y));
                 y += 6.0;
-                ops.push(link("Bluetooth settings\u{2026}", "ms-settings:bluetooth", y));
+                ops.push(link("蓝牙设置…", "ms-settings:bluetooth", y));
                 y += 36.0;
             }
             BarAct::Volume => {
-                ops.push(title("Sound", y));
+                ops.push(title("声音", y));
                 let mr = Rect::new(w - 16.0 - 28.0, y - 2.0, 28.0, 28.0);
                 ops.push(Box::new(move |g, h, hot| {
                     let idx = h.len();
@@ -793,7 +785,7 @@ impl App {
                 y += 22.0;
             }
             BarAct::Brightness => {
-                ops.push(title("Display", y));
+                ops.push(title("显示", y));
                 y += 40.0;
                 let sr = Rect::new(20.0, y, w - 40.0, 24.0);
                 let frac = bri.map(|b| b as f32 / 100.0).unwrap_or(0.5);
@@ -813,14 +805,14 @@ impl App {
                 }));
                 y += 36.0;
                 let t = match bri {
-                    Some(b) => format!("Brightness {}%", b),
-                    None => "Drag to set brightness".to_string(),
+                    Some(b) => format!("亮度 {}%", b),
+                    None => "拖动以调节亮度".to_string(),
                 };
                 ops.push(note(t, y - 4.0, th.t2));
                 y += 22.0;
             }
             BarAct::Battery => {
-                ops.push(title("Battery", y));
+                ops.push(title("电池", y));
                 y += 34.0;
                 match binfo {
                     Some(b) => {
@@ -831,23 +823,23 @@ impl App {
                             }
                         }));
                         let status = if b.charging {
-                            "Charging"
+                            "正在充电"
                         } else if b.plugged {
-                            "Plugged in, not charging"
+                            "已接通电源，未充电"
                         } else {
-                            "On battery"
+                            "使用电池"
                         };
                         let mut st = status.to_string();
                         if let (false, Some(s)) = (b.plugged, b.secs_left) {
                             let (h, m) = (s / 3600, (s % 3600) / 60);
                             st = if h > 0 {
-                                format!("{} \u{00B7} {} h {} min left", status, h, m)
+                                format!("{} · 剩余 {} 小时 {} 分钟", status, h, m)
                             } else {
-                                format!("{} \u{00B7} {} min left", status, m)
+                                format!("{} · 剩余 {} 分钟", status, m)
                             };
                         }
                         if b.saver {
-                            st.push_str(" \u{00B7} Battery saver on");
+                            st.push_str(" · 节电模式已开启");
                         }
                         ops.push(note(st, y + 46.0, th.t2));
                         let frac = b.percent as f32 / 100.0;
@@ -866,27 +858,23 @@ impl App {
                         y += 92.0;
                     }
                     None => {
-                        ops.push(note("No battery detected".into(), y, th.t2));
+                        ops.push(note("未检测到电池".into(), y, th.t2));
                         y += 30.0;
                     }
                 }
                 ops.push(line(y));
                 y += 6.0;
-                ops.push(link("Battery settings\u{2026}", "ms-settings:batterysaver", y));
+                ops.push(link("电池设置…", "ms-settings:batterysaver", y));
                 y += 36.0;
             }
             BarAct::Clock => {
                 ops.push(Box::new({
-                    let t = format!("{}, {} {}", DAYS_LONG[(wday % 7) as usize], day, MONTHS[(month.max(1) as usize - 1) % 12]);
+                    let t = crate::cal::date_text(month, day, wday);
                     move |g, _h, _| {
                         g.text(&t, Rect::new(16.0, 14.0, w - 32.0, 24.0), &g.fonts.menu, th.t1, Align::Left);
                     }
                 }));
-                let tm = if clock24 {
-                    format!("{:02}:{:02}", hh, mm)
-                } else {
-                    format!("{}:{:02} {}", if hh % 12 == 0 { 12 } else { hh % 12 }, mm, if hh < 12 { "AM" } else { "PM" })
-                };
+                let tm = crate::cal::clock_text(hh, mm, clock24);
                 ops.push(Box::new(move |g, _h, _| {
                     g.text(&tm, Rect::new(w - 116.0, 14.0, 100.0, 24.0), &g.fonts.small, th.t2, Align::Right);
                 }));
@@ -901,7 +889,7 @@ impl App {
                 let top = y;
                 ops.push(Box::new(move |g, h, hot| {
                     g.text(
-                        &format!("{} {}", MONTHS[(dm.max(1) as usize - 1) % 12], dy),
+                        &format!("{dy}年{dm}月"),
                         Rect::new(16.0, top, w - 32.0, 20.0),
                         &g.fonts.small,
                         th.t1,
@@ -920,9 +908,9 @@ impl App {
                     btn(Rect::new(w - 16.0 - 32.0, top - 2.0, 32.0, 24.0), Some('\u{E76C}'), "", PopAct::CalMonth(1), g, h);
                     btn(Rect::new(w - 16.0 - 68.0, top - 2.0, 32.0, 24.0), Some('\u{E76B}'), "", PopAct::CalMonth(-1), g, h);
                     if cal_off != 0 {
-                        btn(Rect::new(w - 16.0 - 132.0, top - 2.0, 58.0, 24.0), None, "Today", PopAct::CalToday, g, h);
+                        btn(Rect::new(w - 16.0 - 132.0, top - 2.0, 58.0, 24.0), None, "今天", PopAct::CalToday, g, h);
                     }
-                    for (i, d) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
+                    for (i, d) in crate::cal::WEEKDAY_INITIALS.iter().enumerate() {
                         g.text(d, Rect::new(16.0 + i as f32 * cw, top + 22.0, cw, 18.0), &g.fonts.tiny, th.t2, Align::Center);
                     }
                     for d in 1..=dim {
@@ -940,7 +928,7 @@ impl App {
                 y += 46.0 + rows as f32 * 28.0 + 4.0;
                 ops.push(line(y));
                 y += 6.0;
-                ops.push(link("Date & time settings\u{2026}", "ms-settings:dateandtime", y));
+                ops.push(link("日期和时间设置…", "ms-settings:dateandtime", y));
                 y += 36.0;
             }
         }

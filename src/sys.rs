@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{GetOEMCP, MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::*;
@@ -685,21 +686,28 @@ pub static WIFI: std::sync::Mutex<WifiState> = std::sync::Mutex::new(WifiState {
 /// Run `netsh` with a raw argument string (so quotes around names survive).
 fn netsh(args: &str) -> String {
     use std::process::{Command, Stdio};
+    use std::os::windows::process::CommandExt;
     let mut c = Command::new("netsh");
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.raw_arg(args);
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    #[cfg(not(windows))]
-    {
-        c.args(args.split_whitespace());
-    }
-    match c.output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(_) => String::new(),
+    c.raw_arg(args).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let Ok(output) = c.output() else {
+        return String::new();
+    };
+    match String::from_utf8(output.stdout) {
+        Ok(text) => text,
+        Err(err) => {
+            // On localized Windows, redirected netsh output can use the OEM code page.
+            let bytes = err.as_bytes();
+            let mut wide = vec![0u16; bytes.len()];
+            let count = unsafe {
+                MultiByteToWideChar(GetOEMCP(), MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, Some(&mut wide))
+            };
+            if count > 0 {
+                String::from_utf16_lossy(&wide[..count as usize])
+            } else {
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+        }
     }
 }
 
@@ -725,11 +733,10 @@ fn wifi_scan_blocking() -> (Option<String>, Vec<WifiNet>) {
     let mut saved: Vec<String> = Vec::new();
     for line in netsh("wlan show profiles").lines() {
         let l = line.trim();
-        if l.contains("Profile") && l.contains(':') {
-            if let Some(v) = value_after_colon(l) {
-                if !v.is_empty() {
-                    saved.push(v.to_string());
-                }
+        if let Some((label, value)) = l.split_once(':') {
+            let label = label.trim();
+            if (label.contains("Profile") || label.ends_with("配置文件")) && !value.trim().is_empty() {
+                saved.push(value.trim().to_string());
             }
         }
     }
@@ -748,19 +755,18 @@ fn wifi_scan_blocking() -> (Option<String>, Vec<WifiNet>) {
                 ssid: name,
                 ..Default::default()
             });
-        } else if let Some(n) = cur.as_mut() {
-            if l.starts_with("Authentication") {
-                let a = value_after_colon(l).unwrap_or("");
-                n.auth = a.to_string();
-                n.secure = !a.eq_ignore_ascii_case("Open");
-            } else if l.starts_with("Signal") {
-                let pct = value_after_colon(l)
-                    .unwrap_or("")
-                    .trim_end_matches('%')
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or(0);
-                n.signal = n.signal.max(pct);
+        } else if let (Some(n), Some((label, value))) = (cur.as_mut(), l.split_once(':')) {
+            let value = value.trim();
+            match label.trim() {
+                "Authentication" | "身份验证" => {
+                    n.auth = wifi_auth_name(value);
+                    n.secure = !n.auth.eq_ignore_ascii_case("Open");
+                }
+                "Signal" | "信号" => {
+                    let pct = value.trim_end_matches('%').trim().parse::<u32>().unwrap_or(0);
+                    n.signal = n.signal.max(pct);
+                }
+                _ => {}
             }
         }
     }
@@ -800,16 +806,20 @@ pub fn wifi_scan_async(hwnd: isize) {
 /// SSID we are fully connected to (None while associating or disconnected).
 fn wifi_connected_ssid() -> Option<String> {
     let out = netsh("wlan show interfaces");
+    connected_ssid_from_netsh(&out)
+}
+
+fn connected_ssid_from_netsh(out: &str) -> Option<String> {
     let mut ssid = None;
     let mut up = false;
     for line in out.lines() {
-        let l = line.trim();
-        if l.starts_with("SSID") && !l.starts_with("BSSID") && ssid.is_none() {
-            ssid = value_after_colon(l).filter(|v| !v.is_empty()).map(|v| v.to_string());
-        } else if l.starts_with("State") {
-            up = value_after_colon(l)
-                .map(|v| v.eq_ignore_ascii_case("connected"))
-                .unwrap_or(false);
+        if let Some((label, value)) = line.split_once(':') {
+            let value = value.trim();
+            match label.trim() {
+                "SSID" if ssid.is_none() && !value.is_empty() => ssid = Some(value.to_string()),
+                "State" | "状态" => up = value.eq_ignore_ascii_case("connected") || value == "已连接",
+                _ => {}
+            }
         }
     }
     if up {
@@ -859,16 +869,16 @@ pub fn wifi_connect_async(hwnd: isize, ssid: Option<String>) {
             netsh(&format!("wlan connect name=\"{s}\" ssid=\"{s}\""));
             let ok = wifi_wait_connected(&s);
             let text = if ok {
-                format!("Connected to {s}")
+                format!("已连接到 {s}")
             } else {
-                format!("Couldn't connect to {s}")
+                format!("无法连接到 {s}")
             };
             wifi_finish(hwnd, text, ok);
         }
         None => {
             netsh("wlan disconnect");
             std::thread::sleep(std::time::Duration::from_millis(1200));
-            wifi_finish(hwnd, "Disconnected".into(), true);
+            wifi_finish(hwnd, "已断开连接".into(), true);
         }
     });
 }
@@ -885,6 +895,27 @@ fn xml_escape(s: &str) -> String {
 pub fn wifi_auth_supported(auth: &str) -> bool {
     let a = auth.to_ascii_lowercase();
     a == "open" || a == "wpa2-personal" || a == "wpa3-personal" || a == "wpa-personal"
+}
+
+fn wifi_auth_name(auth: &str) -> String {
+    match auth.replace(' ', "").as_str() {
+        "开放" | "开放式" => "Open",
+        "WPA-个人" => "WPA-Personal",
+        "WPA2-个人" => "WPA2-Personal",
+        "WPA3-个人" => "WPA3-Personal",
+        _ => auth,
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn chinese_wifi_status_and_authentication() {
+    let status = "状态 : 已连接\nSSID : 家庭网络\nBSSID : 11:22:33:44:55:66";
+    assert_eq!(connected_ssid_from_netsh(status).as_deref(), Some("家庭网络"));
+    assert_eq!(connected_ssid_from_netsh("状态 : 已断开连接"), None);
+    assert_eq!(wifi_auth_name("WPA2 - 个人"), "WPA2-Personal");
+    assert_eq!(wifi_auth_name("开放式"), "Open");
 }
 
 fn wifi_profile_xml(ssid: &str, auth: &str, key: Option<&str>) -> String {
@@ -933,11 +964,11 @@ pub fn wifi_join_new_async(hwnd: isize, ssid: String, auth: String, key: Option<
             }
         }
         let text = if ok {
-            format!("Connected to {ssid}")
+            format!("已连接到 {ssid}")
         } else if key.is_some() {
-            format!("Couldn't join {ssid}. Check the password")
+            format!("无法加入 {ssid}，请检查密码")
         } else {
-            format!("Couldn't connect to {ssid}")
+            format!("无法连接到 {ssid}")
         };
         wifi_finish(hwnd, text, ok);
     });
@@ -1697,7 +1728,7 @@ pub fn sync_start_menu(on: bool) {
         if let Some(dir) = exe.parent() {
             let _ = link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str().to_string_lossy().as_ref()));
         }
-        let _ = link.SetDescription(w!("Nock - a notch and top bar for Windows"));
+        let _ = link.SetDescription(w!("Nock - Windows 刘海面板和顶部栏"));
         let _ = link.SetIconLocation(&HSTRING::from(exe.as_os_str().to_string_lossy().as_ref()), 0);
         if let Ok(file) = link.cast::<IPersistFile>() {
             let _ = file.Save(&HSTRING::from(lnk.as_os_str().to_string_lossy().as_ref()), true);
@@ -1761,80 +1792,14 @@ pub fn check_update(hwnd: isize) {
     });
 }
 
-/// Whether this exe is the one the installer put in place (so the installer can replace it).
-pub fn installed_by_setup() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    // the installer's uninstaller sits beside an installed copy, whatever spelling the path has
-    exe.parent().is_some_and(|d| d.join("unins000.exe").exists())
-        || std::env::var("LOCALAPPDATA").is_ok_and(|l| is_install_path(&exe.to_string_lossy(), &l))
-}
-
-/// Is `exe` inside `<local app data>\Programs\Nock`? Ignores letter case, slash style and a `\\?\` prefix.
-fn is_install_path(exe: &str, local: &str) -> bool {
-    let norm = |s: &str| s.trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase();
-    let dir = format!("{}\\programs\\nock\\", norm(local).trim_end_matches('\\'));
-    norm(exe).starts_with(&dir)
-}
-
-/// Download the installer for `tag`, run it silently (it stops this Nock and replaces the
-/// exe), then start Nock again. Runs in a detached PowerShell so it outlives this process.
-pub fn install_update(tag: &str) {
-    let tag = tag.to_string();
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default().replace('\'', "''");
-    std::thread::spawn(move || {
-        let ver = tag.trim_start_matches('v');
-        let cmd = format!(
-            "$ErrorActionPreference='Stop'; try {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             $f = Join-Path $env:TEMP 'NockSetup-update.exe'; \
-             Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/{REPO}/releases/download/{tag}/NockSetup-{ver}.exe' -OutFile $f; \
-             Start-Process -FilePath $f -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait }} catch {{}}; \
-             Start-Process -FilePath '{exe}'"
-        );
-        let _ = powershell(&cmd);
-    });
-}
-
-/// Update a copy that was not installed by the installer (the portable exe): download
-/// `Nock-portable-<ver>.exe`, and only once that worked stop this Nock, put the new file
-/// over this exe and start it. If the file cannot be replaced (a read-only folder) the
-/// downloads page opens instead. A failed download leaves Nock running untouched.
-pub fn update_portable(tag: &str) {
-    let tag = tag.to_string();
-    let pid = std::process::id();
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default().replace('\'', "''");
-    std::thread::spawn(move || {
-        let ver = tag.trim_start_matches('v');
-        let cmd = format!(
-            "$ErrorActionPreference='Stop'; try {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             $f = Join-Path $env:TEMP 'Nock-portable-update.exe'; \
-             Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/{REPO}/releases/download/{tag}/Nock-portable-{ver}.exe' -OutFile $f; \
-             if ((Get-Item $f).Length -lt 100000) {{ throw 'bad download' }} }} catch {{ exit 1 }}; \
-             Stop-Process -Id {pid} -Force; Start-Sleep -Seconds 2; \
-             try {{ Copy-Item -Force $f '{exe}' }} catch {{ Start-Process 'https://github.com/{REPO}/releases/latest' }}; \
-             Start-Process -FilePath '{exe}'"
-        );
-        let _ = powershell(&cmd);
-    });
-}
-
-/// Open the releases page (for copies that were not installed by the installer).
+/// Open the upstream release page after a version check.
 pub fn open_releases() {
     open(&format!("https://github.com/{REPO}/releases/latest"), "");
 }
 
 #[cfg(test)]
 mod update_tests {
-    use super::{is_install_path, is_newer};
-
-    #[test]
-    fn install_path_detection() {
-        let local = r"C:\Users\akhil\AppData\Local";
-        assert!(is_install_path(r"C:\Users\akhil\AppData\Local\Programs\Nock\nock.exe", local));
-        assert!(is_install_path(r"c:\users\AKHIL\appdata\local\programs\nock\NOCK.EXE", local));
-        assert!(is_install_path(r"\\?\C:\Users\akhil\AppData\Local\Programs\Nock\nock.exe", local));
-        assert!(!is_install_path(r"C:\Users\akhil\AppData\Local\Programs\NockOther\nock.exe", local));
-        assert!(!is_install_path(r"V:\Personal Projects\nock\target\release\nock.exe", local));
-    }
+    use super::is_newer;
 
     #[test]
     fn version_compare() {

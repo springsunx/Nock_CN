@@ -49,9 +49,9 @@ impl BuddyKind {
     /// In-character remark for the pixel buddies.
     fn quote(self, r: u32) -> Option<&'static str> {
         let list: &[&str] = match self {
-            BuddyKind::Ronin => &["Patience.", "The blade is quiet.", "One cut.", "Rain will come.", "Breathe.", "Hm."],
-            BuddyKind::Courier => &["Delivery's late. Again.", "Not my problem.", "Neon never sleeps.", "Fast lane.", "Tip me.", "Zero ping."],
-            BuddyKind::Necro => &["Rise.", "Death is a pause.", "Mind the bones.", "Souls. So many.", "Hush...", "Not dead yet?"],
+            BuddyKind::Ronin => &["耐心。", "刀锋无声。", "一刀足矣。", "雨快来了。", "深呼吸。", "嗯。"],
+            BuddyKind::Courier => &["配送又迟到了。", "那不归我管。", "霓虹不眠。", "走快车道。", "给点小费呗。", "零延迟。"],
+            BuddyKind::Necro => &["起来吧。", "死亡只是暂停。", "当心地上的骨头。", "好多灵魂。", "嘘…", "还活着？"],
             _ => return None,
         };
         Some(list[(r as usize) % list.len()])
@@ -245,7 +245,7 @@ impl App {
         self.plan_peek();
         // greet the new buddy
         if id != 0 {
-            self.buddy_event_bubble("Hi!", 2500);
+            self.buddy_event_bubble("嗨！", 2500);
         }
     }
 
@@ -282,7 +282,7 @@ impl App {
         let now = Instant::now();
         if night {
             if b.rnd() % 3 == 0 {
-                b.bubble = Some(("Bedtime?".into(), now + ms(4000)));
+                b.bubble = Some(("该睡了吗？".into(), now + ms(4000)));
                 b.mode = Mode::Idle;
                 b.until = now + ms(4000);
                 self.buddy_start_anim();
@@ -459,7 +459,7 @@ impl App {
             BuddyEv::TimerDone => {
                 b.mode = Mode::Cheer;
                 b.until = now + ms(6000);
-                b.bubble = Some(("Time's up!".into(), now + ms(6000)));
+                b.bubble = Some(("时间到！".into(), now + ms(6000)));
             }
             BuddyEv::MusicStarted => {
                 if matches!(b.mode, Mode::Cheer | Mode::Hop) {
@@ -473,11 +473,11 @@ impl App {
                 if ok {
                     b.mode = Mode::Hop;
                     b.until = now + ms(1200);
-                    b.bubble = Some(("Connected!".into(), now + ms(2800)));
+                    b.bubble = Some(("连上了！".into(), now + ms(2800)));
                 } else {
                     b.mode = Mode::Idle;
                     b.until = now + ms(2800);
-                    b.bubble = Some(("Oops".into(), now + ms(2800)));
+                    b.bubble = Some(("哎呀".into(), now + ms(2800)));
                 }
             }
         }
@@ -499,7 +499,7 @@ impl App {
             }
         };
         if warn {
-            self.buddy_event_bubble("Low battery", 5000);
+            self.buddy_event_bubble("电量低", 5000);
         }
     }
 
@@ -546,8 +546,7 @@ impl App {
             draw_sprite(g, b.kind, &pose, b.mode, b.tick);
         }
         if let Some((text, _)) = &b.bubble {
-            let n = text.chars().count() as f32;
-            let w = (n * 6.0 + 16.0).clamp(26.0, 320.0);
+            let w = (g.text_width(text, &g.fonts.tiny) + 16.0).clamp(26.0, 320.0);
             let r = Rect::new(SPR_X - 16.0 - w, 5.0, w, 18.0);
             let bg = if light {
                 Color(1.0, 1.0, 1.0, 0.97)
@@ -588,8 +587,7 @@ pub fn demo_frame(g: &Gfx, id: u8, mode: u8, tick: u32, dir: f32, bubble: Option
         draw_sprite(g, kind, &pose_for(mode, tick, dir, (0.0, 0.0)), mode, tick);
     }
     if let Some(text) = bubble {
-        let n = text.chars().count() as f32;
-        let w = (n * 6.0 + 16.0).clamp(26.0, 320.0);
+        let w = (g.text_width(text, &g.fonts.tiny) + 16.0).clamp(26.0, 320.0);
         let r = Rect::new(SPR_X - 16.0 - w, 5.0, w, 18.0);
         let bg = Color(0.17, 0.17, 0.2, 0.97);
         g.fill_poly(&[(r.x + r.w - 1.0, 11.0), (r.x + r.w + 5.0, 14.0), (r.x + r.w - 1.0, 17.0)], bg);

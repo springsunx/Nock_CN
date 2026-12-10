@@ -140,9 +140,9 @@ fn script(id: usize) -> Script {
                 ev(6.55, 0.5, Fx::Burst(0), 0, 1),
             ],
             says: vec![
-                say(1.6, 1.4, 1, "Kneel, knight."),
-                say(3.0, 1.3, 0, "Not today."),
-                say(7.9, 1.6, 0, "Ha! Embers."),
+                say(1.6, 1.4, 1, "跪下吧，骑士。"),
+                say(3.0, 1.3, 0, "今天休想。"),
+                say(7.9, 1.6, 0, "哈！火星而已。"),
                 say(5.0, 0.0, 0, ""),
             ],
             len: 10.8,
@@ -173,9 +173,9 @@ fn script(id: usize) -> Script {
                 ev(5.3, 0.5, Fx::Burst(1), 1, 0),
             ],
             says: vec![
-                say(0.9, 1.3, 0, "Mine now!"),
-                say(1.8, 1.3, 1, "My gadget!"),
-                say(6.4, 1.6, 1, "Gotcha!"),
+                say(0.9, 1.3, 0, "归我了！"),
+                say(1.8, 1.3, 1, "我的装备！"),
+                say(6.4, 1.6, 1, "逮到你了！"),
             ],
             len: 9.0,
         },
@@ -207,11 +207,11 @@ fn script(id: usize) -> Script {
                 ev(8.45, 0.5, Fx::Burst(0), 0, 1),
             ],
             says: vec![
-                say(1.6, 1.7, 1, "Nice hat, old man."),
-                say(3.2, 1.0, 0, "Hm."),
-                say(6.2, 1.5, 1, "Okay, ouch."),
-                say(9.0, 1.4, 0, "Patience."),
-                say(10.7, 1.3, 1, "Worth it..."),
+                say(1.6, 1.7, 1, "老头，帽子不错。"),
+                say(3.2, 1.0, 0, "嗯。"),
+                say(6.2, 1.5, 1, "哎哟，好疼。"),
+                say(9.0, 1.4, 0, "耐心。"),
+                say(10.7, 1.3, 1, "值了…"),
             ],
             len: 12.0,
         },
@@ -244,11 +244,11 @@ fn script(id: usize) -> Script {
                 ev(9.55, 0.5, Fx::Burst(0), 1, 0),
             ],
             says: vec![
-                say(1.7, 1.9, 0, "Death is a pause."),
-                say(3.6, 1.2, 1, "Then pause."),
-                say(7.9, 1.2, 0, "Rise... rise."),
-                say(8.8, 1.2, 1, "Not yet."),
-                say(10.3, 1.5, 0, "Until next time."),
+                say(1.7, 1.9, 0, "死亡只是暂停。"),
+                say(3.6, 1.2, 1, "那就暂停吧。"),
+                say(7.9, 1.2, 0, "苏醒吧……苏醒。"),
+                say(8.8, 1.2, 1, "还没完。"),
+                say(10.3, 1.5, 0, "下回见。"),
             ],
             len: 13.0,
         },
@@ -285,12 +285,12 @@ fn script(id: usize) -> Script {
                 ev(5.9, 0.6, Fx::Burst(1), 1, 2),
             ],
             says: vec![
-                say(1.7, 1.2, 1, "Cool skull."),
+                say(1.7, 1.2, 1, "好酷的骷髅。"),
                 say(2.0, 0.0, 2, ""),
-                say(2.9, 1.0, 2, "Join me."),
-                say(3.6, 0.8, 0, "No."),
-                say(6.9, 1.5, 2, "I'll be back."),
-                say(7.9, 1.4, 1, "Nailed it!"),
+                say(2.9, 1.0, 2, "加入我吧。"),
+                say(3.6, 0.8, 0, "不。"),
+                say(6.9, 1.5, 2, "我还会回来的。"),
+                say(7.9, 1.4, 1, "搞定！"),
             ],
             len: 10.6,
         },
@@ -319,11 +319,11 @@ fn script(id: usize) -> Script {
                 ev(5.95, 0.45, Fx::Burst(0), 0, 1),
             ],
             says: vec![
-                say(1.7, 1.3, 1, "Harry Potter..."),
-                say(3.0, 1.0, 0, "Expelliarmus!"),
-                say(4.1, 1.0, 1, "Avada Kedavra!"),
-                say(6.6, 1.2, 1, "Impossible..."),
-                say(7.0, 1.5, 0, "Not today, Tom."),
+                say(1.7, 1.3, 1, "哈利·波特…"),
+                say(3.0, 1.0, 0, "除你武器！"),
+                say(4.1, 1.0, 1, "阿瓦达索命！"),
+                say(6.6, 1.2, 1, "不可能…"),
+                say(7.0, 1.5, 0, "休想，汤姆。"),
             ],
             len: 9.8,
         },
@@ -345,10 +345,10 @@ fn script(id: usize) -> Script {
             ],
             evs: vec![],
             says: vec![
-                say(1.6, 1.4, 1, "Look, an owl!"),
-                say(3.8, 1.6, 0, "A letter for me?!"),
-                say(5.4, 1.8, 1, "It's from Hogwarts!"),
-                say(7.0, 1.2, 0, "I'm a wizard!"),
+                say(1.6, 1.4, 1, "看，有只猫头鹰！"),
+                say(3.8, 1.6, 0, "给我的信？！"),
+                say(5.4, 1.8, 1, "是霍格沃茨寄来的！"),
+                say(7.0, 1.2, 0, "我是个巫师！"),
             ],
             len: 9.6,
         },
@@ -395,11 +395,11 @@ fn script(id: usize) -> Script {
                 ev(6.55, 0.5, Fx::Burst(0), 3, 4),
             ],
             says: vec![
-                say(1.7, 1.2, 4, "Bow to me!"),
-                say(2.9, 0.9, 0, "Together!"),
-                say(4.1, 0.9, 1, "Stupefy!"),
-                say(5.4, 0.9, 2, "Take that!"),
-                say(7.3, 1.5, 3, "Run along, Tom."),
+                say(1.7, 1.2, 4, "向我低头！"),
+                say(2.9, 0.9, 0, "一起上！"),
+                say(4.1, 0.9, 1, "昏昏倒地！"),
+                say(5.4, 0.9, 2, "接招！"),
+                say(7.3, 1.5, 3, "快跑吧，汤姆。"),
             ],
             len: 10.4,
         },
@@ -430,8 +430,8 @@ fn script(id: usize) -> Script {
                 ev(0.0, 5.4, Fx::Broom, 0, 0),
             ],
             says: vec![
-                say(2.2, 1.4, 2, "Go Harry!"),
-                say(5.5, 1.6, 3, "He caught it!"),
+                say(2.2, 1.4, 2, "哈利，加油！"),
+                say(5.5, 1.6, 3, "他抓到了！"),
             ],
             len: 9.0,
         },
@@ -454,9 +454,9 @@ fn script(id: usize) -> Script {
                 ev(6.05, 0.5, Fx::Burst(1), 0, 1),
             ],
             says: vec![
-                say(2.7, 1.4, 0, "So cold..."),
-                say(5.0, 1.8, 0, "Expecto Patronum!"),
-                say(7.0, 1.4, 0, "Phew!"),
+                say(2.7, 1.4, 0, "好冷…"),
+                say(5.0, 1.8, 0, "呼神护卫！"),
+                say(7.0, 1.4, 0, "呼！"),
             ],
             len: 9.8,
         },
@@ -486,11 +486,11 @@ fn script(id: usize) -> Script {
                 ev(5.9, 0.4, Fx::Burst(1), 2, 0),
             ],
             says: vec![
-                say(1.5, 1.2, 1, "It's Friday."),
-                say(2.7, 1.2, 0, "One tiny deploy."),
-                say(4.2, 1.0, 2, "Surprise."),
-                say(6.4, 1.0, 1, "Told you."),
-                say(7.4, 1.8, 0, "Works on my machine."),
+                say(1.5, 1.2, 1, "今天是周五。"),
+                say(2.7, 1.2, 0, "就发个小更新。"),
+                say(4.2, 1.0, 2, "惊喜吧。"),
+                say(6.4, 1.0, 1, "早就跟你说了。"),
+                say(7.4, 1.8, 0, "我电脑上明明能跑。"),
             ],
             len: 9.8,
         },
@@ -516,11 +516,11 @@ fn script(id: usize) -> Script {
                 ev(1.8, 5.8, Fx::Mute, 0, 0),
             ],
             says: vec![
-                say(1.9, 1.8, 0, "As I was saying, synergy..."),
-                say(4.0, 1.2, 1, "You're on mute."),
-                say(5.3, 1.3, 0, "Can you hear me now?"),
-                say(6.7, 1.2, 1, "Still on mute."),
-                say(7.9, 1.5, 0, "...I'll email it."),
+                say(1.9, 1.8, 0, "接着说，关于协同…"),
+                say(4.0, 1.2, 1, "你静音了。"),
+                say(5.3, 1.3, 0, "现在能听见吗？"),
+                say(6.7, 1.2, 1, "还是静音。"),
+                say(7.9, 1.5, 0, "…我发邮件吧。"),
             ],
             len: 10.2,
         },
@@ -546,10 +546,10 @@ fn script(id: usize) -> Script {
                 ev(5.5, 2.0, Fx::Battery(true), 0, 0),
             ],
             says: vec![
-                say(1.8, 1.5, 0, "1%... I can make it."),
-                say(3.6, 1.1, 0, "Nope."),
-                say(5.0, 1.3, 1, "Charger. Fast lane."),
-                say(7.0, 1.5, 0, "100%! Let's go!"),
+                say(1.8, 1.5, 0, "1%……还能撑住。"),
+                say(3.6, 1.1, 0, "撑不住了。"),
+                say(5.0, 1.3, 1, "快去拿充电器。"),
+                say(7.0, 1.5, 0, "100%！出发！"),
             ],
             len: 9.9,
         },
@@ -577,10 +577,10 @@ fn script(id: usize) -> Script {
                 ev(3.45, 1.6, Fx::Sixer, 1, 0),
             ],
             says: vec![
-                say(1.4, 1.1, 1, "Bring it."),
-                say(4.0, 1.2, 2, "SIIIX!"),
-                say(4.6, 1.6, 0, "That was a no-ball."),
-                say(6.2, 1.2, 1, "Six."),
+                say(1.4, 1.1, 1, "放马过来。"),
+                say(4.0, 1.2, 2, "六分！"),
+                say(4.6, 1.6, 0, "那球犯规了。"),
+                say(6.2, 1.2, 1, "六分。"),
             ],
             len: 8.4,
         },
@@ -620,9 +620,9 @@ fn script(id: usize) -> Script {
                 ev(6.0, 0.7, Fx::Burst(0), 1, 2),
             ],
             says: vec![
-                say(1.7, 1.4, 2, "Puny heroes."),
-                say(2.9, 1.2, 0, "Together!"),
-                say(7.9, 1.6, 1, "Team!"),
+                say(1.7, 1.4, 2, "渺小的英雄们。"),
+                say(2.9, 1.2, 0, "一起上！"),
+                say(7.9, 1.6, 1, "全队集合！"),
             ],
             len: 10.5,
         },
@@ -1167,8 +1167,7 @@ fn draw_dementor(g: &Gfx, d: &Draw) {
 /// Speech bubble beside the speaker (toward the open side of the stage), since
 /// the bar leaves no room above them.
 fn draw_bubble(g: &Gfx, th: &crate::bar::Theme, light: bool, text: &str, sx: f32, sw: f32) {
-    let n = text.chars().count() as f32;
-    let w = (n * 5.6 + 14.0).clamp(26.0, 280.0).min(sw - 2.0);
+    let w = (g.text_width(text, &g.fonts.tiny) + 14.0).clamp(26.0, 280.0).min(sw - 2.0);
     let right = sx < sw * 0.5;
     let x = if right { sx + 14.0 } else { sx - 14.0 - w };
     let x = x.clamp(1.0, (sw - w - 1.0).max(1.0));
@@ -1285,12 +1284,12 @@ impl App {
             return;
         }
         if !self.bar_visible() || self.cfg.buddy == 0 {
-            self.buddy_say("Turn on the top bar and a buddy first", 3500);
+            self.buddy_say("请先打开顶部栏和桌面伙伴", 3500);
             return;
         }
         if self.stage.is_none() {
             log_scene("stage window could not be created");
-            self.buddy_say("Scene stage unavailable (see scene.log)", 3500);
+            self.buddy_say("无法开启小剧场（详见 scene.log）", 3500);
             return;
         }
         let Some((left, w)) = self.stage_area() else {
@@ -1301,7 +1300,7 @@ impl App {
                 .map(|b| b.hits.iter().map(|(r, _)| r.x).fold(mw, f32::min))
                 .unwrap_or(-1.0);
             log_scene(&format!("no room: monitor {mw:.0} logical px wide, first status icon at x={ic:.0}"));
-            self.buddy_say("No room on the bar for a scene", 3500);
+            self.buddy_say("顶部栏没有足够空间播放小剧场", 3500);
             return;
         };
         // the scenes were staged for 380 px

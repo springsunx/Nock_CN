@@ -1,6 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+macro_rules! game_text {
+    ($chinese:literal, $english:literal) => { $chinese };
+}
+#[cfg(not(windows))]
+macro_rules! game_text {
+    ($chinese:literal, $english:literal) => { $english };
+}
+
+#[cfg(windows)]
 mod app;
 #[cfg(windows)]
 mod bar;

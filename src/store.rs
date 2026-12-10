@@ -309,15 +309,15 @@ pub struct AppEntry {
 
 #[cfg(windows)]
 const DEFAULT_APPS: &str = "\
-# Pinned apps for the notch launcher. One per line:  Name|target|optional arguments
-# target can be an .exe name or path, a folder, a URL, or something like ms-settings:
-# The first 12 entries are shown.
-File Explorer|explorer.exe
-Terminal|wt.exe
-Notepad|notepad.exe
-Calculator|calc.exe
-Settings|ms-settings:
-Browser|https://www.google.com
+# 刘海面板中固定的应用。每行一项，格式为 名称|目标|可选参数
+# 目标可以是 EXE 文件名、路径、文件夹、网址或 ms-settings: 等系统链接。
+# 面板显示前 12 项。
+文件资源管理器|explorer.exe
+终端|wt.exe
+记事本|notepad.exe
+计算器|calc.exe
+设置|ms-settings:
+浏览器|https://www.google.com
 ";
 
 #[cfg(not(windows))]
@@ -332,7 +332,11 @@ Browser|https://www.google.com
 
 /// Write the pinned apps back (the picker pins and unpins from the panel).
 pub fn save_apps(apps: &[AppEntry]) {
-    let mut text = String::from("# Pinned apps for the notch launcher. One per line:  Name|target|optional arguments\n# You can edit this file, or just use the + and x buttons in the Apps tab.\n");
+    #[cfg(windows)]
+    let header = "# 刘海面板中固定的应用。每行一项，格式为 名称|目标|可选参数\n# 可编辑此文件，也可在「应用」页使用添加和移除按钮。\n";
+    #[cfg(not(windows))]
+    let header = "# Pinned apps for the notch launcher. One per line:  Name|target|optional arguments\n# You can edit this file, or just use the + and x buttons in the Apps tab.\n";
+    let mut text = String::from(header);
     for a in apps {
         text.push_str(&format!("{}|{}", a.name.replace('|', " "), a.target));
         if !a.args.is_empty() {
