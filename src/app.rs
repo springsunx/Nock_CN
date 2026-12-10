@@ -3809,6 +3809,485 @@ mod preview {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     #[test]
+    #[ignore = "requires an isolated NOCK_TEST_APPDATA that matches APPDATA"]
+    fn app_grid_keeps_both_add_buttons_visible_after_twelve_apps() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut a = App::new(HWND::default(), 1.0).unwrap();
+        let entries = (0..36).map(|i| AppEntry {
+            name: format!("应用 {i}"), target: format!("test-app-{i}.exe"), args: String::new(),
+        });
+        assert!(a.pin_apps(entries));
+        assert_eq!(store::load_apps().len(), a.apps.len());
+        assert!(!a.cfg.app_small_icons);
+        assert!(a.apps.len() > 24);
+        let last = a.apps.len() - 1;
+        a.page = Page::Apps;
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.render();
+        assert!(a.rect_of(Act::Launch(last)).is_some());
+        let add = a.rect_of(Act::AppAdd).unwrap();
+        let hotkey = a.rect_of(Act::AddHotkey).unwrap();
+        for _ in 0..a.max_app_grid_row() {
+            a.on_wheel(120, 170);
+        }
+        assert!(a.rect_of(Act::Launch(0)).is_some());
+        assert!(a.rect_of(Act::Launch(last)).is_none());
+        assert_eq!(a.rect_of(Act::AppAdd), Some(add));
+        assert_eq!(a.rect_of(Act::AddHotkey), Some(hotkey));
+
+        let track = a.rect_of(Act::AppGridScroll).unwrap();
+        a.on_lbutton_down(track.cx().round() as i32, (track.y + 2.0).round() as i32);
+        a.on_mouse_move(track.cx().round() as i32, (track.y + track.h).round() as i32);
+        a.on_lbutton_up(track.cx().round() as i32, (track.y + track.h).round() as i32);
+        assert_eq!(a.app_grid_row, a.max_app_grid_row());
+        assert!(a.rect_of(Act::Launch(last)).is_some());
+        assert_eq!(a.rect_of(Act::AppAdd), Some(add));
+        assert_eq!(a.rect_of(Act::AddHotkey), Some(hotkey));
+
+        let first = a.app_grid_start();
+        let large_tile = a.rect_of(Act::Launch(first)).unwrap();
+        let small = a.rect_of(Act::AppSmallIcons(true)).unwrap();
+        a.on_lbutton_down(small.cx() as i32, small.cy() as i32);
+        a.on_lbutton_up(small.cx() as i32, small.cy() as i32);
+        assert!(store::load_config().app_small_icons);
+        let small_tile = a.rect_of(Act::Launch(first)).unwrap();
+        assert!(small_tile.w < large_tile.w && small_tile.h < large_tile.h);
+        assert_eq!(a.rect_of(Act::AppAdd), Some(add));
+        assert_eq!(a.rect_of(Act::AddHotkey), Some(hotkey));
+        assert!(a.rect_of(Act::AppGridScroll).is_some());
+
+        a.on_wheel(120 * a.max_app_grid_row() as i32, 170);
+        assert!(a.rect_of(Act::Launch(23)).is_some());
+        assert!(a.rect_of(Act::Launch(24)).is_none());
+        let large = a.rect_of(Act::AppSmallIcons(false)).unwrap();
+        a.on_lbutton_down(large.cx() as i32, large.cy() as i32);
+        a.on_lbutton_up(large.cx() as i32, large.cy() as i32);
+        assert!(!store::load_config().app_small_icons);
+        assert!(a.rect_of(Act::Launch(11)).is_some());
+        assert!(a.rect_of(Act::Launch(12)).is_none());
+
+        a.picking = true;
+        a.app_list = Some((0..21).map(|i| (format!("示例应用 {i}"), format!("sample.{i}"))).collect());
+        a.entering = Some(Vec::new());
+        a.entry_search = true;
+        a.render();
+        let track = a.rect_of(Act::AppPickerScroll).unwrap();
+        let top = (track.y + 2.0).round() as i32;
+        let bottom = (track.y + track.h - 1.0).round() as i32;
+        let x = track.cx().round() as i32;
+        a.on_lbutton_down(x, top);
+        a.on_mouse_move(x, bottom);
+        a.on_lbutton_up(x, bottom);
+        assert_eq!(a.app_scroll, 21 - PICK_ROWS);
+        assert!(a.rect_of(Act::AppPick(20)).is_some());
+        assert!(a.entry_search && a.gfx.caret_rect().is_some());
+        a.on_wheel(120, 170);
+        assert_eq!(a.app_scroll, 20 - PICK_ROWS);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Windows drawing profile"]
+    fn panel_editors_report_their_current_field_caret() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut a = App::new(HWND::default(), 1.5).unwrap();
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.entering = Some("中文".encode_utf16().collect());
+        a.page = Page::Todo;
+        a.render();
+        let first = a.gfx.caret_rect().unwrap();
+        a.entering = Some("中文输入".encode_utf16().collect());
+        a.render();
+        assert!(a.gfx.caret_rect().unwrap().x > first.x);
+        assert!(first.y > crate::ui::CONTENT_Y);
+
+        a.page = Page::Today;
+        a.entry_timer = true;
+        a.entering = Some("25".encode_utf16().collect());
+        a.render();
+        assert!(a.gfx.caret_rect().unwrap().x > 32.0);
+        a.entry_timer = false;
+        a.entry_search = true;
+        a.page = Page::Clipboard;
+        a.clip_filter = "中文".into();
+        a.render();
+        let clip = a.gfx.caret_rect().unwrap();
+        a.clip_filter = "输入框".repeat(30);
+        a.render();
+        let clipped = a.gfx.caret_rect().unwrap();
+        assert!(clipped.x > clip.x && clipped.x < EXP_W - 120.0);
+
+        a.page = Page::Apps;
+        a.picking = true;
+        a.app_filter = "中文".into();
+        a.render();
+        assert!(a.gfx.caret_rect().unwrap().x > 286.0);
+        a.picking = false;
+        a.entry_search = false;
+        a.hotkey_editor = Some(HotkeyEditor::default());
+        a.render();
+        let chord = a.gfx.caret_rect().unwrap();
+        a.hotkey_editor.as_mut().unwrap().active = 1;
+        a.render();
+        let name = a.gfx.caret_rect().unwrap();
+        assert!(name.x > chord.x + 200.0);
+        a.finish_entry(false, false);
+        a.render();
+        assert!(a.gfx.caret_rect().is_none());
+    }
+
+    #[test]
+    #[ignore = "uses a test Windows global shortcut and isolated NOCK_TEST_APPDATA"]
+    fn saving_a_hotkey_does_not_send_it_but_clicking_does() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let id = 0x561;
+        unsafe { RegisterHotKey(None, id, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F24.0 as u32).unwrap() };
+        struct Registered(i32);
+        impl Drop for Registered {
+            fn drop(&mut self) {
+                unsafe { let _ = UnregisterHotKey(None, self.0); }
+            }
+        }
+        let _registered = Registered(id);
+        let mut msg = MSG::default();
+        let mut a = App::new(HWND::default(), 1.0).unwrap();
+        a.page = Page::Apps;
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.render();
+        let add = a.rect_of(Act::AddHotkey).unwrap();
+        a.on_lbutton_down(add.cx().round() as i32, add.cy().round() as i32);
+        a.on_char(13);
+        assert!(a.hotkey_editor.as_ref().unwrap().error.is_some());
+        for c in "Ctrl+Shift+F24".encode_utf16() { a.on_char(c); }
+        a.on_char(9);
+        for c in "测试快捷键".encode_utf16() { a.on_char(c); }
+        a.on_char(13);
+        assert!(a.hotkey_editor.is_none());
+        assert!(a.pending_hotkey.is_none());
+        assert!(!unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool());
+        let target = "hotkey:Ctrl+Shift+F24";
+        let loaded = store::load_apps();
+        let index = loaded.iter().position(|e| e.target == target).unwrap();
+        assert_eq!(loaded[index].name, "测试快捷键");
+        a.reload_apps();
+        a.render();
+        let tile = a.rect_of(Act::Launch(index)).unwrap();
+        a.on_lbutton_down(tile.cx().round() as i32, tile.cy().round() as i32);
+        assert_eq!(a.pending_hotkey.as_ref().unwrap().target(), target);
+        a.on_timer(T_LAUNCH_HOTKEY);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool()
+                && msg.wParam.0 == id as usize
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("Windows did not deliver the test global hotkey");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated NOCK_TEST_APPDATA that matches APPDATA"]
+    fn todo_tab_preserves_tasks_quick_capture_and_focus() {
+        let test_profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&test_profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        store::save_todos(&[Todo { done: false, text: "已有任务".into() }]);
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+
+        // The old visibility settings still refer to the same tabs.
+        app.cfg.hidden_tabs = (1 << 2) | (1 << 6);
+        assert!(!Page::Today.visible(app.cfg.hidden_tabs));
+        assert!(!Page::Apps.visible(app.cfg.hidden_tabs));
+        assert!(Page::Todo.visible(app.cfg.hidden_tabs));
+        app.toggle_tab(Page::Today);
+
+        app.quick_capture();
+        assert_eq!(app.page, Page::Todo);
+        assert!(app.is_entering());
+        for c in "新增任务".encode_utf16() {
+            app.on_char(c);
+        }
+        app.on_char(0x0d);
+        assert!(!app.expanded);
+        let tasks = store::load_todos();
+        assert_eq!(tasks.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["已有任务", "新增任务"]);
+
+        app.set_expanded(true);
+        app.sw = Spring::new(EXP_W);
+        app.sh = Spring::new(EXP_H);
+        app.render();
+        let focus = app.rect_of(Act::TodoFocus(0)).unwrap();
+        assert!(app.rect_of(Act::TimerToggle).is_none());
+        app.on_lbutton_down(focus.cx().round() as i32, focus.cy().round() as i32);
+        assert_eq!(app.page, Page::Today);
+        assert!(app.timer_running());
+        assert_eq!(app.timer_task(), Some("已有任务"));
+        app.render();
+        assert!(app.rect_of(Act::TimerToggle).is_some());
+        assert!(app.rect_of(Act::TodoAdd).is_none());
+        app.do_act(Act::TodoDel(0), 0.0);
+        assert_eq!(app.timer_task(), None);
+        assert!(app.timer_running());
+        app.do_act(Act::TimerReset, 0.0);
+        assert_eq!(app.timer_task(), None);
+        assert!(!app.timer_running());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated NOCK_TEST_APPDATA that matches APPDATA"]
+    fn shelf_selection_shortcuts_and_open_mode() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+        let paths: Vec<String> = (0..3).map(|i| {
+            let path = std::path::Path::new(&profile).join(format!("待暂存{i}.txt"));
+            std::fs::write(&path, "file").unwrap();
+            path.to_string_lossy().into_owned()
+        }).collect();
+        assert!(app.shelf_add(paths.clone()));
+        assert!(!app.shelf_add(paths.clone()));
+        assert_eq!(store::load_shelf(), paths);
+
+        app.select_shelf_item(0, false, false);
+        app.select_shelf_item(2, true, false);
+        assert_eq!(app.selected_paths(), [paths[0].clone(), paths[2].clone()]);
+        app.select_shelf_item(1, false, true);
+        assert_eq!(app.selected_paths(), [paths[1].clone(), paths[2].clone()]);
+
+        app.page = Page::Shelf;
+        app.expanded = true;
+        app.sw = Spring::new(EXP_W);
+        app.sh = Spring::new(EXP_H);
+        app.render();
+        let first = app.rect_of(Act::ShelfItem(0)).unwrap();
+        let second = app.rect_of(Act::ShelfItem(1)).unwrap();
+        let third = app.rect_of(Act::ShelfItem(2)).unwrap();
+        let blank = ((first.x - 5.0).round() as i32, (first.y - 2.0).round() as i32);
+        let end = (second.cx().round() as i32, second.cy().round() as i32);
+        app.on_lbutton_down(blank.0, blank.1);
+        app.on_mouse_move(end.0, end.1);
+        assert!(app.shelf_selection_box().is_some());
+        assert_eq!(app.selected_paths(), [paths[0].clone(), paths[1].clone()]);
+        app.on_lbutton_up(end.0, end.1);
+        assert!(app.shelf_selection_box().is_none());
+        assert_eq!(app.shelf_anchor, Some(0));
+
+        app.begin_shelf_box(third.x + third.w + 5.0, third.y - 2.0, true);
+        app.on_mouse_move(third.cx().round() as i32, third.cy().round() as i32);
+        assert_eq!(app.selected_paths(), paths);
+        assert!(app.on_shelf_key(VK_ESCAPE.0));
+        assert!(app.shelf_selection_box().is_none());
+        assert_eq!(app.selected_paths(), [paths[0].clone(), paths[1].clone()]);
+        app.on_lbutton_down(blank.0, blank.1);
+        app.on_lbutton_up(blank.0, blank.1);
+        assert!(app.shelf_selection.is_empty());
+
+        assert!(app.shelf_key(0x41, true));
+        assert_eq!(app.selected_paths(), paths);
+        assert!(app.shelf_key(VK_DELETE.0, false));
+        assert!(store::load_shelf().is_empty());
+        assert!(paths.iter().all(|p| std::path::Path::new(p).is_file()));
+
+        app.render();
+        let mode = app.rect_of(Act::ShelfOpenMode).unwrap();
+        assert!(mode.x < EXP_W / 4.0 && mode.y > EXP_H * 0.85);
+        app.do_act(Act::ShelfOpenMode, mode.cx());
+        assert!(store::load_config().shelf_double_click);
+
+        let add = app.rect_of(Act::ShelfAdd).unwrap();
+        let paths: Vec<_> = (0..21).map(|i| {
+            let path = std::path::Path::new(&profile).join(format!("滚动测试{i}.txt"));
+            std::fs::write(&path, "file").unwrap();
+            path.to_string_lossy().into_owned()
+        }).collect();
+        let last = paths.len() - 1;
+        assert!(app.shelf_add(paths.clone()));
+        app.render();
+        assert_eq!(store::load_shelf(), paths);
+        assert_eq!(app.shelf_row, 2);
+        assert!(app.rect_of(Act::ShelfItem(last)).is_some());
+        assert!(app.rect_of(Act::ShelfItem(0)).is_none());
+        assert_eq!(app.rect_of(Act::ShelfAdd), Some(add));
+        assert_eq!(app.rect_of(Act::ShelfOpenMode), Some(mode));
+
+        app.on_wheel(240, 170);
+        assert_eq!(app.shelf_row, 0);
+        assert!(app.rect_of(Act::ShelfItem(0)).is_some());
+        assert!(app.rect_of(Act::ShelfItem(last)).is_none());
+
+        let track = app.rect_of(Act::ShelfScroll).unwrap();
+        let x = track.cx().round() as i32;
+        let bottom = (track.y + track.h).round() as i32;
+        app.on_lbutton_down(x, (track.y + 2.0).round() as i32);
+        app.on_mouse_move(x, bottom);
+        app.on_lbutton_up(x, bottom);
+        assert_eq!(app.shelf_row, 2);
+        assert!(app.rect_of(Act::ShelfItem(last)).is_some());
+        assert_eq!(app.rect_of(Act::ShelfAdd), Some(add));
+        assert_eq!(app.rect_of(Act::ShelfOpenMode), Some(mode));
+
+        assert!(app.shelf_key(0x41, true));
+        assert_eq!(app.selected_paths(), paths);
+        let first = app.shelf_start();
+        let tile = app.rect_of(Act::ShelfItem(first)).unwrap();
+        let list = app.rect_of(Act::ShelfListView(true)).unwrap();
+        app.on_lbutton_down(list.cx() as i32, list.cy() as i32);
+        app.on_lbutton_up(list.cx() as i32, list.cy() as i32);
+        assert!(store::load_config().shelf_list_view);
+        assert_eq!(app.shelf_start(), first);
+        assert_eq!(app.selected_paths(), paths);
+        let row = app.rect_of(Act::ShelfItem(first)).unwrap();
+        let next = app.rect_of(Act::ShelfItem(first + 1)).unwrap();
+        assert!(row.w > tile.w && row.h < tile.h);
+        assert_eq!(row.x, next.x);
+        assert!(next.y > row.y);
+        assert_eq!(app.rect_of(Act::ShelfAdd), Some(add));
+        assert_eq!(app.rect_of(Act::ShelfOpenMode), Some(mode));
+
+        app.on_wheel(-120 * app.max_shelf_row() as i32, 170);
+        assert!(app.rect_of(Act::ShelfItem(last)).is_some());
+        let first = app.shelf_start();
+        let row = app.rect_of(Act::ShelfItem(first)).unwrap();
+        let next = app.rect_of(Act::ShelfItem(first + 1)).unwrap();
+        let start = ((row.x - 5.0) as i32, (row.y - 2.0) as i32);
+        let end = (next.cx() as i32, next.cy() as i32);
+        app.on_lbutton_down(start.0, start.1);
+        app.on_mouse_move(end.0, end.1);
+        app.on_lbutton_up(end.0, end.1);
+        assert_eq!(app.selected_paths(), paths[first..first + 2]);
+        let icons = app.rect_of(Act::ShelfListView(false)).unwrap();
+        app.on_lbutton_down(icons.cx() as i32, icons.cy() as i32);
+        app.on_lbutton_up(icons.cx() as i32, icons.cy() as i32);
+        assert!(!store::load_config().shelf_list_view);
+        assert_eq!(app.selected_paths(), paths[first..first + 2]);
+
+        app.do_act(Act::ShelfClear, 0.0);
+        app.render();
+        assert_eq!(app.shelf_row, 0);
+        assert!(app.rect_of(Act::ShelfScroll).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a Windows drawing surface and isolated APPDATA"]
+    fn media_seek_uses_the_displayed_track_and_release_point() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.media.tx = tx;
+        app.mstate.has_session = true;
+        app.mstate.title = "媒体拖动测试".into();
+        app.mstate.track_gen = 4;
+        app.mstate.can_seek = true;
+        app.mstate.dur_ticks = 1_000_000_000;
+        app.media_volume = Some((0.65, false));
+        app.page = Page::Media;
+        app.expanded = true;
+        app.sw = Spring::new(EXP_W);
+        app.sh = Spring::new(EXP_H);
+        app.render();
+        let seek = app.rect_of(Act::Seek).unwrap();
+        let y = seek.cy() as i32;
+        assert!(app.rect_of(Act::MediaVolume).is_some());
+        assert!(app.rect_of(Act::MediaMute).is_some());
+        app.on_lbutton_down((seek.x + seek.w * 0.25).round() as i32, y);
+        app.on_mouse_move((seek.x + seek.w * 0.5).round() as i32, y);
+        assert!((app.seek_frac.unwrap() - 0.5).abs() < 0.005);
+        app.on_lbutton_up((seek.x + seek.w * 0.75).round() as i32, y);
+        let Cmd::Seek { fraction, track_gen } = rx.try_recv().unwrap() else {
+            panic!("expected a seek request");
+        };
+        assert!((fraction - 0.75).abs() < 0.005);
+        assert_eq!(track_gen, 4);
+        assert!((app.mstate.progress(sys::filetime_now()).0 - 75.0).abs() < 0.5);
+    }
+
+    #[test]
+    #[ignore = "requires an output device and an isolated APPDATA"]
+    fn media_volume_changes_its_mixer_session_only() {
+        use windows::Win32::Media::Audio::*;
+        use windows::Win32::System::Com::{CoCreateInstance, CoCreateGuid, CoTaskMemFree, CLSCTX_ALL};
+
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let system = sys::get_volume().expect("system volume");
+        let (client, mixer) = unsafe {
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia).unwrap();
+            let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).unwrap();
+            let format = client.GetMixFormat().unwrap();
+            let id = CoCreateGuid().unwrap();
+            let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST,
+                10_000_000, 0, format, Some(&id));
+            CoTaskMemFree(Some(format.cast()));
+            init.unwrap();
+            let render: IAudioRenderClient = client.GetService().unwrap();
+            let frames = client.GetBufferSize().unwrap();
+            render.GetBuffer(frames).unwrap();
+            render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32).unwrap();
+            client.Start().unwrap();
+            let mixer: ISimpleAudioVolume = client.GetService().unwrap();
+            (client, mixer)
+        };
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+        let source = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        app.mstate.source_app_id = source.clone();
+        app.mstate.has_session = true;
+        app.mstate.title = "应用音量测试".into();
+        app.page = Page::Media;
+        app.expanded = true;
+        app.sw = Spring::new(EXP_W);
+        app.sh = Spring::new(EXP_H);
+        for _ in 0..20 {
+            app.read_media_volume();
+            if app.media_volume.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        app.render();
+        let mute = app.rect_of(Act::MediaMute).expect("mixer mute");
+        let slider = app.rect_of(Act::MediaVolume).expect("mixer slider");
+        let y = slider.cy() as i32;
+        let x = (slider.x + slider.w * 0.35).round() as i32;
+        app.on_lbutton_down(x, y);
+        app.on_lbutton_up(x, y);
+        let (level, muted) = unsafe { (mixer.GetMasterVolume().unwrap(), mixer.GetMute().unwrap().as_bool()) };
+        assert!((level - 0.35).abs() < 0.02 && !muted);
+        app.on_lbutton_down(mute.cx() as i32, mute.cy() as i32);
+        app.on_lbutton_up(mute.cx() as i32, mute.cy() as i32);
+        assert!(unsafe { mixer.GetMute() }.unwrap().as_bool());
+        assert_eq!(sys::get_volume(), Some(system));
+
+        // A source change during the drag must also prevent mouse-up from changing the next app.
+        app.on_lbutton_down(x, y);
+        {
+            let mut state = app.media.state.lock().unwrap();
+            *state = app.mstate.clone();
+            state.source_app_id = "nock-test-no-such-player.exe".into();
+        }
+        app.on_media();
+        assert!(app.drag.is_none());
+        assert!(app.media_volume.is_none());
+        app.on_lbutton_up(slider.x as i32, y);
+        assert!((unsafe { mixer.GetMasterVolume() }.unwrap() - level).abs() < 0.02);
+        assert_eq!(sys::get_volume(), Some(system));
+        unsafe { client.Stop().unwrap() };
+    }
+
+    #[test]
     #[ignore]
     fn render_pages() {
         unsafe {
