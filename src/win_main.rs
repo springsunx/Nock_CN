@@ -34,7 +34,10 @@ fn hi(lp: LPARAM) -> i32 {
 }
 
 fn main() -> Result<()> {
-    if chrome_volume::try_run()? {
+    // Ignore launches from a browser host registration left by an older version.
+    if std::env::args_os().nth(1).is_some_and(|arg| {
+        arg == "--chrome-volume-host" || arg.to_string_lossy().starts_with("chrome-extension://")
+    }) {
         return Ok(());
     }
     // Release builds abort on panic, which would make the notch silently vanish.

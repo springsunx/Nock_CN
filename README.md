@@ -68,7 +68,6 @@
 
 - **播放器音量**来自受支持的播放器接口，包含音量和静音状态。foobar2000 可安装配套的 `foo_nock_volume.fb2k-component`，并在高级选项中打开 Windows 系统媒体集成。MPC-HC 会尝试使用自身的音量控件。
 - **Windows 混音器音量**适用于能匹配到音频会话的应用。它调整 Windows 为该应用设定的音量，网页或播放器的内部滑块可能显示不同的值。
-- **Chrome 网页音量**可以通过配套扩展同步。将 `Install-Chrome-Volume.cmd`、`Install-Chrome-Volume.ps1` 和 `Nock.exe` 放在同一目录，运行 `Install-Chrome-Volume.cmd`。然后在 `chrome://extensions` 开启开发者模式，选择「加载已解压的扩展程序」，指向便携包的 `Chrome-Volume` 目录或源码中的 `plugins/chrome-volume`。在需要同步的站点打开扩展，点击「启用此网站」。它使用 Chrome Native Messaging，支持情况取决于网页播放器和站点授权。foobar2000 与 Chrome 的同步都无需开启 HTTP 服务。
 
 播放器是否可检测、能否拖动进度或调整内部音量，取决于播放器暴露的控制能力。
 

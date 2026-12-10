@@ -1,4 +1,4 @@
-//! Player-specific volume controls, including the Chrome Native Messaging host.
+//! Player-specific volume controls.
 
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -8,8 +8,6 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{TBM_SETPOS, TB_COMMANDTOINDEX, TB_GETBITMAP, TB_ISBUTTONCHECKED};
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-use crate::chrome_volume;
 
 pub(crate) const WM_PLAYER_VOLUME: u32 = 0x8000 + 13;
 const FOOBAR_VOLUME_CLASS: PCWSTR = w!("Nock.FoobarVolume.v1");
@@ -24,7 +22,6 @@ const MPC_VOLUME_CONTROL: i32 = 11020;
 pub(crate) enum Player {
     Foobar,
     MpcHc,
-    Chrome,
 }
 
 impl Player {
@@ -37,8 +34,6 @@ impl Player {
             Some(Self::Foobar)
         } else if matches!(stem, "mpc-hc" | "mpc-hc64" | "mpc-hc-x64") {
             Some(Self::MpcHc)
-        } else if stem == "chrome" {
-            Some(Self::Chrome)
         } else {
             None
         }
@@ -53,7 +48,6 @@ pub(crate) struct Volume {
     max: f64,
     db: bool,
     pub muted: bool,
-    chrome_token: Option<i32>,
 }
 
 impl Volume {
@@ -61,11 +55,7 @@ impl Volume {
         if !value.is_finite() || !min.is_finite() || !max.is_finite() || !(max - min).is_finite() || min >= max {
             return None;
         }
-        Some(Self { value: value.clamp(min, max), min, max, db, muted, chrome_token: None })
-    }
-
-    pub(crate) fn chrome_token(self) -> Option<i32> {
-        self.chrome_token
+        Some(Self { value: value.clamp(min, max), min, max, db, muted })
     }
 
     pub(crate) fn fraction(self) -> f32 {
@@ -103,7 +93,6 @@ impl Volume {
 struct Change {
     fraction: Option<f32>,
     muted: Option<bool>,
-    chrome_token: Option<i32>,
 }
 
 #[derive(Default)]
@@ -151,21 +140,19 @@ impl Handle {
         self.shared.lock().unwrap().volume
     }
 
-    pub(crate) fn set_volume(&self, fraction: f32, chrome_token: Option<i32>) {
-        self.change(Change { fraction: Some(fraction), muted: Some(false), chrome_token });
+    pub(crate) fn set_volume(&self, fraction: f32) {
+        self.change(Change { fraction: Some(fraction), muted: Some(false) });
     }
 
-    pub(crate) fn set_mute(&self, muted: bool, chrome_token: Option<i32>) {
-        self.change(Change { fraction: None, muted: Some(muted), chrome_token });
+    pub(crate) fn set_mute(&self, muted: bool) {
+        self.change(Change { fraction: None, muted: Some(muted) });
     }
 
     fn change(&self, mut change: Change) {
         let mut state = self.shared.lock().unwrap();
         if state.watch.is_some() {
-            if change.chrome_token == state.pending.chrome_token {
-                change.fraction = change.fraction.or(state.pending.fraction);
-                change.muted = change.muted.or(state.pending.muted);
-            }
+            change.fraction = change.fraction.or(state.pending.fraction);
+            change.muted = change.muted.or(state.pending.muted);
             state.pending = change;
             state.revision += 1;
             let _ = self.wake.try_send(());
@@ -194,7 +181,7 @@ fn run(hwnd: isize, shared: &Mutex<Shared>, rx: Receiver<()>) {
             if !is_write {
                 return Some(before);
             }
-            if shared.lock().unwrap().selection == selection && before.chrome_token == change.chrome_token {
+            if shared.lock().unwrap().selection == selection {
                 target.write(before, change);
             }
             target.read()
@@ -215,7 +202,6 @@ fn run(hwnd: isize, shared: &Mutex<Shared>, rx: Receiver<()>) {
 enum Target {
     Foobar(HWND),
     MpcHc { main: HWND, toolbar: HWND, slider: HWND },
-    Chrome(HWND),
 }
 
 impl Target {
@@ -244,7 +230,6 @@ impl Target {
                 }
                 None
             }
-            Player::Chrome => Some(Self::Chrome(chrome_window()?)),
         }
     }
 
@@ -261,20 +246,6 @@ impl Target {
                     _ => send(toolbar, TB_ISBUTTONCHECKED, MPC_MUTE_COMMAND, 0)? != 0,
                 };
                 Volume::new(value as f64, 0.0, 100.0, false, muted)
-            }
-            Self::Chrome(hwnd) => {
-                let token = send(hwnd, chrome_volume::TOKEN, 0, 0)? as i32;
-                let word = send(hwnd, chrome_volume::READ, 0, 0)? as usize;
-                let value = word & !chrome_volume::MUTE_FLAG;
-                if token <= 0 || !(1..=1001).contains(&value)
-                    || send(hwnd, chrome_volume::TOKEN, 0, 0)? != token as isize
-                {
-                    return None;
-                }
-                let mut volume = Volume::new((value - 1) as f64, 0.0, 1000.0, false,
-                    word & chrome_volume::MUTE_FLAG != 0)?;
-                volume.chrome_token = Some(token);
-                Some(volume)
             }
         }
     }
@@ -309,38 +280,8 @@ impl Target {
                     let _ = send(main, WM_COMMAND, MPC_MUTE_COMMAND, 0);
                 }
             }
-            Self::Chrome(hwnd) => {
-                let Some(token) = before.chrome_token else { return };
-                let value = change.fraction.map_or(1023, |fraction| {
-                    (fraction.clamp(0.0, 1.0) * 1000.0).round() as usize
-                });
-                let mute = change.muted.map_or(0, |muted| 1 + usize::from(muted));
-                let _ = send(hwnd, chrome_volume::CHANGE, value | (mute << 10), token as isize);
-            }
         }
     }
-}
-
-fn chrome_window() -> Option<HWND> {
-    let executable = std::env::current_exe().ok()?;
-    let mut previous = None;
-    let mut matched = None;
-    while let Ok(window) = unsafe {
-        FindWindowExW(Some(HWND_MESSAGE), previous, chrome_volume::CLASS, PCWSTR::null())
-    } {
-        previous = Some(window);
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)); }
-        if crate::sys::process_matches_source(pid, executable.to_str()?)
-            && send(window, chrome_volume::READ, 0, 0).is_some_and(|word| word != 0)
-        {
-            if matched.is_some() {
-                return None;
-            }
-            matched = Some(window);
-        }
-    }
-    matched
 }
 
 fn player_window(parent: Option<HWND>, class: PCWSTR, source: &str, names: &[&str]) -> Option<HWND> {
@@ -389,7 +330,7 @@ mod tests {
     fn detects_supported_players_and_converts_their_reported_volume() {
         assert_eq!(Player::from_source(r"D:\Players\foobar2000.exe"), Some(Player::Foobar));
         assert_eq!(Player::from_source("MPC-HC64"), Some(Player::MpcHc));
-        assert_eq!(Player::from_source("Chrome.exe"), Some(Player::Chrome));
+        assert_eq!(Player::from_source("Chrome.exe"), None);
         assert_eq!(Player::from_source("Spotify"), None);
         let original = decode_foobar_volume(77001).unwrap();
         assert_eq!(original.db(), Some(-23.0));
@@ -422,19 +363,19 @@ mod tests {
             let initial = target.read().unwrap();
             wait_for(&|v| v == initial);
 
-            handle.set_volume(0.30, None);
+            handle.set_volume(0.30);
             wait_for(&|v| (v.fraction() - 0.30).abs() < 0.015 && !v.muted);
             assert!((target.read().unwrap().fraction() - 0.30).abs() < 0.015);
-            handle.set_mute(true, None);
+            handle.set_mute(true);
             wait_for(&|v| v.muted);
             assert!(target.read().unwrap().muted);
             target.write(target.read().unwrap(), Change {
-                fraction: Some(0.65), muted: Some(false), ..Default::default()
+                fraction: Some(0.65), muted: Some(false)
             });
             wait_for(&|v| (v.fraction() - 0.65).abs() < 0.015 && !v.muted);
 
             if player == Player::Foobar {
-                handle.set_volume(0.0, None);
+                handle.set_volume(0.0);
                 let minimum = wait_for(&|v| v.fraction() == 0.0);
                 assert!(minimum.muted);
             }
