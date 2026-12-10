@@ -2,6 +2,7 @@
 //! Everything here runs only in response to a user action or a Windows event.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use windows::core::*;
@@ -11,12 +12,14 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::Packaging::Appx::{GetApplicationUserModelId, GetPackageFamilyName};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimePreciseAsFileTime};
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -34,18 +37,23 @@ thread_local! {
     static ENDPOINT: RefCell<Option<(IAudioEndpointVolume, String)>> = const { RefCell::new(None) };
 }
 
+fn audio_enumerator() -> Option<IMMDeviceEnumerator> {
+    ENUMERATOR.with(|enumerator| {
+        let mut cached = enumerator.borrow_mut();
+        if cached.is_none() {
+            *cached = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
+        }
+        cached.clone()
+    })
+}
+
 /// The volume control of whatever output device is the default *right now*. The
 /// default is looked up on every call (it is cheap) and the control is re-bound
 /// the moment it changes, so switching between laptop speakers, Bluetooth or a
 /// monitor is followed immediately.
 fn endpoint() -> Option<IAudioEndpointVolume> {
     unsafe {
-        let en = ENUMERATOR.with(|e| {
-            if e.borrow().is_none() {
-                *e.borrow_mut() = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
-            }
-            e.borrow().clone()
-        })?;
+        let en = audio_enumerator()?;
         let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
         let id_ptr = dev.GetId().ok()?;
         let id = id_ptr.to_string().unwrap_or_default();
@@ -101,6 +109,138 @@ pub fn set_mute(m: bool) {
             let _ = ep.SetMute(m, std::ptr::null());
         }
     }
+}
+
+/// Mixer sessions for one media source, with active sessions first.
+pub(crate) struct AppAudio(Vec<ISimpleAudioVolume>);
+
+impl AppAudio {
+    pub(crate) fn for_source(source: &str) -> Option<Self> {
+        if source.is_empty() {
+            return None;
+        }
+        let enumerator = audio_enumerator()?;
+        let mut matched_processes = HashMap::new();
+        let mut active = Vec::new();
+        let mut inactive = Vec::new();
+        unsafe {
+            // Include apps routed to another output by Windows' volume mixer.
+            let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+            for i in 0..devices.GetCount().ok()? {
+                let Ok(device) = devices.Item(i) else { continue };
+                let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+                for j in 0..sessions.GetCount().unwrap_or(0) {
+                    let Ok(session) = sessions.GetSession(j) else { continue };
+                    let Ok(state) = session.GetState() else { continue };
+                    if state == AudioSessionStateExpired {
+                        continue;
+                    }
+                    let Ok(control) = session.cast::<IAudioSessionControl2>() else { continue };
+                    if control.IsSystemSoundsSession() != S_FALSE {
+                        continue;
+                    }
+                    let Ok(pid) = control.GetProcessId() else { continue };
+                    if !*matched_processes.entry(pid).or_insert_with(|| process_matches_source(pid, source)) {
+                        continue;
+                    }
+                    let Ok(volume) = session.cast::<ISimpleAudioVolume>() else { continue };
+                    if state == AudioSessionStateActive {
+                        active.push(volume);
+                    } else {
+                        inactive.push(volume);
+                    }
+                }
+            }
+        }
+        active.extend(inactive);
+        (!active.is_empty()).then_some(Self(active))
+    }
+
+    pub(crate) fn state(&self) -> Option<(f32, bool)> {
+        let mut state = None;
+        for channel in &self.0 {
+            if let (Ok(level), Ok(muted)) = unsafe { (channel.GetMasterVolume(), channel.GetMute()) } {
+                state.get_or_insert((level, true)).1 &= muted.as_bool();
+            }
+        }
+        state
+    }
+
+    pub(crate) fn set_volume(&self, value: f32) {
+        for channel in &self.0 {
+            unsafe {
+                if channel.SetMasterVolume(value.clamp(0.0, 1.0), std::ptr::null()).is_ok()
+                    && channel.GetMute().is_ok_and(|muted| muted.as_bool())
+                {
+                    let _ = channel.SetMute(false, std::ptr::null());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_mute(&self, muted: bool) {
+        for channel in &self.0 {
+            unsafe { let _ = channel.SetMute(muted, std::ptr::null()); }
+        }
+    }
+}
+
+pub(crate) fn process_matches_source(pid: u32, source: &str) -> bool {
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let matches = if let Some((family, _)) = source.split_once('!') {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            if GetApplicationUserModelId(process, &mut len, Some(PWSTR(buf.as_mut_ptr()))) == ERROR_SUCCESS {
+                String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize]).eq_ignore_ascii_case(source)
+            } else {
+                // Some packaged apps put their audio stream in a package helper.
+                len = buf.len() as u32;
+                GetPackageFamilyName(process, &mut len, Some(PWSTR(buf.as_mut_ptr()))) == ERROR_SUCCESS
+                    && String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize]).eq_ignore_ascii_case(family)
+            }
+        } else {
+            process_image(process).is_some_and(|image| desktop_source_matches(source, &image))
+        };
+        let _ = CloseHandle(process);
+        matches
+    }
+}
+
+fn desktop_source_matches(source: &str, image: &str) -> bool {
+    let normalize = |path: &str| {
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        path.replace('/', "\\").to_ascii_lowercase()
+    };
+    let source = normalize(source);
+    if source.contains('\\') {
+        return normalize(image) == source;
+    }
+    let image = Path::new(image);
+    let Some(exe) = image.file_name().and_then(|name| name.to_str()) else { return false };
+    source.eq_ignore_ascii_case(exe)
+        || image.file_stem().and_then(|name| name.to_str()).is_some_and(|stem| source.eq_ignore_ascii_case(stem))
+        || (exe.eq_ignore_ascii_case("firefox.exe")
+            && (source == "308046b0af4a39cb" || source.starts_with("mozilla.firefox.")))
+}
+
+#[test]
+fn media_source_matches_only_the_expected_desktop_app() {
+    assert!(desktop_source_matches("foobar2000", r"C:\Players\foobar2000.EXE"));
+    assert!(desktop_source_matches("chrome", r"C:\Browsers\Chrome.exe"));
+    assert!(desktop_source_matches(r"C:\Players\foobar2000.exe", r"c:\players\Foobar2000.exe"));
+    assert!(!desktop_source_matches(r"C:\Players\foobar2000.exe", r"D:\Players\foobar2000.exe"));
+    assert!(!desktop_source_matches("foobar2000", r"C:\Players\foobar2000-updater.exe"));
+    assert!(desktop_source_matches("308046B0AF4A39CB", r"C:\Browsers\firefox.exe"));
+    assert!(!desktop_source_matches("308046B0AF4A39CB", r"C:\Browsers\Chrome.exe"));
+}
+
+fn process_image(process: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 /// Default microphone: current mute state, or flip it. Returns the new state.
@@ -994,12 +1134,9 @@ pub fn foreground_app_name(skip: &[HWND]) -> Option<String> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid));
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 520];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let path = process_image(h);
         let _ = CloseHandle(h);
-        ok.ok()?;
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let path = path?;
         let stem = Path::new(&path).file_stem()?.to_string_lossy().to_string();
         Some(friendly(&stem))
     }

@@ -18,6 +18,7 @@ use crate::gfx::*;
 use crate::hotkey::Hotkey;
 use crate::media::{self, Cmd, MediaState};
 use crate::radio::{self, Kind, Radios, Req};
+use crate::player_volume;
 use crate::store::{self, AppEntry, Config, Todo};
 use crate::sys;
 
@@ -167,6 +168,8 @@ pub enum Act {
     PlayPause,
     Next,
     Seek,
+    MediaVolume,
+    MediaMute,
     Quick(u8),
     ClipItem(usize),
     ClipClear,
@@ -239,7 +242,8 @@ enum ScrollPane {
 
 #[derive(Clone, Copy)]
 enum Drag {
-    Seek(Rect),
+    Seek { rect: Rect, track_gen: u64 },
+    MediaVolume { rect: Rect, player: bool },
     Scroll { track: Rect, thumb_height: f32, grab: f32, pane: ScrollPane },
 }
 
@@ -372,6 +376,10 @@ pub struct App {
     pub volume: f32,
     pub muted: bool,
     pub has_volume: bool,
+    pub media_volume: Option<(f32, bool)>,
+    media_audio: Option<sys::AppAudio>,
+    player_volume: player_volume::Handle,
+    native_volume: Option<player_volume::Volume>,
     pub radio: radio::Handle,
     pub radios: Radios,
     pub brightness: Option<u32>,
@@ -574,6 +582,10 @@ impl App {
             volume: 0.0,
             muted: false,
             has_volume: false,
+            media_volume: None,
+            media_audio: None,
+            player_volume: player_volume::Handle::start(hwnd.0 as isize),
+            native_volume: None,
             radio: radio::start(hwnd.0 as isize),
             radios: Radios::default(),
             brightness: None,
@@ -1005,8 +1017,13 @@ impl App {
     /// Start/stop the 1 Hz timer that is only needed for a moving progress bar,
     /// the volume read-out and a running focus timer.
     pub fn sync_timers(&mut self) {
+        let source = (!self.hidden && self.expanded && self.page == Page::Media)
+            .then_some(self.mstate.source_app_id.as_str());
+        if self.player_volume.watch(source) {
+            self.native_volume = None;
+        }
         let need = !self.hidden
-            && ((self.expanded && self.mstate.playing)
+            && ((self.expanded && (self.mstate.playing || self.page == Page::Media))
                 || self.timer_running());
         if need && !self.sec_on {
             self.set_timer(T_SEC, 1000);
@@ -1195,6 +1212,11 @@ impl App {
                 if self.timer_running() && self.timer_remaining_ms() <= 0 {
                     self.timer_done();
                 }
+                if self.expanded && self.page == Page::Media
+                    && !matches!(self.drag, Some(Drag::MediaVolume { player: false, .. }))
+                {
+                    self.read_media_volume();
+                }
                 if !self.hidden {
                     self.render();
                 }
@@ -1286,6 +1308,8 @@ impl App {
         if on {
             if self.page == Page::Controls {
                 self.refresh_controls();
+            } else if self.page == Page::Media {
+                self.read_media_volume();
             }
         } else {
             self.page_t = 1.0;
@@ -1824,6 +1848,9 @@ impl App {
     pub fn on_capture_lost(&mut self) {
         let slider = self.drag.is_some();
         let shelf_scroll = matches!(self.drag, Some(Drag::Scroll { pane: ScrollPane::Shelf, .. }));
+        if matches!(self.drag, Some(Drag::MediaVolume { player: true, .. })) {
+            self.native_volume = self.player_volume.volume();
+        }
         self.mouse_down = false;
         self.drag = None;
         self.seek_frac = None;
@@ -1877,19 +1904,16 @@ impl App {
         self.apply_drag(x, y);
         let Some(d) = self.drag.take() else { return };
         match d {
-            Drag::Seek(_) => {
-                if let Some(f) = self.seek_frac.take() {
-                    let (_, dur) = self.mstate.progress(sys::filetime_now());
-                    if dur > 0.0 {
-                        let secs = f as f64 * dur;
-                        let _ = self.media.tx.send(Cmd::SeekSecs(secs));
-                        // optimistic local update so the bar doesn't jump back
-                        self.mstate.pos_ticks = (secs * 1e7) as i64;
+            Drag::Seek { track_gen, .. } => {
+                if let Some(fraction) = self.seek_frac.take() {
+                    if let Some(pos) = self.mstate.seek_position(fraction).filter(|_| self.mstate.track_gen == track_gen) {
+                        let _ = self.media.tx.send(Cmd::Seek { fraction, track_gen });
+                        self.mstate.pos_ticks = pos;
                         self.mstate.pos_stamp = sys::filetime_now();
                     }
                 }
             }
-            Drag::Scroll { .. } => {}
+            Drag::MediaVolume { .. } | Drag::Scroll { .. } => {}
         }
         unsafe { let _ = ReleaseCapture(); }
         if !matches!(d, Drag::Scroll { pane: ScrollPane::Shelf, .. }) {
@@ -1900,8 +1924,20 @@ impl App {
 
     fn apply_drag(&mut self, x: f32, y: f32) {
         match self.drag {
-            Some(Drag::Seek(r)) => {
-                self.seek_frac = Some(((x - r.x) / r.w).clamp(0.0, 1.0));
+            Some(Drag::Seek { rect, .. }) => {
+                self.seek_frac = Some(((x - rect.x) / rect.w).clamp(0.0, 1.0));
+            }
+            Some(Drag::MediaVolume { rect, player }) => {
+                let fraction = ((x - rect.x) / rect.w).clamp(0.0, 1.0);
+                if player {
+                    if let Some(volume) = self.native_volume {
+                        self.native_volume = Some(volume.with_fraction(fraction));
+                        self.player_volume.set_volume(fraction);
+                    }
+                } else if let Some(audio) = &self.media_audio {
+                    audio.set_volume(fraction);
+                    self.media_volume = audio.state();
+                }
             }
             Some(Drag::Scroll { track, thumb_height, grab, pane }) => {
                 let fraction = ((y - track.y - grab) / (track.h - thumb_height)).clamp(0.0, 1.0);
@@ -2024,6 +2060,8 @@ impl App {
         self.page_t = if self.expanded { 0.0 } else { 1.0 };
         if p == Page::Controls {
             self.refresh_controls();
+        } else if p == Page::Media {
+            self.read_media_volume();
         }
         if p != Page::Apps {
             self.picking = false;
@@ -2065,8 +2103,25 @@ impl App {
                 let _ = self.media.tx.send(Cmd::Next);
             }
             Act::Seek => {
-                if let Some(r) = self.rect_of(Act::Seek) {
-                    self.start_drag(Drag::Seek(r), x);
+                if let Some(rect) = self.rect_of(Act::Seek) {
+                    self.start_drag(Drag::Seek { rect, track_gen: self.mstate.track_gen }, x);
+                }
+            }
+            Act::MediaVolume => {
+                let player = self.native_volume.is_some();
+                if let Some(rect) = self.rect_of(Act::MediaVolume).filter(|_| player || self.media_audio.is_some()) {
+                    self.start_drag(Drag::MediaVolume { rect, player }, x);
+                }
+            }
+            Act::MediaMute => {
+                if let Some(volume) = self.native_volume.as_mut() {
+                    volume.muted = !volume.muted;
+                    self.player_volume.set_mute(volume.muted);
+                } else if let Some(audio) = &self.media_audio {
+                    if let Some((_, muted)) = audio.state() {
+                        audio.set_mute(!muted);
+                    }
+                    self.media_volume = audio.state();
                 }
             }
             Act::Quick(i) => match i {
@@ -2638,6 +2693,13 @@ impl App {
 
     pub fn on_media(&mut self) {
         let st = self.media.state.lock().unwrap().clone();
+        let source_changed = self.mstate.source_app_id != st.source_app_id;
+        if self.mstate.track_gen != st.track_gen && matches!(self.drag, Some(Drag::Seek { .. })) {
+            self.cancel_pointer_drag();
+        }
+        if source_changed && matches!(self.drag, Some(Drag::MediaVolume { .. })) {
+            self.cancel_pointer_drag();
+        }
         if st.art_gen != self.art_gen {
             self.art_gen = st.art_gen;
             self.art_bytes = st.art.clone();
@@ -2645,6 +2707,14 @@ impl App {
         }
         let started = st.playing && !self.mstate.playing;
         self.mstate = st;
+        if source_changed {
+            self.media_audio = None;
+            self.media_volume = None;
+            self.native_volume = None;
+            if self.expanded && self.page == Page::Media {
+                self.read_media_volume();
+            }
+        }
         if self.skip_done() {
             self.skip = None;
         }
@@ -3540,6 +3610,28 @@ impl App {
     }
 
     // ------------------------------------------------------------ controls --
+
+    fn read_media_volume(&mut self) {
+        self.media_audio = sys::AppAudio::for_source(&self.mstate.source_app_id);
+        self.media_volume = self.media_audio.as_ref().and_then(sys::AppAudio::state);
+    }
+
+    pub(crate) fn native_media_volume(&self) -> Option<player_volume::Volume> {
+        if matches!(self.drag, Some(Drag::MediaVolume { player: false, .. })) {
+            None
+        } else {
+            self.native_volume
+        }
+    }
+
+    pub(crate) fn on_player_volume(&mut self) {
+        if !matches!(self.drag, Some(Drag::MediaVolume { player: true, .. })) {
+            self.native_volume = self.player_volume.volume();
+            if self.expanded && !self.hidden && self.page == Page::Media {
+                self.render();
+            }
+        }
+    }
 
     pub(crate) fn read_volume(&mut self) {
         match sys::get_volume() {

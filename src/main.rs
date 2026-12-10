@@ -35,6 +35,8 @@ mod pop;
 #[cfg(windows)]
 mod media;
 #[cfg(windows)]
+mod player_volume;
+#[cfg(windows)]
 mod radio;
 mod store;
 #[cfg(windows)]

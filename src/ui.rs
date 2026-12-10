@@ -544,6 +544,7 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let loading = a.skip_loading();
     let m = loading.map_or(&a.mstate, |s| &s.snap);
     let art = loading.map_or(&a.art, |s| &s.art);
+    draw_media_volume(a, ca, hits);
 
     if !m.has_track() {
         g.icon(
@@ -622,18 +623,11 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 
     // progress
     let (pos, dur) = if loading.is_some() { (0.0, 0.0) } else { m.progress(sys::filetime_now()) };
-    let frac = match a.seek_frac {
-        Some(fr) => fr,
-        None if dur > 0.0 => (pos / dur) as f32,
-        None => 0.0,
-    };
-    let shown = if a.seek_frac.is_some() {
-        frac as f64 * dur
-    } else {
-        pos
-    };
-    let bar = Rect::new(tx, 104.0, EXP_W - tx - 28.0, 18.0);
-    slider(a, bar, frac, Act::Seek, a.accent, ca, hits, dur > 0.0 && m.can_seek);
+    let shown = a.seek_frac.and_then(|frac| m.seconds_at(frac)).unwrap_or(pos);
+    let frac = if dur > 0.0 { (shown / dur) as f32 } else { 0.0 };
+    let bar = Rect::new(tx, 100.0, EXP_W - tx - 28.0, 24.0);
+    let seekable = loading.is_none() && m.seek_position(0.5).is_some();
+    slider(a, bar, frac, Act::Seek, a.accent, ca, hits, seekable);
     g.text(
         &fmt_time(shown),
         Rect::new(tx, 122.0, 70.0, 16.0),
@@ -649,10 +643,14 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             T3.fade(ca),
             Align::Right,
         );
+        if !seekable && loading.is_none() {
+            g.text("播放器未开放拖动", Rect::new(bar.x + 75.0, 122.0, bar.w - 150.0, 16.0),
+                &f.tiny, T3.fade(ca), Align::Center);
+        }
     }
 
     // transport
-    let cx = tx + (EXP_W - tx - 28.0) / 2.0;
+    let cx = 277.0;
     let cy = 168.0;
     let prev = Rect::new(cx - 92.0, cy - 20.0, 40.0, 40.0);
     let play = Rect::new(cx - 26.0, cy - 26.0, 52.0, 52.0);
@@ -679,6 +677,37 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     g.fill_circle(play.cx(), play.cy(), 24.0, Color::white(big * ca));
     let glyph = if m.playing { '\u{E769}' } else { '\u{E768}' };
     g.icon(glyph, play, &f.icon22, Color(0.0, 0.0, 0.0, ca));
+}
+
+fn draw_media_volume(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let native = a.native_media_volume();
+    let reading = native.map(|volume| (volume.fraction(), volume.muted)).or(a.media_volume);
+    let Some((level, muted)) = reading else {
+        if a.mstate.has_session {
+            g.text("应用音量不可用", Rect::new(386.0, 155.0, 188.0, 28.0),
+                &g.fonts.tiny, T3.fade(ca), Align::Center);
+        }
+        return;
+    };
+    let source = if native.is_some() { "播放器音量" } else { "混音器音量" };
+    g.text(source, Rect::new(386.0, 138.0, 188.0, 16.0),
+        &g.fonts.tiny, T3.fade(ca), Align::Center);
+    let mute = Rect::new(386.0, 155.0, 62.0, 28.0);
+    hits.push(Hit { r: mute, act: Act::MediaMute });
+    let tinted = if muted { a.accent } else { T2 };
+    if muted || hot(a, Act::MediaMute) {
+        let bg = if muted { a.accent.fade(0.16) } else { HOVER };
+        g.fill_rrect(mute, 10.0, bg.fade(ca));
+    }
+    let (glyph, label) = if muted { ('\u{E74F}', "已静音") } else { ('\u{E767}', "静音") };
+    g.icon(glyph, Rect::new(mute.x + 4.0, mute.y, 22.0, mute.h), &g.fonts.icon14, tinted.fade(ca));
+    g.text(label, Rect::new(mute.x + 24.0, mute.y, 36.0, mute.h), &g.fonts.tiny, tinted.fade(ca), Align::Center);
+    let volume = Rect::new(455.0, mute.y, 76.0, mute.h);
+    slider(a, volume, level, Act::MediaVolume, if muted { T3 } else { a.accent }, ca, hits, true);
+    let label = native.and_then(|v| v.db()).map_or_else(|| format!("{:.0}%", level * 100.0), |db| format!("{db:.1} dB"));
+    g.text(&label, Rect::new(536.0, mute.y, 48.0, mute.h),
+        &g.fonts.tiny, T2.fade(ca), Align::Right);
 }
 
 // -------------------------------------------------------------- controls ----
@@ -1575,9 +1604,8 @@ fn slider(
     }
     if enabled {
         hits.push(Hit { r, act });
-        if hot(a, act) || a.seek_frac.is_some() && act == Act::Seek {
-            g.fill_circle(r.x + fw, r.cy(), 7.0, Color::white(ca));
-        }
+        let active = hot(a, act) || a.seek_frac.is_some() && act == Act::Seek;
+        g.fill_circle(r.x + fw, r.cy(), if active { 7.0 } else { 5.0 }, Color::white(ca));
     }
 }
 

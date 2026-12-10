@@ -11,6 +11,17 @@ use std::sync::{Arc, Mutex};
 
 /// Posted to the UI window whenever `MediaState` changed.
 pub const WM_MEDIA: u32 = 0x8000 + 1; // WM_APP + 1
+const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Timeline {
+    position: i64,
+    stamp: i64,
+    start: i64,
+    end: i64,
+    min_seek: i64,
+    max_seek: i64,
+}
 
 #[derive(Default, Clone)]
 pub struct MediaState {
@@ -19,13 +30,16 @@ pub struct MediaState {
     pub artist: String,
     pub album: String,
     pub app: String,
+    pub source_app_id: String,
     pub playing: bool,
     /// Timeline position (100ns ticks) at `pos_stamp` (FILETIME ticks).
     pub pos_ticks: i64,
     pub pos_stamp: i64,
     pub dur_ticks: i64,
     /// timeline origin: some apps do not start at 0, and seeking must add it back
-    pub start_ticks: i64,
+    start_ticks: i64,
+    reported_timeline: Option<Timeline>,
+    pub track_gen: u64,
     /// the app lets other programs move its playback position (Apple Music does not)
     pub can_seek: bool,
     /// the app currently offers previous / next (greyed out in the panel when not)
@@ -44,16 +58,49 @@ impl MediaState {
 
     /// (position, duration) in seconds, extrapolated to `now_ft` while playing.
     pub fn progress(&self, now_ft: i64) -> (f64, f64) {
-        let dur = self.dur_ticks as f64 / 1e7;
-        let mut pos = self.pos_ticks as f64 / 1e7;
+        let dur = self.dur_ticks as f64 / TICKS_PER_SECOND;
+        let mut pos = self.pos_ticks as f64 / TICKS_PER_SECOND;
         if self.playing && self.pos_stamp > 0 && now_ft > self.pos_stamp {
-            let rate = if self.rate > 0.0 { self.rate } else { 1.0 };
-            pos += (now_ft - self.pos_stamp) as f64 / 1e7 * rate;
+            let rate = if self.rate.is_finite() && self.rate > 0.0 { self.rate } else { 1.0 };
+            pos += (now_ft - self.pos_stamp) as f64 / TICKS_PER_SECOND * rate;
         }
         if dur > 0.0 {
             pos = pos.clamp(0.0, dur);
         }
         (pos.max(0.0), dur.max(0.0))
+    }
+
+    pub fn seek_position(&self, fraction: f32) -> Option<i64> {
+        if !self.can_seek || self.dur_ticks <= 0 { return None; }
+        let mut position = (fraction.clamp(0.0, 1.0) as f64 * self.dur_ticks as f64).round() as i64;
+        if let Some(timeline) = self.reported_timeline.filter(|t| t.max_seek > t.min_seek) {
+            let lower = timeline.min_seek.saturating_sub(self.start_ticks).clamp(0, self.dur_ticks);
+            let upper = timeline.max_seek.saturating_sub(self.start_ticks).clamp(0, self.dur_ticks);
+            position = position.clamp(lower, upper);
+        }
+        Some(position)
+    }
+
+    pub fn seconds_at(&self, fraction: f32) -> Option<f64> {
+        self.seek_position(fraction).map(|ticks| ticks as f64 / TICKS_PER_SECOND)
+    }
+
+    fn sync_timeline(&mut self, sample: Option<Timeline>, playing: bool, rate: f64, now: i64) {
+        if let Some(sample) = sample.filter(|sample| Some(*sample) != self.reported_timeline) {
+            let end = if sample.end > sample.start { sample.end } else { sample.max_seek };
+            self.start_ticks = sample.start;
+            self.dur_ticks = end.saturating_sub(sample.start).max(0);
+            self.pos_ticks = sample.position.saturating_sub(sample.start).max(0);
+            self.pos_stamp = if sample.stamp > 0 && sample.stamp <= now { sample.stamp } else { now };
+            self.reported_timeline = Some(sample);
+        } else if playing != self.playing || rate != self.rate {
+            // Some players change playback state first and keep reporting the previous
+            // timeline sample. Anchor at the transition so time spent paused isn't counted.
+            self.pos_ticks = (self.progress(now).0 * TICKS_PER_SECOND).round() as i64;
+            self.pos_stamp = now;
+        }
+        self.playing = playing;
+        self.rate = rate;
     }
 }
 
@@ -61,7 +108,7 @@ pub enum Cmd {
     PlayPause,
     Next,
     Prev,
-    SeekSecs(f64),
+    Seek { fraction: f32, track_gen: u64 },
 }
 
 pub struct Handle {
@@ -162,13 +209,32 @@ mod imp {
                     }
                     recheck_after_skip(&ctx);
                 }
-                Cmd::SeekSecs(secs) => {
-                    let start = ctx.st.lock().map(|m| m.start_ticks).unwrap_or(0);
-                    let ticks = start + (secs * 1e7) as i64;
-                    let ok = s.TryChangePlaybackPositionAsync(ticks).and_then(|o| o.join()).unwrap_or(false);
-                    if !ok {
+                Cmd::Seek { fraction, track_gen } => {
+                    let target = {
+                        let st = ctx.st.lock().unwrap();
+                        let source = s.SourceAppUserModelId().ok().map(|id| friendly_app(&id.to_string()));
+                        (st.track_gen == track_gen && source.as_deref() == Some(&st.app))
+                            .then(|| st.seek_position(fraction).map(|pos| (pos, st.start_ticks)))
+                            .flatten()
+                    };
+                    let Some((pos, start)) = target else {
+                        notify(&ctx);
+                        continue;
+                    };
+                    let ok = s.TryChangePlaybackPositionAsync(start.saturating_add(pos))
+                        .and_then(|o| o.join()).unwrap_or(false);
+                    if ok {
+                        let mut st = ctx.st.lock().unwrap();
+                        if st.track_gen == track_gen {
+                            st.pos_ticks = pos;
+                            st.pos_stamp = filetime_now();
+                        }
+                        drop(st);
+                        notify(&ctx);
+                        verify_later(&ctx);
+                    } else {
                         crate::sys::log_media("seek was refused by the app");
-                        notify(&ctx); // drop the optimistic position and show the real one
+                        refresh_playback(&ctx);
                     }
                 }
             }
@@ -260,8 +326,10 @@ mod imp {
                 let mut st = ctx.st.lock().unwrap();
                 if st.has_session {
                     let gen = st.art_gen + 1;
+                    let track_gen = st.track_gen + 1;
                     *st = MediaState::default();
                     st.art_gen = gen;
+                    st.track_gen = track_gen;
                 }
                 drop(st);
                 notify(ctx);
@@ -281,10 +349,8 @@ mod imp {
             ),
             None => Default::default(),
         };
-        let app = session
-            .SourceAppUserModelId()
-            .map(|s| friendly_app(&s.to_string()))
-            .unwrap_or_default();
+        let source_app_id = session.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
+        let app = friendly_app(&source_app_id);
 
         // Always re-read the thumbnail: Apple Music and browsers often publish the
         // new track's title first and its artwork a moment later (browsers even
@@ -299,8 +365,16 @@ mod imp {
         let changed_track;
         {
             let mut st = ctx.st.lock().unwrap();
-            let was_same =
-                st.has_session && st.title == title && st.artist == artist && st.album == album;
+            let was_same = st.has_session && st.title == title && st.artist == artist
+                && st.album == album && st.source_app_id == source_app_id;
+            if !was_same {
+                st.track_gen += 1;
+                st.reported_timeline = None;
+                st.pos_ticks = 0;
+                st.pos_stamp = 0;
+                st.dur_ticks = 0;
+                st.start_ticks = 0;
+            }
             let album_changed = st.album != album;
             let old = st.art.clone();
             st.has_session = true;
@@ -308,6 +382,7 @@ mod imp {
             st.artist = artist;
             st.album = album;
             st.app = app;
+            st.source_app_id = source_app_id;
             let next = if was_same {
                 // keep what we have unless a different image arrived
                 read_art.or(old.clone())
@@ -430,27 +505,16 @@ mod imp {
                 can_next = c.IsNextEnabled().unwrap_or(true);
             }
         }
-        let (mut pos, mut dur, mut stamp, mut start_t) = (0i64, 0i64, 0i64, 0i64);
-        if let Ok(tl) = s.GetTimelineProperties() {
-            let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
-            start_t = start;
-            let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
-            pos = tl.Position().map(|t| t.Duration).unwrap_or(0) - start;
-            dur = (end - start).max(0);
-            stamp = tl.LastUpdatedTime().map(|t| t.UniversalTime).unwrap_or(0);
-        }
-        let now = filetime_now();
-        // Some apps report a bogus "last updated"; fall back to "now".
-        if stamp <= 0 || stamp > now {
-            stamp = now;
-        }
+        let timeline = s.GetTimelineProperties().ok().map(|tl| Timeline {
+            start: tl.StartTime().map(|t| t.Duration).unwrap_or(0),
+            end: tl.EndTime().map(|t| t.Duration).unwrap_or(0),
+            position: tl.Position().map(|t| t.Duration).unwrap_or(0),
+            stamp: tl.LastUpdatedTime().map(|t| t.UniversalTime).unwrap_or(0),
+            min_seek: tl.MinSeekTime().map(|t| t.Duration).unwrap_or(0),
+            max_seek: tl.MaxSeekTime().map(|t| t.Duration).unwrap_or(0),
+        });
         let mut st = ctx.st.lock().unwrap();
-        st.playing = playing;
-        st.rate = rate;
-        st.pos_ticks = pos;
-        st.pos_stamp = stamp;
-        st.dur_ticks = dur;
-        st.start_ticks = start_t;
+        st.sync_timeline(timeline, playing, rate, filetime_now());
         st.can_seek = can_seek;
         st.can_prev = can_prev;
         st.can_next = can_next;
@@ -544,5 +608,39 @@ mod tests {
     fn track_detection() {
         assert!(st(true).has_track());
         assert!(!MediaState::default().has_track());
+    }
+
+    #[test]
+    fn timeline_origin_and_seek_bounds_share_the_same_scale() {
+        let second = TICKS_PER_SECOND as i64;
+        let mut state = MediaState { can_seek: true, ..Default::default() };
+        state.sync_timeline(Some(Timeline {
+            start: 100 * second,
+            end: 200 * second,
+            min_seek: 105 * second,
+            max_seek: 195 * second,
+            position: 125 * second,
+            stamp: 100 * second,
+        }), false, 1.0, 100 * second);
+        assert_eq!(state.progress(100 * second), (25.0, 100.0));
+        assert_eq!(state.seconds_at(0.0), Some(5.0));
+        assert_eq!(state.seconds_at(0.5), Some(50.0));
+        assert_eq!(state.seconds_at(1.0), Some(95.0));
+    }
+
+    #[test]
+    fn unchanged_timeline_does_not_count_time_spent_paused() {
+        let second = TICKS_PER_SECOND as i64;
+        let mut state = MediaState::default();
+        let sample = Some(Timeline {
+            start: 0, end: 100 * second, min_seek: 0, max_seek: 100 * second,
+            position: 10 * second, stamp: 100 * second,
+        });
+        state.sync_timeline(sample, true, 1.0, 100 * second);
+        state.sync_timeline(sample, false, 1.0, 105 * second);
+        assert_eq!(state.progress(130 * second).0, 15.0);
+        state.sync_timeline(sample, true, 1.0, 130 * second);
+        state.sync_timeline(sample, true, 1.0, 132 * second);
+        assert_eq!(state.progress(132 * second).0, 17.0);
     }
 }
