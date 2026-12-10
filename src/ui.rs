@@ -836,15 +836,15 @@ fn page_clipboard(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
     // search chip: click, type to filter, Enter keeps it, Esc clears it
     let sr = Rect::new(EXP_W - 252.0, 12.0, 132.0, 24.0);
-    let typing = a.entry_search;
+    let typing = a.page == Page::Clipboard && a.entry_search;
     if typing || !a.clip_filter.is_empty() {
-        let mut t = a.clip_filter.clone();
-        if typing {
-            t.push('\u{2502}');
-        }
         g.fill_rrect(sr, 12.0, Color::white(0.14 * ca));
-        g.text(&t, Rect::new(sr.x + 10.0, sr.y, sr.w - 30.0, sr.h), &f.small, T1.fade(ca), Align::Left);
-        if !typing {
+        if typing {
+            let field = Rect::new(sr.x + 10.0, sr.y, sr.w - 20.0, sr.h);
+            g.edit_text(&a.clip_filter, "", field, &f.small, T1.fade(ca));
+        } else {
+            let field = Rect::new(sr.x + 10.0, sr.y, sr.w - 30.0, sr.h);
+            g.text(&a.clip_filter, field, &f.small, T1.fade(ca), Align::Left);
             let x = Rect::new(sr.x + sr.w - 24.0, sr.y, 24.0, sr.h);
             hits.push(Hit { r: sr, act: Act::ClipSearch });
             hits.push(Hit { r: x, act: Act::ClipSearchClear });
@@ -1080,7 +1080,7 @@ fn page_hotkey_editor(a: &App, form: &HotkeyEditor, ca: f32, hits: &mut Vec<Hit>
             g.text(placeholder, hint, &f.body, T3.fade(ca), Align::Left);
         }
         if active {
-            g.text(&format!("{text}│"), input, &f.body, T1.fade(ca), Align::Left);
+            g.edit_text(&text, "", input, &f.body, T1.fade(ca));
         } else if !text.is_empty() {
             g.text(&text, input, &f.body, T1.fade(ca), Align::Left);
         }
@@ -1214,14 +1214,15 @@ fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     g.fill_rrect(done, 13.0, (if hot(a, Act::AppDone) { Color::white(1.0) } else { Color::white(0.92) }).fade(ca));
     g.text("完成", done, &f.small, Color(0.0, 0.0, 0.0, ca), Align::Center);
     let sr = Rect::new(done.x - 12.0 - 210.0, 4.0, 210.0, 26.0);
-    let typing = a.entry_search;
+    let typing = a.page == Page::Apps && a.entry_search;
     if typing || !a.app_filter.is_empty() {
-        let mut t = a.app_filter.clone();
-        if typing {
-            t.push('\u{2502}');
-        }
         g.fill_rrect(sr, 13.0, Color::white(0.14 * ca));
-        g.text(&t, Rect::new(sr.x + 12.0, sr.y, sr.w - 16.0, sr.h), &f.small, T1.fade(ca), Align::Left);
+        let field = Rect::new(sr.x + 12.0, sr.y, sr.w - 22.0, sr.h);
+        if typing {
+            g.edit_text(&a.app_filter, "", field, &f.small, T1.fade(ca));
+        } else {
+            g.text(&a.app_filter, field, &f.small, T1.fade(ca), Align::Left);
+        }
     } else {
         g.fill_rrect(sr, 13.0, Color::white((if hot(a, Act::AppSearch) { 0.12 } else { 0.07 }) * ca));
         g.icon('\u{E721}', Rect::new(sr.x + 6.0, sr.y, 24.0, sr.h), &f.icon14, T3.fade(ca));
@@ -1333,7 +1334,7 @@ fn page_today(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     );
     let face = Rect::new(32.0, 34.0, 236.0, 52.0);
     if let (Some(buf), true) = (&a.entering, a.page == Page::Today && a.entry_timer) {
-        g.text(&format!("{}│ 分钟", String::from_utf16_lossy(buf)), face, &f.big, T1.fade(ca), Align::Left);
+        g.edit_text(&String::from_utf16_lossy(buf), " 分钟", face, &f.big, T1.fade(ca));
         g.text(
             "回车开始 · Esc 取消",
             Rect::new(32.0, 76.0, 236.0, 16.0),
@@ -1489,14 +1490,12 @@ fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     if let (Some(buf), true) = (&a.entering, entering) {
         let r = Rect::new(tx, y, tw, 26.0);
         g.fill_rrect(r, 9.0, Color::white(0.14 * ca));
-        let mut s = String::from_utf16_lossy(buf);
-        s.push('\u{2502}'); // caret
-        g.text(
-            &s,
+        g.edit_text(
+            &String::from_utf16_lossy(buf),
+            "",
             Rect::new(r.x + 10.0, r.y, r.w - 16.0, r.h),
             &f.small,
             T1.fade(ca),
-            Align::Left,
         );
         g.text(
             "回车添加 · Esc 取消",

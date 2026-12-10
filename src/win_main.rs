@@ -265,6 +265,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let Some(a) = app() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
+    a.ime.on_message(hwnd, msg, wp, lp);
     if a.is_bar(hwnd) {
         return a.bar_msg(hwnd, msg, wp, lp);
     }

@@ -303,6 +303,7 @@ pub struct Skip {
 // --------------------------------------------------------------------- app
 
 pub struct App {
+    pub(crate) ime: crate::ime::ImeCaret,
     pub hwnd: HWND,
     pub gfx: Gfx,
     pub scale: f32,
@@ -523,6 +524,7 @@ impl App {
         let cfg = store::load_config();
         let page = PAGES.into_iter().find(|p| p.visible(cfg.hidden_tabs)).unwrap_or(Page::Media);
         let mut a = App {
+            ime: crate::ime::ImeCaret::default(),
             hwnd,
             gfx,
             scale,
@@ -1051,6 +1053,7 @@ impl App {
 
     pub fn render(&mut self) {
         if self.hidden {
+            self.ime.clear(self.hwnd);
             return;
         }
         let w = self.sw.x.clamp(60.0, EXP_W + MARGIN);
@@ -1088,6 +1091,8 @@ impl App {
         let x = self.mon.left + (mon_w - pw) / 2;
         let y = self.mon.top;
         let _ = self.gfx.present(self.hwnd, x, y, pw, ph);
+        let caret = if self.is_entering() { self.gfx.caret_rect() } else { None };
+        self.ime.sync(self.hwnd, caret, self.scale);
     }
 
     // ----------------------------------------------------------- animation --
@@ -2494,6 +2499,7 @@ impl App {
         let Some(buf) = self.entering.take() else {
             return;
         };
+        self.ime.clear(self.hwnd);
         self.make_activatable(false);
         let hotkey = self.hotkey_editor.take().is_some();
         let timer = std::mem::take(&mut self.entry_timer);
@@ -3451,7 +3457,8 @@ impl App {
         let fgw = unsafe { GetForegroundWindow() };
         let ours = fgw == self.hwnd || self.pop.as_ref().map(|p| p.hwnd) == Some(fgw);
         self.smart_hit = self.overlaps_notch(fgw);
-        let kind = if self.tucked || ours || self.entering.is_some() {
+        let editing = self.entering.is_some() || self.pw.is_some();
+        let kind = if self.tucked || ours || editing {
             0
         } else if self.cfg.auto_hide || self.smart_hit {
             1 // hidden, but the top edge peeks it back (same as a full-screen app)
@@ -3483,7 +3490,7 @@ impl App {
         self.fs_hidden = fs_all;
         sys::edge_watch(self.fs_peekable, self.hwnd, self.edge_zone());
         // Clicking into any other window closes an open dropdown / unpinned panel.
-        if !ours && self.entering.is_none() {
+        if !ours && !editing {
             self.close_pop();
             if self.can_auto_close() && !self.cursor_inside() {
                 // the "it closed by itself" case: say which window caused it
@@ -4116,6 +4123,21 @@ mod preview {
             let (w, h, stride, buf) = a.pop.as_ref().unwrap().demo_snapshot(scale);
             save(name, w, h, stride, &buf);
         }
+        a.pop.as_mut().unwrap().kind = Some(BarAct::Wifi);
+        a.pw = Some(crate::pop::PwEntry {
+            ssid: "Home-5G".into(), auth: "WPA2-Personal".into(),
+            buf: Vec::new(), show: false,
+        });
+        a.render_pop();
+        let empty_caret = a.pop.as_ref().unwrap().demo_caret_rect().unwrap();
+        a.pw.as_mut().unwrap().buf = "密码输入".encode_utf16().collect();
+        a.render_pop();
+        let filled_caret = a.pop.as_ref().unwrap().demo_caret_rect().unwrap();
+        assert!(filled_caret.x > empty_caret.x);
+        assert_eq!(filled_caret.y, empty_caret.y);
+        a.end_pw(false);
+        a.render_pop();
+        assert!(a.pop.as_ref().unwrap().demo_caret_rect().is_none());
 
         // ---- the pill and every page (600 x 250 logical)
         let (pw, ph) = ((EXP_W * scale) as i32, (EXP_H * scale) as i32);

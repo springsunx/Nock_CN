@@ -63,6 +63,7 @@ pub struct Gfx {
     pub fonts: Fonts,
     /// whole-window opacity used by `present` (255 = solid); lets a window fade
     alpha: std::cell::Cell<u8>,
+    caret: std::cell::Cell<Option<Rect>>,
     /// backing bitmap size; only the test snapshot helper reads it
     #[allow(dead_code)]
     dims: (i32, i32),
@@ -117,6 +118,7 @@ impl Gfx {
                 old,
                 fonts,
                 alpha: std::cell::Cell::new(255),
+                caret: std::cell::Cell::new(None),
                 dims: (max_w, max_h),
             })
         }
@@ -143,6 +145,7 @@ impl Gfx {
     // ------------------------------------------------------------ frame ----
 
     pub fn begin(&self, pw: i32, ph: i32) -> Result<()> {
+        self.caret.set(None);
         unsafe {
             let r = RECT {
                 left: 0,
@@ -295,6 +298,55 @@ impl Gfx {
                 f.GetFontSize() * s.chars().count() as f32
             }
         }
+    }
+
+    pub(crate) fn caret_rect(&self) -> Option<Rect> {
+        self.caret.get()
+    }
+
+    /// Draw an active single-line field and remember its caret in window coordinates.
+    /// The text scrolls when it runs out of room, keeping the insertion point visible.
+    pub fn edit_text(&self, text: &str, suffix: &str, r: Rect, f: &IDWriteTextFormat, c: Color) {
+        if c.3 <= 0.003 || r.w < 2.0 {
+            return;
+        }
+        let mut utf16: Vec<_> = text.encode_utf16().collect();
+        let cursor = utf16.len() as u32;
+        utf16.extend(suffix.encode_utf16());
+
+        let mut x = 0.0f32;
+        let height = unsafe { f.GetFontSize() }.min(r.h);
+        let y = (r.h - height) * 0.5;
+        unsafe {
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            if let Ok(layout) = self.dw.CreateTextLayout(&utf16, f, 4096.0, r.h) {
+                if !utf16.is_empty() {
+                    let mut hit = DWRITE_HIT_TEST_METRICS::default();
+                    let mut hit_y = 0.0;
+                    let _ = layout.HitTestTextPosition(
+                        cursor.saturating_sub(1), cursor != 0, &mut x, &mut hit_y, &mut hit,
+                    );
+                }
+                let scroll = (x - r.w + 2.0).max(0.0);
+                self.rt.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                self.brush.SetColor(&c.d2d());
+                self.rt.DrawTextLayout(
+                    windows_numerics::Vector2 { X: r.x - scroll, Y: r.y },
+                    &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                self.rt.PopAxisAlignedClip();
+                x = (x - scroll).clamp(0.0, r.w - 1.0);
+            }
+        }
+        let caret = Rect::new(r.x + x, r.y + y, 1.0, height);
+        self.fill_rrect(caret, 0.0, c);
+        let m = self.transform();
+        let transform = |x: f32, y: f32| {
+            (m.M11 * x + m.M21 * y + m.M31, m.M12 * x + m.M22 * y + m.M32)
+        };
+        let (x0, y0) = transform(caret.x, caret.y);
+        let (x1, y1) = transform(caret.x + caret.w, caret.y + caret.h);
+        self.caret.set(Some(Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())));
     }
 
     pub fn text(&self, s: &str, r: Rect, f: &IDWriteTextFormat, c: Color, align: Align) {

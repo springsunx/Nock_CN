@@ -84,6 +84,11 @@ pub struct Pop {
 }
 
 impl Pop {
+    #[cfg(test)]
+    pub(crate) fn demo_caret_rect(&self) -> Option<Rect> {
+        self.gfx.caret_rect()
+    }
+
     /// (width, height, stride in px, pixels) of the last drawn dropdown, for the demo assets.
     #[cfg(test)]
     pub fn demo_snapshot(&self, scale: f32) -> (i32, i32, i32, Vec<u8>) {
@@ -122,6 +127,7 @@ impl App {
     pub fn rebuild_pop(&mut self) {
         let Some(old) = self.pop.take() else { return };
         let hwnd = old.hwnd;
+        self.ime.clear(hwnd);
         self.pop = Pop::new(hwnd, self.scale);
         if let Some(p) = self.pop.as_mut() {
             p.kind = None;
@@ -408,6 +414,9 @@ impl App {
         if self.pw.take().is_none() {
             return;
         }
+        if let Some(p) = &self.pop {
+            self.ime.clear(p.hwnd);
+        }
         self.pop_activatable(false);
         if refocus && !self.pw_prev_fg.0.is_null() {
             unsafe {
@@ -635,22 +644,23 @@ impl App {
                         let ssid = entry.ssid.clone();
                         ops.push(note(format!("{} 的密码", ssid), y, th.t1));
                         y += 26.0;
-                        let shown: String = if entry.show {
-                            String::from_utf16_lossy(&entry.buf)
+                        let password = String::from_utf16_lossy(&entry.buf);
+                        let shown = if entry.show {
+                            password
                         } else {
-                            "\u{2022}".repeat(entry.buf.len())
+                            "\u{2022}".repeat(password.chars().count())
                         };
                         let empty = entry.buf.is_empty();
                         let field = Rect::new(16.0, y, w - 32.0, 32.0);
                         ops.push(Box::new(move |g, _h, _| {
                             g.fill_rrect(field, 8.0, th.hover);
                             g.stroke_rrect(field, 8.0, accent, 1.5);
-                            let (t, c) = if empty {
-                                ("输入密码".to_string(), th.t2)
-                            } else {
-                                (format!("{}|", shown), th.t1)
-                            };
-                            g.text(&t, Rect::new(field.x + 10.0, field.y, field.w - 20.0, field.h), &g.fonts.small, c, Align::Left);
+                            let input = Rect::new(field.x + 10.0, field.y, field.w - 20.0, field.h);
+                            if empty {
+                                let hint = Rect::new(input.x + 6.0, input.y, input.w - 6.0, input.h);
+                                g.text("输入密码", hint, &g.fonts.small, th.t2, Align::Left);
+                            }
+                            g.edit_text(&shown, "", input, &g.fonts.small, th.t1);
                         }));
                         y += 42.0;
                         let ready = entry.buf.len() >= 8;
@@ -985,6 +995,8 @@ impl App {
         let x = (p.anchor_px - half).clamp(mon.left + 8, (mon.right - pw - 8).max(mon.left + 8));
         let yy = mon.top + ((BAR_H + GAP) * scale).round() as i32;
         let _ = g.present(p.hwnd, x, yy, pw, ph);
+        let caret = g.caret_rect();
+        self.ime.sync(p.hwnd, caret, scale);
     }
 
     // -------------------------------------------------------------- input --
