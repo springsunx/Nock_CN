@@ -74,7 +74,7 @@ pub struct Pop {
     pub kind: Option<BarAct>,
     /// Showing the small hover tooltip instead of the full dropdown.
     pub tip: bool,
-    pub(crate) auto_hide_tip: bool,
+    pub(crate) panel_tip: bool,
     anchor_px: i32,
     hits: Vec<(Rect, PopAct)>,
     hot: Option<usize>,
@@ -108,7 +108,7 @@ impl Pop {
             gfx,
             kind: None,
             tip: false,
-            auto_hide_tip: false,
+            panel_tip: false,
             anchor_px: 0,
             hits: Vec::new(),
             hot: None,
@@ -167,7 +167,7 @@ impl App {
         self.cal_off = 0;
         let Some(p) = self.pop.as_mut() else { return };
         p.tip = false;
-        p.auto_hide_tip = false;
+        p.panel_tip = false;
         p.anchor_px = anchor_px;
         p.hot = None;
         p.drag = None;
@@ -187,13 +187,13 @@ impl App {
             self.end_pw(false);
         }
         let Some(p) = self.pop.as_mut() else { return };
-        if p.kind.is_none() && !p.auto_hide_tip {
+        if p.kind.is_none() && !p.panel_tip {
             return;
         }
         let redraw_bar = p.kind.is_some();
         p.kind = None;
         p.tip = false;
-        p.auto_hide_tip = false;
+        p.panel_tip = false;
         p.drag = None;
         unsafe {
             if GetCapture() == p.hwnd {
@@ -337,7 +337,7 @@ impl App {
         let Some(p) = self.pop.as_mut() else { return };
         p.kind = Some(kind);
         p.tip = true;
-        p.auto_hide_tip = false;
+        p.panel_tip = false;
         p.anchor_px = anchor_px;
         p.hot = None;
         p.drag = None;
@@ -351,13 +351,12 @@ impl App {
         self.raise_windows();
     }
 
-    pub(crate) fn show_auto_hide_tip(&mut self, anchor: i32, notch_bottom: i32) {
+    pub(crate) fn show_panel_tip(&mut self, label: &str, anchor: i32, notch_bottom: i32) {
         let Some(p) = self.pop.as_mut() else { return };
         if p.kind.is_some() {
             return;
         }
         let g = &p.gfx;
-        let label = "自动隐藏";
         let (w, h) = (g.text_width(label, &g.fonts.small).ceil() + 20.0, 26.0);
         let (pw, ph) = ((w * self.scale).round() as i32, (h * self.scale).round() as i32);
         if g.begin(pw, ph).is_err() {
@@ -371,7 +370,7 @@ impl App {
         let x = (anchor - pw / 2).clamp(self.mon.left, (self.mon.right - pw).max(self.mon.left));
         let y = notch_bottom + (GAP * self.scale).round() as i32;
         let _ = g.present(p.hwnd, x, y, pw, ph);
-        p.auto_hide_tip = true;
+        p.panel_tip = true;
         unsafe { let _ = ShowWindow(p.hwnd, SW_SHOWNOACTIVATE); }
         self.raise_windows();
     }
@@ -1002,7 +1001,7 @@ impl App {
     // -------------------------------------------------------------- input --
 
     pub fn pop_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        if self.pop.as_ref().is_some_and(|p| p.auto_hide_tip) {
+        if self.pop.as_ref().is_some_and(|p| p.panel_tip) {
             return if msg == WM_NCHITTEST {
                 LRESULT(HTTRANSPARENT as isize)
             } else {

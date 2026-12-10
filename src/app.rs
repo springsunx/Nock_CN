@@ -119,7 +119,7 @@ const T_EYES: usize = 21;
 const T_DOTS: usize = 22;
 /// One-shot, rare (3 to 8 minutes): the next buddy peek over the notch.
 const T_BPEEK: usize = 23;
-const T_AUTO_HIDE_TIP: usize = 24;
+const T_PANEL_TIP: usize = 24;
 const T_LAUNCH_HOTKEY: usize = 25;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
@@ -168,6 +168,7 @@ pub enum Act {
     PlayPause,
     Next,
     Seek,
+    SeekUnavailable,
     MediaVolume,
     MediaMute,
     Quick(u8),
@@ -1206,7 +1207,7 @@ impl App {
             crate::scene::T_SCENE => self.on_scene_timer(),
             crate::scene::T_SCENEANIM => self.on_scene_anim(),
             crate::pop::T_TIP => self.on_tip_timer(),
-            T_AUTO_HIDE_TIP => self.on_auto_hide_tip_timer(),
+            T_PANEL_TIP => self.on_panel_tip_timer(),
             crate::pop::T_LINKMSG => self.on_linkmsg_timer(),
             T_SEC => {
                 if self.timer_running() && self.timer_remaining_ms() <= 0 {
@@ -1295,8 +1296,8 @@ impl App {
             return;
         }
         self.expanded = on;
+        self.cancel_panel_tip();
         if on {
-            self.cancel_auto_hide_tip();
             if !self.page.visible(self.cfg.hidden_tabs) {
                 self.page = self.first_visible_page();
                 self.prev_page = self.page;
@@ -1354,7 +1355,7 @@ impl App {
     pub fn toggle_auto_hide(&mut self) {
         self.cfg.auto_hide = !self.cfg.auto_hide;
         self.kill_timer(T_HOVER);
-        self.cancel_auto_hide_tip();
+        self.cancel_panel_tip();
         crate::store::save_config(&self.cfg);
         self.on_foreground();
         self.render();
@@ -1683,9 +1684,9 @@ impl App {
             if self.hot != hot {
                 self.hot = hot;
                 if over_switch {
-                    self.set_timer(T_AUTO_HIDE_TIP, 400);
+                    self.set_timer(T_PANEL_TIP, 400);
                 } else {
-                    self.cancel_auto_hide_tip();
+                    self.cancel_panel_tip();
                 }
                 self.render();
             }
@@ -1716,7 +1717,11 @@ impl App {
         }
         let hot = self.hit_at(x, y);
         if hot != self.hot {
+            self.cancel_panel_tip();
             self.hot = hot;
+            if self.panel_tip_text().is_some() {
+                self.set_timer(T_PANEL_TIP, 450);
+            }
             // the hover fade runs on the frame clock
             if self.anim_ms != 16 {
                 self.retarget();
@@ -1727,7 +1732,7 @@ impl App {
     pub fn on_mouse_leave(&mut self) {
         self.tracking = false;
         self.kill_timer(T_HOVER);
-        self.cancel_auto_hide_tip();
+        self.cancel_panel_tip();
         if self.hot.take().is_some() {
             if self.expanded && self.anim_ms != 16 {
                 self.retarget();
@@ -1740,19 +1745,20 @@ impl App {
         }
     }
 
-    fn cancel_auto_hide_tip(&mut self) {
-        self.kill_timer(T_AUTO_HIDE_TIP);
-        if self.pop.as_ref().is_some_and(|p| p.auto_hide_tip) {
+    fn cancel_panel_tip(&mut self) {
+        self.kill_timer(T_PANEL_TIP);
+        if self.pop.as_ref().is_some_and(|p| p.panel_tip) {
             self.close_pop();
         }
     }
 
-    fn on_auto_hide_tip_timer(&mut self) {
-        self.kill_timer(T_AUTO_HIDE_TIP);
-        if self.hidden || self.expanded || self.hot != Some(Act::AutoHide) {
+    fn on_panel_tip_timer(&mut self) {
+        self.kill_timer(T_PANEL_TIP);
+        if self.hidden || self.mouse_down {
             return;
         }
-        let Some(hit) = self.rect_of(Act::AutoHide) else { return };
+        let Some(label) = self.panel_tip_text() else { return };
+        let Some(hit) = self.hot.and_then(|act| self.rect_of(act)) else { return };
         let mut cursor = POINT::default();
         let mut bounds = RECT::default();
         let found = unsafe { GetCursorPos(&mut cursor).is_ok() && GetWindowRect(self.hwnd, &mut bounds).is_ok() };
@@ -1761,11 +1767,32 @@ impl App {
             (cursor.y - bounds.top) as f32 / self.scale,
         ) {
             let anchor = bounds.left + (hit.cx() * self.scale).round() as i32;
-            self.show_auto_hide_tip(anchor, bounds.bottom);
+            self.show_panel_tip(label, anchor, bounds.bottom);
+        }
+    }
+
+    fn panel_tip_text(&self) -> Option<&'static str> {
+        match self.hot {
+            Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
+            Some(act) if self.expanded && self.page == Page::Media => match act {
+                Act::Prev => Some("上一首"),
+                Act::Next => Some("下一首"),
+                Act::PlayPause if self.mstate.playing => Some("暂停"),
+                Act::PlayPause => Some("播放"),
+                Act::SeekUnavailable => Some("此播放器暂不支持拖动进度"),
+                Act::MediaMute if self.native_media_volume().map(|v| v.muted)
+                    .or(self.media_volume.map(|(_, muted)| muted)) == Some(true) => Some("取消静音"),
+                Act::MediaMute => Some("静音"),
+                Act::MediaVolume if self.native_media_volume().is_some() => Some("音量"),
+                Act::MediaVolume => Some("Windows 混音器音量"),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
     pub fn on_lbutton_down(&mut self, px: i32, py: i32) {
+        self.cancel_panel_tip();
         self.mouse_down = true;
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         self.cursor_x = x;
@@ -2050,6 +2077,7 @@ impl App {
         if self.page == p {
             return;
         }
+        self.cancel_panel_tip();
         self.finish_entry(false, false);
         self.cancel_pointer_drag();
         if self.page == Page::Shelf {
@@ -2107,6 +2135,7 @@ impl App {
                     self.start_drag(Drag::Seek { rect, track_gen: self.mstate.track_gen }, x);
                 }
             }
+            Act::SeekUnavailable => {},
             Act::MediaVolume => {
                 let player = self.native_volume.is_some();
                 if let Some(rect) = self.rect_of(Act::MediaVolume).filter(|_| player || self.media_audio.is_some()) {
@@ -3545,7 +3574,7 @@ impl App {
         }
         let fs = fs_all && !(self.peek && self.fs_peekable);
         if fs {
-            self.cancel_auto_hide_tip();
+            self.cancel_panel_tip();
             if self.hot == Some(Act::AutoHide) {
                 self.hot = None;
             }
@@ -4199,8 +4228,14 @@ mod preview {
         app.render();
         let seek = app.rect_of(Act::Seek).unwrap();
         let y = seek.cy() as i32;
-        assert!(app.rect_of(Act::MediaVolume).is_some());
-        assert!(app.rect_of(Act::MediaMute).is_some());
+        let volume = app.rect_of(Act::MediaVolume).unwrap();
+        let mute = app.rect_of(Act::MediaMute).unwrap();
+        let play = app.rect_of(Act::PlayPause).unwrap();
+        assert!((play.cx() - EXP_W / 2.0).abs() < 0.1);
+        assert_eq!(play.cy(), mute.cy());
+        assert_eq!(play.cy(), volume.cy());
+        app.hot = Some(Act::MediaMute);
+        assert_eq!(app.panel_tip_text(), Some("静音"));
         app.on_lbutton_down((seek.x + seek.w * 0.25).round() as i32, y);
         app.on_mouse_move((seek.x + seek.w * 0.5).round() as i32, y);
         assert!((app.seek_frac.unwrap() - 0.5).abs() < 0.005);
@@ -4309,8 +4344,11 @@ mod preview {
         a.mstate.has_session = true;
         a.mstate.title = "lofi beats to study and relax".into();
         a.mstate.artist = "lofi radio".into();
+        a.mstate.app = "Chrome".into();
+        a.media_volume = Some((0.46, false));
         a.mstate.playing = true;
         a.mstate.dur_ticks = 62 * 60 * 10_000_000 / 60;
+        a.mstate.can_seek = true;
         a.radios.wifi = Some(true);
         a.radios.bluetooth = Some(false);
         a.stats = Some((23, 61));

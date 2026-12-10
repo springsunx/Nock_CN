@@ -540,174 +540,112 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
-    // a Previous / Next press that is still loading: keep showing the old track
     let loading = a.skip_loading();
     let m = loading.map_or(&a.mstate, |s| &s.snap);
     let art = loading.map_or(&a.art, |s| &s.art);
     draw_media_volume(a, ca, hits);
 
     if !m.has_track() {
-        g.icon(
-            '\u{E768}',
-            Rect::new(0.0, 56.0, EXP_W, 40.0),
-            &f.icon22,
-            T3.fade(ca),
-        );
-        g.text(
-            "暂无播放",
-            Rect::new(0.0, 98.0, EXP_W, 24.0),
-            &f.body,
-            T2.fade(ca),
-            Align::Center,
-        );
-        g.text(
-            "播放音乐或视频后，就会显示在这里",
-            Rect::new(0.0, 122.0, EXP_W, 20.0),
-            &f.small,
-            T3.fade(ca),
-            Align::Center,
-        );
+        g.icon('\u{E768}', Rect::new(0.0, 48.0, EXP_W, 40.0), &f.icon22, T3.fade(ca));
+        g.text("暂无播放", Rect::new(0.0, 92.0, EXP_W, 24.0), &f.body, T2.fade(ca), Align::Center);
+        g.text("播放音乐或视频后，就会显示在这里",
+            Rect::new(0.0, 116.0, EXP_W, 20.0), &f.small, T3.fade(ca), Align::Center);
         return;
     }
 
-    // artwork
-    let ar = Rect::new(28.0, 22.0, 132.0, 132.0);
+    let header = Rect::new(18.0, 5.0, EXP_W - 36.0, 106.0);
+    g.fill_rrect(header, 16.0, SURF.fade(ca));
+    g.fill_rrect(header, 16.0, a.accent.fade(0.055 * ca));
+    let cover = Rect::new(28.0, 15.0, 86.0, 86.0);
     match art {
-        Some(bmp) => g.draw_bitmap(bmp, ar, 16.0, ca),
+        Some(bmp) => g.draw_bitmap(bmp, cover, 12.0, ca),
         None => {
-            g.fill_rrect(ar, 16.0, Color::white(0.10 * ca));
-            g.text("\u{266A}", ar, &f.big, T3.fade(ca), Align::Center);
+            g.fill_rrect(cover, 12.0, a.accent.fade(0.12 * ca));
+            g.text("\u{266A}", cover, &f.big, a.accent.fade(ca), Align::Center);
         }
     }
     if loading.is_some() {
-        g.fill_rrect(ar, 16.0, Color(0.0, 0.0, 0.0, 0.5 * ca));
-        spinner(g, ar.cx(), ar.cy(), 18.0, a.spin_t, a.accent, ca);
+        g.fill_rrect(cover, 12.0, Color(0.0, 0.0, 0.0, 0.5 * ca));
+        spinner(g, cover.cx(), cover.cy(), 14.0, a.spin_t, a.accent, ca);
     }
 
-    let tx = 182.0;
-    let tw = EXP_W - tx - 56.0;
-    let title = if m.title.is_empty() {
-        "未知标题"
-    } else {
-        &m.title
-    };
-    g.text(
-        title,
-        Rect::new(tx, 22.0, tw, 26.0),
-        &f.title,
-        T1.fade(ca),
-        Align::Left,
-    );
+    let tx = 132.0;
+    let tw = 430.0;
+    let title = if m.title.is_empty() { "未知标题" } else { &m.title };
     let sub = match loading {
         Some(s) if s.next => "正在加载下一首…",
         Some(_) => "正在加载上一首…",
         None if m.artist.is_empty() => &m.album,
         None => &m.artist,
     };
-    g.text(
-        sub,
-        Rect::new(tx, 49.0, tw, 22.0),
-        &f.body,
-        (if loading.is_some() { a.accent } else { T2 }).fade(ca),
-        Align::Left,
-    );
-    if !m.app.is_empty() {
-        g.text(
-            &m.app,
-            Rect::new(tx, 72.0, tw, 18.0),
-            &f.tiny,
-            T3.fade(ca),
-            Align::Left,
-        );
-    }
+    g.text(&m.app, Rect::new(tx, 17.0, tw, 19.0), &f.tiny, T3.fade(ca), Align::Left);
+    g.text(title, Rect::new(tx, 37.0, tw, 29.0), &f.title, T1.fade(ca), Align::Left);
+    g.text(sub, Rect::new(tx, 69.0, tw, 21.0), &f.body,
+        (if loading.is_some() { a.accent } else { T2 }).fade(ca), Align::Left);
 
-    // progress
     let (pos, dur) = if loading.is_some() { (0.0, 0.0) } else { m.progress(sys::filetime_now()) };
     let shown = a.seek_frac.and_then(|frac| m.seconds_at(frac)).unwrap_or(pos);
     let frac = if dur > 0.0 { (shown / dur) as f32 } else { 0.0 };
-    let bar = Rect::new(tx, 100.0, EXP_W - tx - 28.0, 24.0);
+    let bar = Rect::new(69.0, 117.0, 462.0, 23.0);
     let seekable = loading.is_none() && m.seek_position(0.5).is_some();
     slider(a, bar, frac, Act::Seek, a.accent, ca, hits, seekable);
-    g.text(
-        &fmt_time(shown),
-        Rect::new(tx, 122.0, 70.0, 16.0),
-        &f.tiny,
-        T3.fade(ca),
-        Align::Left,
-    );
+    if dur > 0.0 && !seekable {
+        hits.push(Hit { r: bar, act: Act::SeekUnavailable });
+    }
+    g.text(&fmt_time(shown), Rect::new(19.0, bar.y, 43.0, bar.h), &f.tiny, T3.fade(ca), Align::Left);
     if dur > 0.0 {
-        g.text(
-            &fmt_time(dur),
-            Rect::new(bar.x + bar.w - 70.0, 122.0, 70.0, 16.0),
-            &f.tiny,
-            T3.fade(ca),
-            Align::Right,
-        );
-        if !seekable && loading.is_none() {
-            g.text("播放器未开放拖动", Rect::new(bar.x + 75.0, 122.0, bar.w - 150.0, 16.0),
-                &f.tiny, T3.fade(ca), Align::Center);
-        }
+        g.text(&fmt_time(dur), Rect::new(538.0, bar.y, 43.0, bar.h), &f.tiny, T3.fade(ca), Align::Right);
     }
 
-    // transport
-    let cx = 277.0;
-    let cy = 168.0;
-    let prev = Rect::new(cx - 92.0, cy - 20.0, 40.0, 40.0);
-    let play = Rect::new(cx - 26.0, cy - 26.0, 52.0, 52.0);
-    let next = Rect::new(cx + 52.0, cy - 20.0, 40.0, 40.0);
-    hits.push(Hit {
-        r: prev,
-        act: Act::Prev,
-    });
-    hits.push(Hit {
-        r: play,
-        act: Act::PlayPause,
-    });
-    hits.push(Hit {
-        r: next,
-        act: Act::Next,
-    });
-    for (r, act, glyph, ok) in [(prev, Act::Prev, '\u{E892}', m.can_prev), (next, Act::Next, '\u{E893}', m.can_next)] {
+    let (cx, cy) = (EXP_W / 2.0, 170.0);
+    let prev = Rect::new(cx - 82.0, cy - 19.0, 38.0, 38.0);
+    let play = Rect::new(cx - 25.0, cy - 25.0, 50.0, 50.0);
+    let next = Rect::new(cx + 44.0, cy - 19.0, 38.0, 38.0);
+    for (r, act, glyph, available) in [
+        (prev, Act::Prev, '\u{E892}', m.can_prev),
+        (next, Act::Next, '\u{E893}', m.can_next),
+    ] {
+        hits.push(Hit { r, act });
         if hot(a, act) {
-            g.fill_rrect(r, 20.0, Color::white(0.10 * ca));
+            g.fill_rrect(r, 14.0, HOVER.fade(ca));
         }
-        g.icon(glyph, r, &f.icon18, (if ok { T1 } else { T3 }).fade(ca));
+        g.icon(glyph, r, &f.icon18, (if available { T1 } else { T3 }).fade(ca));
     }
-    let big = if hot(a, Act::PlayPause) { 1.0 } else { 0.92 };
-    g.fill_circle(play.cx(), play.cy(), 24.0, Color::white(big * ca));
-    let glyph = if m.playing { '\u{E769}' } else { '\u{E768}' };
-    g.icon(glyph, play, &f.icon22, Color(0.0, 0.0, 0.0, ca));
+    hits.push(Hit { r: play, act: Act::PlayPause });
+    g.fill_circle(play.cx(), play.cy(), 24.0, a.accent.fade(ca));
+    if hot(a, Act::PlayPause) {
+        g.fill_circle(play.cx(), play.cy(), 24.0, Color::white(0.16 * ca));
+    }
+    g.icon(if m.playing { '\u{E769}' } else { '\u{E768}' }, play, &f.icon22, BLACK.fade(ca));
 }
 
 fn draw_media_volume(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let native = a.native_media_volume();
     let reading = native.map(|volume| (volume.fraction(), volume.muted)).or(a.media_volume);
+    let strip = Rect::new(408.0, 153.0, 174.0, 34.0);
     let Some((level, muted)) = reading else {
         if a.mstate.has_session {
-            g.text("应用音量不可用", Rect::new(386.0, 155.0, 188.0, 28.0),
-                &g.fonts.tiny, T3.fade(ca), Align::Center);
+            g.text("音量不可用", strip, &g.fonts.tiny, T3.fade(ca), Align::Right);
         }
         return;
     };
-    let source = if native.is_some() { "播放器音量" } else { "混音器音量" };
-    g.text(source, Rect::new(386.0, 138.0, 188.0, 16.0),
-        &g.fonts.tiny, T3.fade(ca), Align::Center);
-    let mute = Rect::new(386.0, 155.0, 62.0, 28.0);
+    g.fill_rrect(strip, 17.0, SURF.fade(ca));
+    let mute = Rect::new(412.0, 156.0, 29.0, 28.0);
     hits.push(Hit { r: mute, act: Act::MediaMute });
-    let tinted = if muted { a.accent } else { T2 };
     if muted || hot(a, Act::MediaMute) {
-        let bg = if muted { a.accent.fade(0.16) } else { HOVER };
-        g.fill_rrect(mute, 10.0, bg.fade(ca));
+        g.fill_rrect(mute, 14.0, (if muted { a.accent.fade(0.16) } else { HOVER }).fade(ca));
     }
-    let (glyph, label) = if muted { ('\u{E74F}', "已静音") } else { ('\u{E767}', "静音") };
-    g.icon(glyph, Rect::new(mute.x + 4.0, mute.y, 22.0, mute.h), &g.fonts.icon14, tinted.fade(ca));
-    g.text(label, Rect::new(mute.x + 24.0, mute.y, 36.0, mute.h), &g.fonts.tiny, tinted.fade(ca), Align::Center);
-    let volume = Rect::new(455.0, mute.y, 76.0, mute.h);
+    g.icon(if muted { '\u{E74F}' } else { '\u{E767}' }, mute, &g.fonts.icon14,
+        (if muted { a.accent } else { T2 }).fade(ca));
+
+    let db = native.and_then(|volume| volume.db());
+    let value_width = if db.is_some() { 52.0 } else { 35.0 };
+    let value = Rect::new(574.0 - value_width, strip.y, value_width, strip.h);
+    let volume = Rect::new(448.0, 157.0, value.x - 455.0, 26.0);
     slider(a, volume, level, Act::MediaVolume, if muted { T3 } else { a.accent }, ca, hits, true);
-    let label = native.and_then(|v| v.db()).map_or_else(|| format!("{:.0}%", level * 100.0), |db| format!("{db:.1} dB"));
-    g.text(&label, Rect::new(536.0, mute.y, 48.0, mute.h),
-        &g.fonts.tiny, T2.fade(ca), Align::Right);
+    let label = db.map_or_else(|| format!("{:.0}%", level * 100.0), |db| format!("{db:.1} dB"));
+    g.text(&label, value, &g.fonts.tiny, T2.fade(ca), Align::Right);
 }
 
 // -------------------------------------------------------------- controls ----

@@ -316,10 +316,10 @@ mod tests {
             app.render();
             let switch = app.hits.iter().find(|h| h.act == Act::AutoHide).unwrap().r;
             assert!(switch.w < 32.0);
-            app.show_auto_hide_tip(100, 34);
-            assert!(app.pop.as_ref().unwrap().auto_hide_tip);
+            app.show_panel_tip("自动隐藏", 100, 34);
+            assert!(app.pop.as_ref().unwrap().panel_tip);
             app.on_mouse_leave();
-            assert!(!app.pop.as_ref().unwrap().auto_hide_tip);
+            assert!(!app.pop.as_ref().unwrap().panel_tip);
             app.on_lbutton_down(switch.cx().round() as i32, switch.cy().round() as i32);
             assert!(store::load_config().auto_hide);
             assert!(!app.expanded);
