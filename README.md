@@ -1,303 +1,200 @@
-<p align="center"><img src="assets/icon256.png" width="96" alt="Nock"></p>
+<p align="center"><img src="assets/icon256.png" width="96" alt="Nock 图标"></p>
 
-<h1 align="center">Nock</h1>
+<h1 align="center">Nock 简体中文版</h1>
 
-<p align="center">A tiny, native <b>notch</b> and <b>top bar</b> made for Windows.<br>
-Written in Rust. No webview, no framework, no runtime. One small <code>.exe</code>, or a tiny installer.</p>
+<p align="center">为 Windows 10 / 11 打造的原生桌面刘海和顶部栏。使用 Rust 开发，便携版为单个可执行文件。</p>
 
-<p align="center">
-<a href="https://github.com/Akhilesh-Varute/Nock/actions/workflows/ci.yml"><img src="https://github.com/Akhilesh-Varute/Nock/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-<a href="https://github.com/Akhilesh-Varute/Nock/releases/latest"><img src="https://img.shields.io/github/v/release/Akhilesh-Varute/Nock" alt="Latest release"></a>
-<img src="https://img.shields.io/badge/platform-Windows%2010%2F11-blue" alt="Windows 10/11">
-<img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
-</p>
+[Nock_CN](https://github.com/springsunx/Nock_CN) 基于 [Akhilesh-Varute/Nock](https://github.com/Akhilesh-Varute/Nock)，提供简体中文界面，并扩展了媒体、待办、剪贴板、暂存区和应用启动器。Windows 版使用 Direct2D 绘制，本仓库也保留了上游的 Linux 预览代码。
 
-<p align="center"><a href="https://www.producthunt.com/products/nock-2?embed=true&utm_source=badge-featured&utm_medium=badge&utm_campaign=badge-nock-2" target="_blank" rel="noopener noreferrer"><img alt="Nock - A notch for Windows, in 1 MB of Rust | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1300649&theme=neutral"></a></p>
+## Windows 安装与构建
 
-<p align="center"><img src="docs/demo.gif" width="760" alt="Nock demo: the notch opens, every tab is shown, then the Wi-Fi and Bluetooth dropdowns, the buddy, a scene and the tray menu"></p>
+从本仓库的 [Releases](https://github.com/springsunx/Nock_CN/releases) 获取已发布的汉化版。发布页暂无附件时，可以按下文从源码构建。上游原版另有 [安装包和便携版](https://github.com/Akhilesh-Varute/Nock/releases/latest)，文件名分别为 `NockSetup-<版本>.exe` 和 `Nock-portable-<版本>.exe`。
 
-<p align="center"><a href="https://github.com/Akhilesh-Varute/Nock/releases/latest"><b>⬇ Download for Windows 10/11</b></a> &nbsp;·&nbsp; free, MIT, about 1 MB &nbsp;·&nbsp; <a href="https://www.producthunt.com/products/nock-2">Nock on Product Hunt</a> &nbsp;·&nbsp; <a href="https://youtu.be/rGcVKVOOf6A">Watch the video</a></p>
+1. 安装 [Rust](https://rustup.rs/) 的 MSVC 工具链，以及 Visual Studio Build Tools 中的「使用 C++ 的桌面开发」工作负载（含 Windows SDK）。
+2. 在仓库根目录运行以下命令。
 
-> **Actively developed.** Nock is young and still being tested on more PCs, so you may hit rough edges. Bug reports and ideas are very welcome: [open an issue](../../issues). A **Linux preview** is available: see [Linux](#linux-preview).
-
-## Features
-
-- **Notch** at the top centre. Click it and a panel opens with tabs: **Media**, **Controls**, **Today** (focus timer, to-dos, calendar), **Stats**, **Clipboard**, **Shelf** (drop files on it), **Apps**, **Games** and **Power**.
-- **Top bar** along the top of the screen: active app name, Wi-Fi, Bluetooth, sound, brightness, battery and clock, each with a dropdown (join Wi-Fi networks, connect Bluetooth devices, sliders, calendar). Optional clock styles and a CPU / memory read-out.
-- **A little life**: a buddy character on the bar, scripted scenes, an arcade with four mouse-only games, and small reactions on the pill (squish on click, glow with the music, confetti when the timer ends).
-- **Smart pill**: the notch tells you things without a click. Amber "Battery low" with time left, "Mic on" with the time and a click-to-mute mic icon, "Link / Path / Colour / Code copied" (click a link or path to open it), a break nudge after 90 minutes of steady use, and meeting countdowns from your calendar. Tray → *Smart hints* turns it off. See [Smart pill](#smart-pill).
-- **Idle notch extras** (all optional): a small glance next to the clock (tasks left, focus minutes today, CPU and RAM, or your next meeting), a thin focus progress line while a timer runs, a workday progress line, and scroll-up paging. Only the focus line is on by default, and it only shows while a focus session runs. See [Idle notch](#idle-notch).
-- **Gentle reminders** (all off by default): drink water, and look away from the screen (20-20-20).
-- **Zero idle cost**: event driven, no polling loop; about 0% CPU and about 32 MB of memory while idle (see [Why it is light](#why-it-is-light)). Hides itself in full-screen video and games, with a top-edge reveal. Tray → *Auto-hide* keeps it out of sight all the time until the pointer touches the top-centre edge. Tray → *Fade out when a window covers it* (off by default) fades the notch out while any window sits under it, for example one you drag across the top, and fades it back in when the window moves away.
-- Follows the Windows light/dark theme.
-
-## Install
-
-Download **`NockSetup-<version>.exe`** from the [latest release](../../releases/latest) and run it. It installs just for you (no admin rights), adds Nock to the Start menu so you can find it by searching "Nock", and can start it with Windows. Uninstall it from Windows Settings → Apps like any other app.
-
-Nock is not code-signed yet, so Windows may show a "Windows protected your PC" note (**More info → Run anyway**), and a PC with Smart App Control on may block it outright. See [Smart App Control](#windows-says-smart-app-control-blocked-an-app) for the fix.
-
-Prefer no installer? The same release also has **`Nock-portable-<version>.exe`**: put it in a folder you will keep and run it. (Nock adds its own Start menu shortcut when it runs, so search finds it either way; tray → *Show in Start menu and search* turns that off.)
-
-Right-click the tray icon → **Start with Windows** to launch it at login.
-
-**Updates:** right-click the tray icon → **Check for updates**. If a newer release exists Nock offers to update; for a copy installed with the installer it downloads the new installer, runs it silently and restarts itself. The portable file can update itself too: *Yes* downloads the new `Nock-portable-<version>.exe`, replaces itself and restarts; *No* opens the download page. It only checks when you click, never in the background.
-
-## Build
-
-1. Install Rust from <https://rustup.rs> (choose the default **MSVC** toolchain). If asked, also install the Visual Studio Build Tools with the "Desktop development with C++" workload (this includes the Windows SDK, which embeds the exe icon).
-2. In this folder run:
-
-   ```
-   cargo build --release
+   ```powershell
+   cargo build --release --locked
    ```
 
-   (or double-click `build.bat`)
-3. Run `target\release\nock.exe`. It is a single self-contained file. Copy it anywhere.
+3. 运行 `target\release\nock.exe`。便携程序可放在固定目录使用，应用数据保存在 `%APPDATA%\Nock\`。
 
-To build the installer yourself, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `ISCC.exe /DMyAppVersion=1.2.3 installer\nock.iss` after the release build. The release workflow does this on every version tag.
+如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=0.13.0 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
 
-## Linux (preview)
+「选项 → 应用与系统」提供「随 Windows 启动」「在开始菜单和搜索中显示」和「查看上游版本」。「查看上游版本」会查询上游并提供发布页入口，汉化版的更新通过本仓库获取。
 
-Nock also runs on Linux, drawn with the same code as the Windows version. It is a **preview**: every tab and the top bar work, but it has had far less testing than the Windows build, and it is not code-signed or in any package repository yet.
+## 选项面板
 
-**Install** (Debian, Ubuntu and friends): download `nock_<version>_amd64.deb` from the [latest release](../../releases/latest) and run `sudo apt install ./nock_<version>_amd64.deb`. Or download `nock-<version>-x86_64-linux.tar.gz`, unpack it and run `./install.sh` (add `--autostart` to start it at login, `--uninstall` to remove it). It installs just for you, no root needed.
+右键点击系统托盘中的 Nock 图标，选择「选项」。也可以展开刘海，点击主面板标签最右侧的齿轮。**设置修改后立即生效并保存。** 托盘菜单另有「显示／隐藏刘海」和「退出 Nock」。
 
-**Needs** an X11 session (or Wayland through XWayland, which is how most desktops run it) and the DejaVu Sans font (`fonts-dejavu-core`). Nock uses these tools when they are installed and quietly hides the matching item when they are not:
+<p align="center"><img src="docs/options-panel.png" width="682" alt="Nock 原生选项面板，左侧为六个分类，右侧为显示选项"></p>
 
-| Feature | Tool |
-|---|---|
-| Wi-Fi dropdown | `nmcli` (NetworkManager) |
-| Bluetooth dropdown | `bluetoothctl` (BlueZ) |
-| Volume | `wpctl` (PipeWire) or `pactl` (PulseAudio) |
-| Brightness | `brightnessctl` |
-| Focused app name in the bar, auto-paste from Clipboard | `xdotool` |
-| Cover art from the web | `curl` |
-| Screenshot tile | `gnome-screenshot`, `spectacle`, `flameshot` or `scrot` |
-
-Now playing works with any MPRIS player (Spotify, browsers, VLC, mpv). Settings and data live in `~/.local/share/Nock`.
-
-**Not in the Linux preview yet:** game sound effects, the smart pill alerts (low battery, mic on, copied-link hints, meeting countdowns), reminders, the tray menu and the buddy and scenes. Idle cost is low but not zero like on Windows: the clipboard, the player and the bar are checked once every one to ten seconds, because X11 has no cheap change events for them. The notch needs X11 window hints, so on a pure Wayland session without XWayland it will not start.
-
-**Build from source:**
-
-```
-sudo apt install build-essential fonts-dejavu-core
-cargo build --release
-packaging/linux/package.sh        # optional: builds the .deb and the tarball
-```
-
-## Tip: auto-hide the Windows taskbar
-
-Nock works best with the Windows taskbar set to hide itself. The bar and notch then take over the top of the screen, the taskbar slides up only when you move the pointer to the bottom edge, and the whole screen feels like one clean desktop.
-
-Settings → Personalization → Taskbar → Taskbar behaviors → **Automatically hide the taskbar** (on Windows 10: right-click the taskbar → Taskbar settings → *Automatically hide the taskbar in desktop mode*).
-
-## Using it
-
-| Action | What happens |
+| 分类 | 可以设置的内容 |
 | --- | --- |
-| Click the pill | Opens the panel |
-| Move the mouse away | Panel closes after a short delay |
-| Pin icon (top-left of panel) / `Ctrl+Alt+N` | Keeps it open until you collapse it |
-| Chevron (top-right) | Collapses it |
-| `Ctrl+Alt+T` | **Quick add**: opens the notch straight into the to-do box. Enter saves, Esc cancels, and it closes again |
-| Mouse wheel over the pill | Scroll down opens it |
-| Mouse wheel up over the idle pill | Cycles time only, date, tasks left, focus today (when *Scroll up over the notch cycles* is on) |
-| Mouse wheel over the tab row | Switches pages |
-| `Ctrl+Backspace` in a text box | Deletes a whole word (to-do box, app search, clipboard search) |
-| Drag a file onto the notch | Opens the **Shelf** tab and keeps the file there; drag it back out into any program |
-| `Ctrl+Alt+H` / tray → *Hide notch* | Tucks the notch away completely; press again (or `Ctrl+Alt+N`, or click the tray icon) to bring it back |
-| Tray icon | All the settings below |
+| 显示 | 自动隐藏、全屏应用中隐藏、窗口遮挡时淡出、鼠标移出时收起面板，以及选择显示器 |
+| 标签页 | 勾选要显示的标签，顶部即时预览。至少保留一个标签 |
+| 顶部栏与时钟 | 顶部栏、CPU 和内存读数、预留空间、时钟样式、24 小时制、刘海速览和状态点 |
+| 提醒与专注 | 智能提示、提示音、自动休息、喝水和远眺提醒 |
+| 桌面伙伴 | 伙伴角色、偶尔探头、自动播放小剧场，也可手动播放指定场景 |
+| 应用与系统 | 开机启动、开始菜单与搜索、编辑或重新加载固定应用、查看上游版本 |
 
-The pill itself reacts: it squishes when you click it, does a quick squash-and-stretch when the pointer arrives, the active tab's highlight slides between tabs, hover highlights fade in and out, animation is paced to your screen's refresh rate, glows with the music (following the real output level), gives a heartbeat flash when you copy a link, and bursts into confetti when the focus timer ends.
+选项窗口底部的「打开设置文件夹」可直接打开数据目录。还可以用 `Tab` 移动焦点，`Enter` 或空格操作当前选项，`Esc` 关闭窗口。
 
-### Pages (tab row at the top)
+## 基本操作
 
-- **Media**: artwork, title, artist, source app, seekable progress bar, previous / play-pause / next. Reads Windows' own media session, so it works with Spotify, YouTube and other browser media, VLC, Apple Music and so on. While music plays, the collapsed pill shows the artwork, track and equaliser bars. Press previous or next and the old track stays up with a spinner and "Loading next track" until the player has the new one, instead of flashing "Nothing playing".
-- **Controls**: shortcuts to **Screenshot** (Snipping Tool) and the Windows Settings pages people look for: **Display**, **Sound**, **Network**, **Power & battery** and **All settings**. (Wi-Fi, Bluetooth, volume and brightness are in the top bar.)
-- **Today**: three cards.
-  - *Focus timer*: 5 / 15 / 25 / 50 minute presets, or the pencil to type any number of minutes. Hover a to-do and click its ▶ to start a session on that task (the timer shows the task's name). A line under the timer shows today's focus minutes and tasks done. With *Auto break after focus* on (tray), a 5 minute break follows each session, then focus again. When a timer finishes you get three beeps, confetti, and the pill pulses "Time's up" for 30 s (or until you click it); the Quidditch scene celebrates if scenes are on.
-  - *To-do*: a 5-item list, saved to disk.
-  - *Calendar*: the current month.
-- **Stats**: CPU and memory bars that glide to each new value (with a CPU history), battery with charging state, and uptime. It samples once a second, only while this tab is open.
-- **Clipboard**: the last 20 things you copied. Click one to paste it into the app you were using. **Star** an item to pin it: pinned items stay at the top, survive "Clear" and restarts, and work as saved snippets. **Search** filters the list as you type (Enter keeps the filter, Esc clears it). Recent history lives in memory only, and copies from password managers are skipped; only the items you pin are written to disk.
-- **Shelf**: a place to park files. Drag any file or folder onto the notch (it opens by itself) and drop it; it stays on the shelf, even after a restart. Click a tile to open it, drag it out into any program (mail, chat, a folder) to copy or move it there, and use the small **×** to remove it, or **Clear all**. Up to 12 items. Nothing is copied: the shelf only remembers where the files are.
-- **Apps**: pinned launcher tiles with the real app icons. Click **+ Add app** to pick from every installed app (Start menu apps, Store apps, game launchers) with a search box; click an app to pin it, and use the small **×** on a tile to unpin. The list refreshes each time you open the picker, and has a refresh button. Up to 12 tiles.
-- **Games**: pick one on the arcade screen; all are mouse only and each keeps a best score.
-  - *Super Flight*: click to flap through the pipes.
-  - *Brick Breaker*: move the mouse to steer the paddle, click to launch; power-ups, levels and combos.
-  - *Slicer*: swipe the mouse fast through flying fruit, avoid the bombs.
-  - *Viking Run*: click to jump, click again in the air to double jump, hold to jump higher.
-- **Power**: Lock, Sleep, Restart and Shut down. Restart and Shut down ask for a second click within a few seconds.
+| 操作 | 效果 |
+| --- | --- |
+| 点击刘海，或把鼠标停在刘海上向下滚动 | 展开面板 |
+| 左上角图钉 | 固定面板 |
+| 标签行最右侧齿轮旁的箭头 | 收起面板 |
+| `Ctrl+Alt+N` 或单击托盘图标 | 切换面板的打开状态 |
+| `Ctrl+Alt+H` | 显示或隐藏刘海 |
+| `Ctrl+Alt+T` | 快速添加待办。`Enter` 保存，`Esc` 取消 |
+| 在标签行滚动 | 切换标签 |
+| 在折叠的刘海上向上滚动 | 启用相应选项后，可切换时间、日期、剩余待办和今日专注 |
+| 文本输入框中的 `Ctrl+Backspace` | 删除一个词，中文输入法候选窗口会跟随输入光标 |
 
-## Top bar
+折叠刘海上的小开关用于快速切换「自动隐藏」。开启后，将鼠标移到屏幕顶部中间即可唤出刘海。「鼠标移出时收起面板」控制的是已展开的面板，在「选项 → 显示」中可独立调整。
 
-A thin translucent bar runs along the top of the screen and the notch hangs from its middle. Left: the app you are in. Right: Wi-Fi, Bluetooth, volume, brightness, battery and the date and time. Clicking an icon opens a small dropdown right under it:
+如果想给应用留出更多屏幕空间，也可以在 Windows「设置 → 个性化 → 任务栏」中开启任务栏自动隐藏。
 
-- **Wi-Fi**: on/off switch, nearby networks with signal strength (the connected one marked). Click a saved network to join it, click the connected one to disconnect. A new password-protected network asks for its password right in the dropdown (paste works); an open network joins directly. Enterprise networks open Windows' own Wi-Fi settings.
-- **Bluetooth**: on/off switch, paired devices (connected ones marked). Click a device to connect or disconnect it. Pairing new devices is done in Windows' Bluetooth settings (linked).
-- **Sound**: volume slider and mute. It controls whichever output device is the default right now (speakers, Bluetooth, monitor).
-- **Display**: brightness slider (laptop panels; always shown).
-- **Battery**: percentage, charging state, time left, battery saver, link to battery settings.
-- **Date and time**: month calendar with today highlighted.
+## 主面板功能
 
-**Connecting feedback:** while a Wi-Fi or Bluetooth connection is in progress the bar icon pulses and the row shows a spinner. When it finishes a small note says "Connected to …" or "Couldn't connect …".
+待办、状态、剪贴板、暂存区和应用使用同样的面板尺寸，切换时高度一致。
 
-**Hover tooltips:** resting the pointer on the Wi-Fi or Bluetooth icon shows what is connected (network name and signal; connected Bluetooth devices) without clicking.
+### 媒体
 
-**Clock style** (tray → *Clock style*): digital (default), analog, binary, or "hours until Friday". **24-hour clock** (tray → *24-hour clock*, or `clock_24h=1`) shows 13:05 instead of 1:05 PM on the bar, the pill and the clock pop-up.
+显示封面、歌名、作者和播放器，支持上一首、播放或暂停、下一首。播放器通过 Windows 媒体会话提供进度控制时，可以点击或拖动进度条。切歌过程中保留上一首的封面并显示加载状态，直到新曲目信息到达。
 
-**CPU and memory** (tray → *CPU and memory on the bar*): a small `CPU 12%  RAM 63%` read-out, off by default.
+- **播放器音量**来自受支持的播放器接口，包含音量和静音状态。foobar2000 可安装配套的 `foo_nock_volume.fb2k-component`，并在高级选项中打开 Windows 系统媒体集成。MPC-HC 会尝试使用自身的音量控件。
+- **Windows 混音器音量**适用于能匹配到音频会话的应用。它调整 Windows 为该应用设定的音量，网页或播放器的内部滑块可能显示不同的值。
+- **Chrome 网页音量**可以通过配套扩展同步。将 `Install-Chrome-Volume.cmd`、`Install-Chrome-Volume.ps1` 和 `Nock.exe` 放在同一目录，运行 `Install-Chrome-Volume.cmd`。然后在 `chrome://extensions` 开启开发者模式，选择「加载已解压的扩展程序」，指向便携包的 `Chrome-Volume` 目录或源码中的 `plugins/chrome-volume`。在需要同步的站点打开扩展，点击「启用此网站」。它使用 Chrome Native Messaging，支持情况取决于网页播放器和站点授权。foobar2000 与 Chrome 的同步都无需开启 HTTP 服务。
 
-A dropdown closes when the pointer leaves it, when you click into another window, or when you click its icon again. The bar follows the Windows light/dark setting; the notch itself always stays black. It reserves its space like the taskbar does, so maximised windows start below it. Tray → *Top bar* turns it off (the old notch-only behaviour returns); `top_bar` in `config.ini` does the same.
+播放器是否可检测、能否拖动进度或调整内部音量，取决于播放器暴露的控制能力。
 
-### Reminders
+### 控制、今日与待办
 
-Both are off by default and set from the tray menu. When one fires, your buddy says it and, if the notch is closed, the pill pulses a message.
+- **控制**提供截图、显示、声音、网络、电源与电池，以及 Windows 设置入口。
+- **今日**显示专注计时和月历。专注有 5、15、25、50 分钟预设，也可以自行输入时长。开启「专注结束后自动休息 5 分钟」后，计时结束会进入休息。
+- **待办**为单独标签，最多保留 5 项。点击未完成任务旁的播放图标可开始针对该任务的专注计时。删除正在专注的任务会清除关联名称，计时仍可继续。
 
-- **Water reminder**: every 30, 45, 60 or 90 minutes.
-- **Look-away reminder**: every 20, 30 or 45 minutes ("look at something far away for 20 seconds").
+### 状态与剪贴板
 
-## Smart pill
+- **状态**显示 CPU、内存、电源、运行时长和本地固定磁盘空间。点击 CPU 或内存卡片可打开任务管理器。磁盘卡片按两列排列，点击可在资源管理器中打开对应盘符。内容可滚动，右下角「显示卡片」可以单独开关每张卡片，包括电源。
+- **剪贴板**保留最近 20 条文本记录，支持搜索和固定。点击一条记录，将它粘贴回原来的应用。固定内容会跨重启保留，清空历史也会保留固定内容。普通历史仅保存在内存中，标记为敏感的剪贴板内容会被跳过。
 
-The collapsed notch changes with what is going on, all from local rules (no AI, no cloud):
+### 暂存区
 
-- **Battery**: unplugged at 15% or less, the pill turns amber with the time left.
-- **Microphone**: while an app is using the microphone the pill shows *Mic on* and for how long. Click the mic icon to mute or unmute the default microphone (it turns red). This is Windows' own mute, so it works for any call app.
-- **Copied**: a link, file path, `#hex` colour or short numeric code you copy shows a hint for a few seconds. Click the pill during a link or path hint to open it (a path opens Explorer with the file selected).
-- **Breaks**: after 90 minutes of keyboard and mouse use without a 5 minute gap, it suggests a break.
-- **Meetings**: put a read-only calendar link in `calendar_url=` in `config.ini` (Google Calendar: Settings → your calendar → *Secret address in iCal format*; Outlook: a published calendar). Five minutes before a meeting the pill shows its name and a countdown; click it to open the Zoom, Meet, Teams or Webex link in the event. Daily and weekly repeats work; monthly rules and `COUNT` do not. **This is the one thing that uses the network in the background**: with a link set, Nock fetches it at start and about once an hour. Leave it empty and Nock never does.
+- 将文件或目录拖入暂存区，或通过「添加文件」多选添加。可以切换图标和列表，使用鼠标滚轮或拖动滚动条。
+- 搜索支持文件名、拼音全拼和首拼，例如用 `xiangmuziliao` 或 `xmzl` 搜索「项目资料」。
+- 支持框选、`Ctrl` 点击多选和 `Shift` 范围选择。`Ctrl+A` 全选、`Ctrl+C` 复制所选文件、`Ctrl+V` 添加剪贴板中的文件、`Delete` 移除暂存项、`Enter` 打开，浏览目录时用 `Backspace` 返回上级。
+- 左下角可以切换单击或双击打开。目录可在暂存区内浏览，也可交给资源管理器打开。
+- 暂存区保存原文件路径。「移除」和「清空」只移除暂存记录。把文件拖出暂存区时，由接收方决定复制或移动。
 
-The important ones (meetings, low battery, break) glow in a strong colour and stay up for a minute or more (a meeting stays until it starts or you click it, and shows again in its last minute), because a small pill is easy to miss when you are focused. Tray → *Chime for meeting, battery and break hints* (`smart_sound=1`, off by default) adds a short sound. Tray → *Smart hints* (`smart=0` in `config.ini`) turns all of these off.
+### 应用、游戏与电源
 
-## Idle notch
+- **应用**可从 Windows 应用列表固定图标，也可以拖入 `.exe` 或快捷方式。支持大小图标切换、滚动，以及右侧的添加入口。
+- 点击「添加快捷键」，输入组合键和可选名称。保存只添加图标，点击图标时才发送组合键。
+- **游戏**支持超级飞行、打砖块、水果切切和维京跑酷。四个游戏使用鼠标操作并保存最高分。
+- **电源**可锁屏、睡眠、重启和关机。重启和关机会要求再次点击确认。
 
-When the collapsed notch shows only the clock, it can show a little more. Everything here is optional and costs nothing while idle: each piece is drawn only when its data changes, and nothing polls. The usual hints (low battery, mic, copied, break, meetings, "Time's up", music) always take over the notch.
+## 顶部栏
 
-- **Idle glance** (tray → *Idle glance*, `idle_glance`): one extra next to the clock, after a thin separator. `0` off (default), `1` tasks left (an unfinished-to-do count such as "3 left", hidden when the list is empty), `2` focus minutes today, `3` CPU and RAM (uses the same 3 s sampling as the bar read-out, only while selected), `4` next meeting, such as "Standup 10:30", dimmer than the others. The next meeting shows only meetings starting within `idle_meeting_hours` (1 to 12, default 3), reads the same calendar link as the meeting hints (so it needs `calendar_url` and Smart hints on) and never fetches more often than they do.
-- **Focus progress line** (tray → *Show focus progress on the notch*, `idle_focus_bar`, on by default): a 2 px line along the bottom of the notch while a focus session runs, in blue (teal during an auto break).
-- **Workday progress line** (tray → *Workday progress line on the notch*, `day_line`, off by default): a thin grey line showing how much of your workday has passed, between `day_start` and `day_end` (hours, defaults 9 and 18). It is hidden outside those hours and while a focus session runs, and updates with the clock's once-a-minute redraw.
-- **Scroll up to cycle** (tray → *Scroll up over the notch cycles time, date, tasks*, `idle_cycle`, off by default): scrolling up over the idle notch steps through time only, date, tasks left and focus today, with four small page dots for two seconds. Scrolling down still opens the panel.
-- **State dot** (tray → *State dot on the notch*, `state_dot`, off by default): a small glyph at the left of the idle and timer notch whose shape, not just colour, tells the state: a steady blue dot when idle, a ring when the microphone is in use (red when muted), an amber square with a tick when the battery is low, and a progress arc while a focus session runs. It reads the state Nock already tracks and adds no probes. It is not drawn on the music pill, where the artwork sits.
-- **Buddy peeks** (tray → *Buddy peeks over the notch now and then*, `peek`, off by default): every three to eight minutes the robot or kitty buddy rises over the bottom edge of the closed notch for about a second and a half, then slips away. It is scheduled with one long one-shot timer, only runs while the notch is visible, closed and showing the clock or a timer, never during a scene or in a full-screen app, and does nothing for the pixel buddies.
+左侧显示当前应用，右侧显示 Wi-Fi、蓝牙、音量、亮度、电池和日期时间。点击图标打开对应的下拉面板。
 
-The notch resizes with its usual squash-and-stretch when an extra appears or goes away.
+- **Wi-Fi**支持查看附近网络、连接或断开网络。需要密码时可在面板内输入，企业网络使用 Windows 网络设置。
+- **蓝牙**支持连接和断开已经配对的设备，也提供 Windows 蓝牙设置入口。
+- **音量**控制当前默认输出设备的主音量和静音。媒体标签里的应用音量是单独的控制。
+- **亮度**由硬件和驱动支持情况决定。**电池**可查看电量、充电状态和剩余时间。点击日期时间可查看月历。
+- Wi-Fi 和蓝牙连接时会显示进度，完成后会提示结果。悬停在图标上可查看当前连接。
 
-## Windows says "Smart App Control blocked an app"
+在「选项 → 顶部栏与时钟」可切换数字、指针、二进制和周五倒计时时钟，也可开启 24 小时制或 CPU、内存读数。顶部栏跟随 Windows 明暗主题，刘海和选项面板使用深色界面。
 
-Nock is not code-signed yet, so Windows 11 machines with **Smart App Control** switched on refuse to run it (the app is safe; Windows only blocks programs from publishers it doesn't know). Machines where it is off, which is most of them, only show the usual SmartScreen note ("Windows protected your PC"): click **More info → Run anyway**. If Smart App Control is on, you can turn it off in Windows Security → App & browser control → Smart App Control settings, or build and run in a different environment. You can read all of the source here before running anything.
+## 智能提示与常驻速览
 
-## Buddy
+- **电量和麦克风**。低电量时显示提示。检测到麦克风正在使用时显示持续时间，点击麦克风图标可切换系统静音。
+- **复制提示**。复制链接、路径、颜色或短数字后会短暂提示。点击链接或路径提示可打开相应内容。
+- **休息提醒**。连续使用一段时间后提醒休息。喝水支持 30、45、60、90 分钟，远眺支持 20、30、45 分钟，可在「选项 → 提醒与专注」开关。
+- **会议提示**。在 `config.ini` 的 `calendar_url` 中填写只读 iCal 地址，可在会议前看到倒计时并打开会议链接。配置后，Nock 会在启动时和约每小时获取日历。支持每日和每周重复，月度规则和 `COUNT` 暂无支持。
+- **常驻速览**可在折叠刘海的时钟旁显示剩余任务、今日专注时长、CPU 和内存，或下一场会议。下一场会议的预告范围由 `idle_meeting_hours` 控制，默认 3 小时。
+- 刘海还可显示专注进度、工作日进度和状态点。工作日进度使用 `day_start` 和 `day_end`，默认 9:00 至 18:00。时钟界面可通过向上滚动切换常用信息。
 
-A tiny original character lives on the top bar, in the free stretch between the notch and the status icons. It naps most of the time and wakes up for short outings, so it costs almost nothing:
+## 桌面伙伴与小剧场
 
-- **Strolls** along the bar every minute or so, then goes back to sleep.
-- **Dances** when music starts playing.
-- **Follows your pointer** when you move it over that part of the bar, and its eyes follow the cursor. Click it to pet it.
-- **Cheers** when the focus timer ends, and says "Connected!" or "Oops" after a Wi-Fi / Bluetooth attempt, "Low battery" when the battery runs low, "Bedtime?" late at night, and your reminders.
+桌面伙伴会在顶部栏散步、随音乐跳舞、跟随指针，并在专注完成、连接设备或电量低时作出反应。点击伙伴可互动。「选项 → 桌面伙伴」可选择机器人、小猫、浪人、快递员、死灵法师或关闭。机器人或小猫也可以偶尔从折叠的刘海里探头。
 
-Pick the character from the tray menu → **Buddy**: Robot (default, a bone-white little robot with a blue status light and equaliser bars on its chest) or Kitty, or Off. It is also the `buddy` setting in `config.ini` (0 = off, 2 cat, 5 robot, 6 ronin, 7 courier, 8 necromancer). The retired blob, bunny and hero (1, 3, 4) now show the robot. The characters are drawn from simple shapes in code, so there are no image files. It hides together with the bar in full screen.
+顶部栏有足够空间时，可以自动播放短场景。间隔由 `scene_min` 控制，默认约 5 分钟，也可在选项面板手动选择并播放。
 
-### Pixel characters
+<details>
+<summary>查看上游演示与小剧场</summary>
 
-Three more characters are drawn as detailed pixel art and **talk** in character as they stroll: **Ronin** (a rain-worn samurai: "Patience.", "One cut."), **Courier** (a neon hoverboard runner: "Delivery's late. Again.") and **Necromancer** ("Death is a pause."). Pick them in the tray menu → **Buddy**. They also star in some of the scenes below.
+<p align="center"><img src="docs/demo.gif" width="760" alt="上游 Nock 的刘海、顶部栏和桌面伙伴演示"></p>
 
-### Scenes
+| 对决 | 夺宝 |
+| --- | --- |
+| ![对决](docs/scenes/showdown.gif) | ![夺宝](docs/scenes/heist.gif) |
+| ![联手](docs/scenes/team-up.gif) | ![黄昏决斗](docs/scenes/duel.gif) |
+| ![复活](docs/scenes/rise.gif) | ![巷战](docs/scenes/alley-fight.gif) |
+| ![周五部署](docs/scenes/friday-deploy.gif) | ![你静音了](docs/scenes/on-mute.gif) |
+| ![电量告急](docs/scenes/low-battery.gif) | ![板球六分球](docs/scenes/cricket-six.gif) |
 
-The first scene plays a minute or two after Nock starts, then one every few minutes (about every 5 by default; set `scene_min=` in `config.ini`), when there is room on the bar: the characters act out a short scripted story and then walk off while your buddy comes back. Each one is a random pick that never repeats the last, and only scenes that fit the free space are chosen. Play one right away from the tray menu → **Scenes**, or turn the automatic ones off there (`scenes=0` in `config.ini`). Nothing runs between scenes.
+</details>
 
-<table>
-<tr>
-<td align="center"><img src="docs/scenes/showdown.gif" width="380" alt="Showdown"><br><sub>Showdown</sub></td>
-<td align="center"><img src="docs/scenes/heist.gif" width="380" alt="Heist"><br><sub>Heist</sub></td>
-</tr>
-<tr>
-<td align="center"><img src="docs/scenes/team-up.gif" width="380" alt="Team-up"><br><sub>Team-up</sub></td>
-<td align="center"><img src="docs/scenes/duel.gif" width="380" alt="Duel at dusk"><br><sub>Duel at dusk</sub></td>
-</tr>
-<tr>
-<td align="center"><img src="docs/scenes/rise.gif" width="380" alt="Rise"><br><sub>Rise</sub></td>
-<td align="center"><img src="docs/scenes/alley-fight.gif" width="380" alt="Alley fight"><br><sub>Alley fight</sub></td>
-</tr>
-<tr>
-<td align="center"><img src="docs/scenes/friday-deploy.gif" width="380" alt="Friday deploy"><br><sub>Friday deploy</sub></td>
-<td align="center"><img src="docs/scenes/on-mute.gif" width="380" alt="You're on mute"><br><sub>You're on mute</sub></td>
-</tr>
-<tr>
-<td align="center"><img src="docs/scenes/low-battery.gif" width="380" alt="Low battery"><br><sub>Low battery</sub></td>
-<td align="center"><img src="docs/scenes/cricket-six.gif" width="380" alt="Cricket six"><br><sub>Cricket six</sub></td>
-</tr>
-</table>
+上游也提供 [演示视频](https://youtu.be/rGcVKVOOf6A) 和 [Product Hunt 页面](https://www.producthunt.com/products/nock-2)。魔法学校场景及街机里的部分形象为非官方同人创作，相关名称与商标归各自权利人所有。
 
-*(The clips are rendered from the scene code, a few at real speed, on a mock bar; the real thing plays on your actual top bar.)*
+## 设置与数据文件
 
-- **Original characters**: *Showdown* (Cinder the ember knight vs Krag the obsidian brute), *Heist* (Veil the shadow thief vs Sparkplug the young inventor), *Team-up*, *Duel at dusk* (Ronin vs Courier), *Rise* (Necromancer vs Ronin) and *Alley fight*.
-- **Everyday jokes**, with their own everyday cast (a hoodie-wearing developer, a manager, support and intern colleagues, a very angry bug, cricketers and a fan): *Friday deploy* (the dev ships anyway, the bug shows up), *You're on mute* (the manager presents to nobody), *Low battery* ("1%... I can make it") and *Cricket six* (the bowler bowls, the batter hits it out of the bar).
-- **Wizard-school fan art**: *Harry vs Voldemort*, *Owl post*, *Harry and friends vs Voldemort*, *Quidditch* and *Dementor*.
+Windows 数据目录为 `%APPDATA%\Nock\`。可以在选项面板底部打开该目录。
 
-### Fan art and images
+| 文件 | 内容 |
+| --- | --- |
+| `config.ini` | 显示、专注、提醒、时钟、标签页及状态卡片等配置 |
+| `apps.txt` | 固定应用。每行格式为 `名称\|目标\|可选参数`，目标可为程序、目录、网址、`ms-settings:` 链接或 `hotkey:` 组合键 |
+| `todos.txt` | 待办事项 |
+| `pinned_clips.txt` | 已固定的剪贴板文本 |
+| `shelf.txt` | 暂存区的文件和目录路径 |
+| `focus_today.txt` | 当日专注时长和完成任务数 |
+| `games_best.txt` | 游戏最高分 |
+| `visibility.log`、`brightness.log`、`scene.log` | 面板隐藏、亮度或小剧场的诊断信息 |
 
-The wizard-school scenes and the Thor, caped-flyer and other characters in the arcade are **unofficial fan art** drawn from simple shapes, not affiliated with or endorsed by their owners; all names and trademarks belong to their respective rights holders. If you hold rights to anything in this repository and would like it changed or removed, please [open an issue](../../issues).
+配置文件还包含 `hover_expand`（悬停展开）、`eq_animation`（均衡器动画）、`calendar_url`、`idle_meeting_hours`、`day_start`、`day_end` 等进阶选项。手动编辑 `apps.txt` 后，可在「选项 → 应用与系统」中点「重新加载固定的应用」。
 
-## Icon
+## Linux 预览
 
-The exe carries its own icon and file details (`assets/notch.ico`, embedded by `build.rs`), so Explorer, the taskbar and the Start menu show Nock instead of the generic Windows icon. The tray icon is `assets/icon.png`, compiled into the exe.
+Linux 预览沿用上游实现。本页的原生选项面板、Windows 输入法定位及播放器原生音量集成适用于 Windows。
 
-## Files and settings
+Linux 需要 X11 或 XWayland，以及 DejaVu Sans 字体（Debian / Ubuntu 的 `fonts-dejavu-core`）。可在 [上游 Releases](https://github.com/Akhilesh-Varute/Nock/releases/latest) 下载 `nock_<版本>_amd64.deb`，运行 `sudo apt install ./nock_<版本>_amd64.deb`。也可解压 `nock-<版本>-x86_64-linux.tar.gz` 后运行 `./install.sh`，附加 `--autostart` 可开启登录启动，`--uninstall` 可卸载。
 
-Everything is in `%APPDATA%\Nock\` (tray → *Open settings folder*). Most settings are in the tray menu; `config.ini` holds them too:
+| 功能 | 所需工具 |
+| --- | --- |
+| Wi-Fi 下拉菜单 | NetworkManager 的 `nmcli` |
+| 蓝牙下拉菜单 | BlueZ 的 `bluetoothctl` |
+| 音量 | PipeWire 的 `wpctl` 或 PulseAudio 的 `pactl` |
+| 亮度 | `brightnessctl` |
+| 活动应用名称、剪贴板自动粘贴 | `xdotool` |
+| 获取网络封面 | `curl` |
+| 截图 | `gnome-screenshot`、`spectacle`、`flameshot` 或 `scrot` |
 
-- `config.ini`: `hover_expand` (open on hover instead of click), `eq_animation` (animate the equaliser bars), `clock_24h`, `reserve_space` (keep a thin strip at the top so maximised windows sit below the notch), `top_bar`, `buddy`, `scenes`, `scene_min`, `stats` (CPU/RAM on the bar), `clock_style` (0 digital, 1 analog, 2 binary, 3 until Friday), `water_min` and `eye_min` (minutes between reminders, 0 = off), `auto_break`, `start_menu` (the Start menu shortcut), `fs_hide` (hide while a full-screen app or game is in front; also in the tray as *Hide in full-screen apps*), `auto_hide` (stay hidden until the pointer touches the top-centre edge; tray: *Auto-hide*), `smart_hide` (fade out while a window covers the notch; tray: *Fade out when a window covers it*), `smart` (the hints above), `calendar_url` (your calendar link, empty = off), and `auto_close` (close the open panel when the pointer leaves it or another window comes to the front; tray: *Close the panel when the pointer leaves*).
-- Idle notch keys in `config.ini`: `idle_glance` (0 off, 1 tasks left, 2 focus today, 3 CPU and RAM, 4 next meeting), `idle_focus_bar`, `idle_meeting_hours`, `day_line`, `day_start`, `day_end` and `idle_cycle`, `state_dot` and `peek` (see [Idle notch](#idle-notch)).
-- `apps.txt`: pinned launcher entries, one per line: `Name|target|optional arguments`. The Apps tab edits it for you (+ and ×), but you can edit it by hand too: the target can be an exe, folder, URL or `ms-settings:` link. After editing, use tray → *Reload pinned apps*.
-- `todos.txt`: the to-do list.
-- `pinned_clips.txt`: the clipboard items you starred.
-- `shelf.txt`: the files on the Shelf tab, one full path per line.
-- `focus_today.txt`: today's focus minutes and finished tasks (resets each day).
-- `games_best.txt`: best scores of the four games.
-- `brightness.log` and `scene.log`: only written if a brightness change or a scene fails to start, with the reason.
-- `visibility.log` also notes when the panel closed because another window came to the front.
-- `visibility.log`: written when Nock hides itself because it thinks a full-screen window is in front (class, size and style of that window), so "it hides for no reason" can be diagnosed.
+媒体信息通过 MPRIS 获取。数据位于 `~/.local/share/Nock`。纯 Wayland 会话需要启用 XWayland。该预览暂缺托盘菜单、智能提示、桌面伙伴、小剧场和部分提醒，并会定期刷新剪贴板、播放器与顶部栏。
 
-## Why it is light
+从源码构建可运行以下命令。
 
-**What that means in numbers** (measured with Task Manager-style counters on a Windows 11 laptop, notch collapsed, nothing playing, build 0.8.x):
+```sh
+sudo apt install build-essential fonts-dejavu-core
+cargo build --release --locked
+# 可选：构建 .deb 和 tar.gz 包
+packaging/linux/package.sh
+```
 
-| | Nock |
-|---|---|
-| CPU while idle | **0.0%** (readings between 0.00% and 0.3% over 20 s) |
-| Memory (private) | about **32 MB** (about 60 MB working set, which also counts shared Windows DLLs) |
-| Threads / handles | 21 / about 600 |
-| Download | **about 1 MB** exe |
+## 实现与兼容性
 
-It is a native Rust program with no web view and no background polling, so it avoids the browser engine (typically a few hundred MB) that Electron-style widgets carry. It is not a benchmark against any specific app, and numbers go up briefly while you use it: the panel redraws as you hover, an animated scene or game uses a little CPU while it plays, and Stats samples once a second while that tab is open. You can check your own numbers in Task Manager → Details → `nock.exe`.
+- Windows 的媒体会话、剪贴板变化、全局快捷键和前台窗口变化由系统事件驱动。动画、状态采样和提醒仅在需要时启动相应计时器。
+- Windows 界面由 Direct2D 绘制为带透明度的原生窗口，封面按曲目解码。上游曾记录 Windows 11 下折叠空闲时的私有内存约 32 MB，这个数字来自 0.8.x 历史版本。
+- Wi-Fi、蓝牙和亮度依赖 Windows API 与硬件支持。系统没有提供控制接口时，可使用相应的 Windows 设置。
+- 录屏软件在捕获整个屏幕时可能会录入刘海和顶部栏。系统启用休眠时，「睡眠」结果由 Windows 电源配置决定。
 
-- **Zero work while idle.** The process blocks in `GetMessage()`. There is no polling loop anywhere.
-- Timers exist only while needed: a ~60 fps animation timer only during expand/collapse and the small pill reactions; a 20 fps timer only for the equaliser bars and glow while music plays and the pill is collapsed; a 1 Hz timer only while the Stats tab is open, a focus timer runs, or the panel is open on a playing track; a 60 fps timer only while a game is being played; and a 3 s timer only if you turned on the CPU/RAM read-out. Reminders and the clock use single long timers. A 2 s one-shot exists only after you scroll the idle notch with scroll-up cycling on, a single long one-shot arms the next buddy peek only when peeks are on, and the 3 s sampling also runs while the CPU and RAM idle glance is selected.
-- Now-playing, clipboard changes, foreground-window changes and hotkeys are all event driven (WinRT events, `WM_CLIPBOARDUPDATE`, `SetWinEventHook`).
-- The bar and notch hide while a game or full-screen video/browser is active. During a full-screen video or browser (not games) you can bring them back by resting the pointer on the top edge near the middle of the screen; they slide away again once you move down. While that is active the app watches the pointer position with a tiny system hook that exists only during full screen.
-- Drawing is Direct2D into a small bitmap, only the size of the current pill/panel, pushed to a per-pixel-alpha layered window. Artwork is decoded once per track.
-- One long-lived background thread (the media session) plus short-lived ones for Wi-Fi, Bluetooth and app-list lookups that exit when done. Release profile uses LTO, one codegen unit and `panic=abort`.
+## 反馈与许可
 
-## Known limits
+欢迎在 [Nock_CN Issues](https://github.com/springsunx/Nock_CN/issues) 报告汉化版问题或提出建议。贡献流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，起步任务见 [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md)，项目历史见 [CHANGELOG.md](CHANGELOG.md)。
 
-- Multi-display: pick the display from the tray menu (Show on display).
-- Nock's windows have no title and are tool windows, so window pickers (OBS, screen recorders, Alt-Tab) should not list them. They still appear in full-screen / display captures, because they are drawn on the desktop.
-- Media controls only do what the playing app allows through Windows. Apple Music for Windows, for example, does not let other programs seek, so its progress bar is display-only, and its Previous button is greyed out whenever the app reports it as unavailable.
-- Wi-Fi and Bluetooth buttons in the top bar toggle the radio through the Windows Radios API. If Windows exposes no such radio (or denies access) the button opens the matching Settings page instead.
-- Brightness on laptop panels is set through the display driver directly (instant, follows the slider as you drag). If the driver does not offer that, it falls back to a slower WMI call through PowerShell.
-- The volume slider follows the Windows default output device. Apps routed to a different device under Settings → Sound → Volume mixer aren't affected.
-- *Sleep* uses the standard suspend call; if hibernation is enabled on your PC Windows may hibernate instead.
-- The calendar shows the month only (no events). There is no weather or notification peek.
-- The games are mouse only, because the notch never takes keyboard focus from your other apps. The to-do, search and timer boxes take typed characters only (no IME composition).
-- Game sounds are simple system beeps.
-- The installer and exe are not code-signed (see the SmartScreen note above).
-
-## Contributing
-
-Issues and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Looking for something to work on? See [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md). Version history is in [CHANGELOG.md](CHANGELOG.md).
-
-## License
-
-[MIT](LICENSE)
+本项目采用 [MIT 许可证](LICENSE)。
