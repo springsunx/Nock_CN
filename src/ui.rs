@@ -411,23 +411,38 @@ pub fn squash(jiggle: f32) -> (f32, f32) {
     (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)
 }
 
-const TAB_LABELS: [&str; 9] = ["媒体", "控制", "今日", "状态", "剪贴板", "暂存区", "应用", "游戏", "电源"];
+pub fn tab_label(page: Page) -> &'static str {
+    match page {
+        Page::Media => "媒体",
+        Page::Controls => "控制",
+        Page::Today => "今日",
+        Page::Todo => "待办",
+        Page::Stats => "状态",
+        Page::Clipboard => "剪贴板",
+        Page::Shelf => "暂存区",
+        Page::Apps => "应用",
+        Page::Game => "游戏",
+        Page::Power => "电源",
+    }
+}
 
-/// Where each tab sits in the top row, in the same order as `PAGES`.
-pub fn tab_rects() -> Vec<Rect> {
+/// Visible tabs and their hit rectangles, in display order.
+pub fn tab_rects(hidden_tabs: u16) -> Vec<(Page, Rect)> {
     // Each tab uses full-width Chinese characters with 8 px of padding on either side.
-    let widths: Vec<f32> = TAB_LABELS.iter().map(|l| l.chars().count() as f32 * 12.0 + 16.0).collect();
-    let total: f32 = widths.iter().sum();
+    let widths: Vec<_> = PAGES.into_iter().filter(|p| p.visible(hidden_tabs))
+        .map(|p| (p, tab_label(p).chars().count() as f32 * 12.0 + 16.0)).collect();
+    let total: f32 = widths.iter().map(|(_, w)| w).sum();
     let (left, right) = (46.0, EXP_W - 46.0);
-    let gap = ((right - left - total) / (TAB_LABELS.len() as f32 - 1.0)).clamp(2.0, 12.0);
-    let used = total + gap * (TAB_LABELS.len() as f32 - 1.0);
+    let gaps = widths.len().saturating_sub(1) as f32;
+    let gap = ((right - left - total) / gaps.max(1.0)).clamp(2.0, 12.0);
+    let used = total + gap * gaps;
     let mut x = left + (right - left - used) / 2.0;
     widths
-        .iter()
-        .map(|w| {
-            let r = Rect::new(x, 8.0, *w, 28.0);
+        .into_iter()
+        .map(|(p, w)| {
+            let r = Rect::new(x, 8.0, w, 28.0);
             x += w + gap;
-            r
+            (p, r)
         })
         .collect()
 }
@@ -448,20 +463,25 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 
     // the active-tab highlight slides from tab to tab; each label takes the accent
     // colour in proportion to how much of the highlight is behind it
-    let rects = tab_rects();
+    let rects = tab_rects(a.cfg.hidden_tabs);
     let pill = Rect::new(a.tab_x, 8.0, a.tab_w, 28.0);
-    g.fill_rrect(pill, 14.0, a.accent.fade(0.20 * ca));
-    for (i, p) in PAGES.iter().enumerate() {
-        let r = rects[i];
-        let act = Act::Tab(*p);
+    if a.page.visible(a.cfg.hidden_tabs) {
+        g.fill_rrect(pill, 14.0, a.accent.fade(0.20 * ca));
+    }
+    for (p, r) in rects {
+        let act = Act::Tab(p);
         hits.push(Hit { r, act });
         let k = hot_k(a, act);
-        if a.page != *p {
+        if a.page != p {
             g.fill_rrect(r, 14.0, Color::white(0.07 * k * ca));
         }
-        let covered = ((pill.x + pill.w).min(r.x + r.w) - pill.x.max(r.x)).max(0.0) / r.w;
+        let covered = if a.page.visible(a.cfg.hidden_tabs) {
+            ((pill.x + pill.w).min(r.x + r.w) - pill.x.max(r.x)).max(0.0) / r.w
+        } else {
+            0.0
+        };
         let col = mix(mix(T3, T2, k), a.accent, covered);
-        g.text(TAB_LABELS[i], r, &f.small, col.fade(ca), Align::Center);
+        g.text(tab_label(p), r, &f.small, col.fade(ca), Align::Center);
     }
 
     // the page itself, moved below the tab row; its hit boxes move with it
@@ -472,7 +492,8 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         Page::Clipboard => page_clipboard(a, ca, hits),
         Page::Apps => page_apps(a, ca, hits),
         Page::Shelf => page_shelf(a, ca, hits),
-        Page::Tasks => page_tasks(a, ca, hits),
+        Page::Today => page_today(a, ca, hits),
+        Page::Todo => page_todo(a, ca, hits),
         Page::Stats => page_stats(a, ca),
         Page::Power => page_power(a, ca, hits),
         Page::Game => {
@@ -1103,12 +1124,12 @@ fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 
 // ----------------------------------------------------------------- tasks ----
 
-fn page_tasks(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+fn page_today(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
 
     // ---- cards
-    for (r, c) in [(Rect::new(14.0, 2.0, 208.0, 198.0), C_FOC), (Rect::new(230.0, 2.0, 190.0, 198.0), C_BAT), (Rect::new(428.0, 2.0, 158.0, 198.0), C_UP)] {
+    for (r, c) in [(Rect::new(14.0, 2.0, 276.0, 198.0), C_FOC), (Rect::new(302.0, 2.0, 284.0, 198.0), C_UP)] {
         g.fill_rrect(r, 20.0, Color::white(0.05 * ca));
         g.fill_rrect(r, 20.0, c.fade(0.07 * ca));
     }
@@ -1116,59 +1137,52 @@ fn page_tasks(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     // ---- focus timer
     let title = if a.break_mode {
         "休息".to_string()
-    } else if let Some(t) = &a.timer_task {
+    } else if let Some(t) = a.timer_task() {
         let short: String = t.chars().take(20).collect();
         format!("专注 · {short}")
     } else {
         "专注计时".to_string()
     };
+    let left = a.timer_remaining_ms();
+    let done = !a.timer_running() && left == 0;
     g.text(
         &title,
-        Rect::new(28.0, 12.0, 185.0, 22.0),
+        Rect::new(32.0, 12.0, if done { 174.0 } else { 236.0 }, 22.0),
         &f.small,
         (if a.break_mode { a.accent } else { C_FOC }).fade(ca),
         Align::Left,
     );
     g.text(
         &format!("今日专注 {} 分钟 · 完成 {} 项", a.focus_today, a.done_today),
-        Rect::new(28.0, 176.0, 190.0, 16.0),
+        Rect::new(32.0, 176.0, 236.0, 16.0),
         &f.tiny,
         T3.fade(ca),
         Align::Left,
     );
-    let left = a.timer_remaining_ms();
-    let done = !a.timer_running() && left == 0;
-    let face = match (&a.entering, a.entry_timer) {
-        (Some(buf), true) => format!("{}\u{2502} 分钟", String::from_utf16_lossy(buf)),
-        _ => fmt_time(left as f64 / 1000.0),
-    };
-    g.text(
-        &face,
-        Rect::new(28.0, 34.0, 175.0, 52.0),
-        &f.big,
-        (if done && !a.entry_timer { C_FOC } else { T1 }).fade(ca),
-        Align::Left,
-    );
-    if a.entry_timer {
+    let face = Rect::new(32.0, 34.0, 236.0, 52.0);
+    if let (Some(buf), true) = (&a.entering, a.page == Page::Today && a.entry_timer) {
+        g.text(&format!("{}│ 分钟", String::from_utf16_lossy(buf)), face, &f.big, T1.fade(ca), Align::Left);
         g.text(
             "回车开始 · Esc 取消",
-            Rect::new(28.0, 76.0, 190.0, 16.0),
+            Rect::new(32.0, 76.0, 236.0, 16.0),
             &f.tiny,
             T3.fade(ca),
             Align::Left,
         );
+    } else {
+        g.text(&fmt_time(left as f64 / 1000.0), face, &f.big, (if done { C_FOC } else { T1 }).fade(ca), Align::Left);
     }
     if done {
         g.text(
             "时间到",
-            Rect::new(110.0, 12.0, 90.0, 22.0),
+            Rect::new(210.0, 12.0, 58.0, 22.0),
             &f.small,
             C_FOC.fade(ca),
             Align::Right,
         );
     }
     for (i, mins) in [5u32, 15, 25, 50].iter().enumerate() {
-        let r = Rect::new(28.0 + i as f32 * 38.0, 94.0, 34.0, 26.0);
+        let r = Rect::new(32.0 + i as f32 * 49.0, 94.0, 42.0, 26.0);
         let act = Act::TimerPreset(*mins);
         hits.push(Hit { r, act });
         let sel = a.timer_total_s == mins * 60;
@@ -1189,11 +1203,11 @@ fn page_tasks(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         );
     }
     // custom length: type minutes
-    let cr = Rect::new(28.0 + 4.0 * 38.0, 94.0, 34.0, 26.0);
+    let cr = Rect::new(32.0 + 4.0 * 49.0, 94.0, 42.0, 26.0);
     hits.push(Hit { r: cr, act: Act::TimerCustom });
     g.fill_rrect(cr, 13.0, (if hot(a, Act::TimerCustom) || a.entry_timer { HOVER } else { SURF }).fade(ca));
     g.icon('\u{E70F}', cr, &f.icon14, T2.fade(ca));
-    let sb = Rect::new(28.0, 130.0, 108.0, 36.0);
+    let sb = Rect::new(32.0, 130.0, 160.0, 36.0);
     hits.push(Hit {
         r: sb,
         act: Act::TimerToggle,
@@ -1210,7 +1224,7 @@ fn page_tasks(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         Color(0.0, 0.0, 0.0, ca),
         Align::Center,
     );
-    let rb = Rect::new(144.0, 130.0, 36.0, 36.0);
+    let rb = Rect::new(200.0, 130.0, 36.0, 36.0);
     hits.push(Hit {
         r: rb,
         act: Act::TimerReset,
@@ -1222,16 +1236,37 @@ fn page_tasks(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     );
     g.icon('\u{E72C}', rb, &f.icon14, T1.fade(ca));
 
-    // ---- to-do
-    let tx = 240.0;
-    let tw = 170.0;
+    draw_calendar(a, ca);
+}
+
+fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let tx = 28.0;
+    let tw = EXP_W - 2.0 * tx;
+    let card = Rect::new(14.0, 2.0, EXP_W - 28.0, 198.0);
+    g.fill_rrect(card, 20.0, Color::white(0.05 * ca));
+    g.fill_rrect(card, 20.0, C_BAT.fade(0.07 * ca));
+    let done = a.todos.iter().filter(|t| t.done).count();
     g.text(
-        "待办事项",
-        Rect::new(tx, 12.0, 100.0, 22.0),
+        &format!("已完成 {done} / {}", a.todos.len()),
+        Rect::new(tx + 4.0, 10.0, 220.0, 22.0),
         &f.small,
         C_BAT.fade(ca),
         Align::Left,
     );
+    let entering = a.page == Page::Todo && a.entering.is_some();
+    if !entering && a.todos.len() < MAX_TODO {
+        let r = Rect::new(tx + tw - 100.0, 9.0, 100.0, 24.0);
+        hits.push(Hit { r, act: Act::TodoAdd });
+        let fill = if hot(a, Act::TodoAdd) { HOVER } else { SURF };
+        g.fill_rrect(r, 12.0, fill.fade(ca));
+        g.icon('\u{E710}', Rect::new(r.x + 6.0, r.y, 22.0, r.h), &f.icon14, C_BAT.fade(ca));
+        g.text("添加任务", Rect::new(r.x + 28.0, r.y, 64.0, r.h), &f.small, T1.fade(ca), Align::Center);
+    }
+    if a.todos.is_empty() && !entering {
+        g.text("暂无待办事项", Rect::new(tx, 76.0, tw, 48.0), &f.body, T3.fade(ca), Align::Center);
+    }
     for (i, t) in a.todos.iter().enumerate() {
         let y = 38.0 + i as f32 * 28.0;
         let row = Rect::new(tx, y, tw, 26.0);
@@ -1258,31 +1293,28 @@ fn page_tasks(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.icon(glyph, cb, &f.icon14, gc.fade(ca));
         g.text(
             &t.text,
-            Rect::new(tx + 30.0, y, tw - 30.0 - 26.0, 26.0),
+            Rect::new(tx + 30.0, y, tw - 86.0, 26.0),
             &f.small,
             (if t.done { T3 } else { T1 }).fade(ca),
             Align::Left,
         );
-        if over {
-            g.fill_rrect(Rect::new(tx + tw - 52.0, y + 1.0, 52.0, 24.0), 8.0, Color(0.117, 0.117, 0.117, 1.0).fade(ca));
-        }
         if !t.done {
             g.icon(
                 '\u{E768}',
                 fb,
                 &f.icon14,
-                (if hot(a, Act::TodoFocus(i)) { a.accent } else { T3 }).fade(ca * if over { 1.0 } else { 0.0 }),
+                (if hot(a, Act::TodoFocus(i)) { a.accent } else { T3 }).fade(ca),
             );
         }
         g.icon(
             '\u{E711}',
             del,
             &f.icon14,
-            (if hot(a, Act::TodoDel(i)) { T1 } else { T3 }).fade(ca * if over { 1.0 } else { 0.0 }),
+            (if hot(a, Act::TodoDel(i)) { T1 } else { T3 }).fade(ca),
         );
     }
     let y = 38.0 + a.todos.len() as f32 * 28.0;
-    if let (Some(buf), false) = (&a.entering, a.entry_timer) {
+    if let (Some(buf), true) = (&a.entering, entering) {
         let r = Rect::new(tx, y, tw, 26.0);
         g.fill_rrect(r, 9.0, Color::white(0.14 * ca));
         let mut s = String::from_utf16_lossy(buf);
@@ -1301,40 +1333,15 @@ fn page_tasks(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             T3.fade(ca),
             Align::Left,
         );
-    } else if a.todos.len() < MAX_TODO {
-        let r = Rect::new(tx, y, tw, 26.0);
-        hits.push(Hit {
-            r,
-            act: Act::TodoAdd,
-        });
-        if hot(a, Act::TodoAdd) {
-            g.fill_rrect(r, 9.0, Color::white(0.07 * ca));
-        }
-        g.icon(
-            '\u{E710}',
-            Rect::new(tx, y, 26.0, 26.0),
-            &f.icon14,
-            C_BAT.fade(ca),
-        );
-        g.text(
-            "添加任务",
-            Rect::new(tx + 30.0, y, 140.0, 26.0),
-            &f.small,
-            T3.fade(ca),
-            Align::Left,
-        );
     }
-
-    // ---- calendar
-    draw_calendar(a, ca);
 }
 
 fn draw_calendar(a: &App, ca: f32) {
     let g = &a.gfx;
     let f = &g.fonts;
     let (year, month, day, wday, ..) = sys::local_time();
-    let x0 = 432.0;
-    let cw = 20.0;
+    let x0 = 318.0;
+    let cw = 36.0;
     g.text(
         &format!("{year}年{month}月"),
         Rect::new(x0 - 4.0, 12.0, cw * 7.0 + 8.0, 22.0),

@@ -126,19 +126,22 @@ const PEEK_SECS: f32 = 1.5;
 pub enum Page {
     Media,
     Controls,
+    Today,
+    Stats,
     Clipboard,
     Shelf,
     Apps,
-    Tasks,
     Game,
-    Stats,
     Power,
+    Todo,
 }
 
-pub const PAGES: [Page; 9] = [
+// Page discriminants are persisted in hidden_tabs. PAGES controls the display order.
+pub const PAGES: [Page; 10] = [
     Page::Media,
     Page::Controls,
-    Page::Tasks,
+    Page::Today,
+    Page::Todo,
     Page::Stats,
     Page::Clipboard,
     Page::Shelf,
@@ -146,6 +149,12 @@ pub const PAGES: [Page; 9] = [
     Page::Game,
     Page::Power,
 ];
+
+impl Page {
+    pub fn visible(self, hidden_tabs: u16) -> bool {
+        hidden_tabs & (1 << self as u16) == 0
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
@@ -362,7 +371,7 @@ pub struct App {
     /// Width of the glance last time the minute timer looked (to resize the pill when it changes).
     glance_last: f32,
     /// the task being focused on, and whether the timer is running a break
-    pub timer_task: Option<String>,
+    timer_todo: Option<usize>,
     pub break_mode: bool,
     /// focus length to come back to after an automatic break
     cycle_focus_s: u32,
@@ -460,12 +469,14 @@ impl App {
         let max_w = ((EXP_W + MARGIN) * scale).ceil() as i32 + 2;
         let max_h = ((EXP_H + MARGIN) * scale).ceil() as i32 + 2;
         let gfx = Gfx::new(max_w, max_h, scale)?;
+        let cfg = store::load_config();
+        let page = PAGES.into_iter().find(|p| p.visible(cfg.hidden_tabs)).unwrap_or(Page::Media);
         let mut a = App {
             hwnd,
             gfx,
             scale,
             mon: RECT::default(),
-            cfg: store::load_config(),
+            cfg,
             sw: Spring::new(COL_IDLE_W),
             sh: Spring::new(COL_H), // corrected in new() once cfg is known
             expanded: false,
@@ -477,10 +488,10 @@ impl App {
             fs_peekable: false,
             bar: None,
             pop: None,
-            page: Page::Media,
+            page,
             eq_phase: 0.0,
             last_tick: Instant::now(),
-            prev_page: Page::Media,
+            prev_page: page,
             page_t: 1.0,
             skip: None,
             smart_hit: false,
@@ -534,7 +545,7 @@ impl App {
             cycle_until: None,
             bpeek: None,
             glance_last: 0.0,
-            timer_task: None,
+            timer_todo: None,
             break_mode: false,
             cycle_focus_s: 25 * 60,
             focus_today: store::load_focus_today().0,
@@ -1188,6 +1199,10 @@ impl App {
         self.expanded = on;
         if on {
             self.cancel_auto_hide_tip();
+            if !self.page.visible(self.cfg.hidden_tabs) {
+                self.page = self.first_visible_page();
+                self.prev_page = self.page;
+            }
             self.alert_until = None;
         }
         self.kill_timer(T_LEAVE);
@@ -1222,7 +1237,7 @@ impl App {
         self.tucked = false;
         let was_open = self.expanded;
         self.set_expanded(true);
-        self.select_page(Page::Tasks);
+        self.select_page(Page::Todo);
         self.start_entry();
         self.capture_open = !was_open && self.entering.is_some();
         self.render();
@@ -1760,9 +1775,13 @@ impl App {
         }
         if y < crate::ui::CONTENT_Y {
             // over the tab row: switch pages
-            let i = PAGES.iter().position(|p| *p == self.page).unwrap_or(0) as i32;
-            let n = (i + if delta < 0 { 1 } else { -1 }).clamp(0, PAGES.len() as i32 - 1);
-            self.select_page(PAGES[n as usize]);
+            let pages: Vec<_> = self.visible_pages().collect();
+            if let Some(i) = pages.iter().position(|p| *p == self.page) {
+                let n = (i as i32 + if delta < 0 { 1 } else { -1 }).clamp(0, pages.len() as i32 - 1);
+                self.select_page(pages[n as usize]);
+            } else {
+                self.select_page(self.first_visible_page());
+            }
         } else if self.page == Page::Apps && self.picking {
             let max = self.app_view().len().saturating_sub(PICK_ROWS);
             self.app_scroll = if delta < 0 { (self.app_scroll + 1).min(max) } else { self.app_scroll.saturating_sub(1) };
@@ -1777,6 +1796,29 @@ impl App {
             }
             self.render();
         }
+    }
+
+    fn visible_pages(&self) -> impl Iterator<Item = Page> {
+        let hidden = self.cfg.hidden_tabs;
+        PAGES.into_iter().filter(move |p| p.visible(hidden))
+    }
+
+    fn first_visible_page(&self) -> Page {
+        self.visible_pages().next().unwrap_or(Page::Media)
+    }
+
+    pub fn toggle_tab(&mut self, page: Page) {
+        let hidden = self.cfg.hidden_tabs ^ (1 << page as u16);
+        if hidden == store::WINDOWS_TAB_MASK {
+            return;
+        }
+        self.cfg.hidden_tabs = hidden;
+        store::save_config(&self.cfg);
+        if !self.page.visible(hidden) {
+            self.select_page(self.first_visible_page());
+        }
+        self.snap_tab();
+        self.render();
     }
 
     pub(crate) fn select_page(&mut self, p: Page) {
@@ -1905,7 +1947,7 @@ impl App {
                 }
             }
             Act::TimerPreset(mins) => {
-                self.timer_task = None;
+                self.timer_todo = None;
                 self.break_mode = false;
                 self.timer_total_s = mins * 60;
                 self.timer_left_ms = mins as i64 * 60_000;
@@ -1925,6 +1967,7 @@ impl App {
                 self.after_timer_change();
             }
             Act::TimerReset => {
+                self.timer_todo = None;
                 self.break_mode = false;
                 self.timer_total_s = self.cycle_focus_s;
                 self.timer_start = None;
@@ -1944,19 +1987,27 @@ impl App {
                 }
             }
             Act::TodoFocus(i) => {
-                if let Some(t) = self.todos.get(i) {
-                    self.timer_task = Some(t.text.clone());
+                if self.todos.get(i).is_some_and(|t| !t.done) {
+                    self.timer_todo = Some(i);
                     self.break_mode = false;
                     self.cycle_focus_s = 25 * 60;
                     self.timer_total_s = 25 * 60;
                     self.timer_left_ms = 25 * 60_000;
                     self.timer_start = Some(Instant::now());
                     self.after_timer_change();
+                    if self.entering.is_none() && Page::Today.visible(self.cfg.hidden_tabs) {
+                        self.select_page(Page::Today);
+                    }
                 }
             }
             Act::TodoDel(i) => {
                 if i < self.todos.len() {
                     self.todos.remove(i);
+                    self.timer_todo = match self.timer_todo {
+                        Some(active) if active == i => None,
+                        Some(active) if active > i => Some(active - 1),
+                        other => other,
+                    };
                     store::save_todos(&self.todos);
                 }
             }
@@ -2103,6 +2154,10 @@ impl App {
         self.sync_timers();
     }
 
+    pub fn timer_task(&self) -> Option<&str> {
+        self.timer_todo.and_then(|i| self.todos.get(i)).map(|todo| todo.text.as_str())
+    }
+
     fn timer_done(&mut self) {
         self.timer_start = None;
         self.timer_left_ms = 0;
@@ -2118,7 +2173,9 @@ impl App {
         if self.cfg.scenes && self.cfg.buddy != 0 && self.stage_has_room() {
             self.play_scene(10);
         }
-        self.page = Page::Tasks; // so a click on the pill lands on the timer
+        if !self.expanded && Page::Today.visible(self.cfg.hidden_tabs) {
+            self.page = Page::Today; // so a click on the pill lands on the timer
+        }
         if !self.expanded {
             self.alert_msg = "Time's up";
             // pulse the pill for 30 s (or until it is clicked)
@@ -2197,7 +2254,7 @@ impl App {
         if commit && timer {
             let mins = String::from_utf16_lossy(&buf).parse::<u32>().unwrap_or(0).min(600);
             if mins > 0 {
-                self.timer_task = None;
+                self.timer_todo = None;
                 self.break_mode = false;
                 self.timer_total_s = mins * 60;
                 self.timer_left_ms = mins as i64 * 60_000;
@@ -2367,11 +2424,15 @@ impl App {
 
     /// Put the tab highlight straight under the current page (no slide).
     pub(crate) fn snap_tab(&mut self) {
-        if let Some(i) = PAGES.iter().position(|p| *p == self.page) {
-            let r = crate::ui::tab_rects()[i];
+        if let Some(r) = self.current_tab_rect() {
             self.tab_x = r.x;
             self.tab_w = r.w;
         }
+    }
+
+    fn current_tab_rect(&self) -> Option<Rect> {
+        crate::ui::tab_rects(self.cfg.hidden_tabs).into_iter()
+            .find_map(|(page, rect)| (page == self.page).then_some(rect))
     }
 
     /// Ease the tab highlight, the stat bars and the hover fades toward where they
@@ -2382,8 +2443,7 @@ impl App {
             return fading;
         }
         let mut busy = false;
-        if let Some(i) = PAGES.iter().position(|p| *p == self.page) {
-            let r = crate::ui::tab_rects()[i];
+        if let Some(r) = self.current_tab_rect() {
             let k = (dt * 20.0).min(1.0);
             self.tab_x += (r.x - self.tab_x) * k;
             self.tab_w += (r.w - self.tab_w) * k;
@@ -3194,14 +3254,14 @@ mod preview {
         a.sh = Spring::new(ch);
         shot(&a, COL_IDLE_W, ch, 1400, "A quiet little clock at the top of your screen...");
         a.expanded = true;
-        a.page = Page::Tasks;
+        a.page = Page::Todo;
         for e in [0.35f32, 0.7, 0.93] {
             let (w, h) = (COL_IDLE_W + (EXP_W - COL_IDLE_W) * e, ch + (EXP_H - ch) * e);
             a.sh = Spring::new(h);
             shot(&a, w, h, 70, "A quiet little clock at the top of your screen...");
         }
-        full(&mut a, Page::Tasks);
-        shot(&a, EXP_W, EXP_H, 1100, "...that is also your task list and focus timer");
+        full(&mut a, Page::Todo);
+        shot(&a, EXP_W, EXP_H, 1100, "...that is also your task list");
 
         // 2. quick add: type a task
         let text = "Ship the demo";
@@ -3216,7 +3276,8 @@ mod preview {
         shot(&a, EXP_W, EXP_H, 1000, "Tick it off when it is done");
 
         // 3. focus timer on that task
-        a.timer_task = Some(text.into());
+        full(&mut a, Page::Today);
+        a.timer_todo = Some(0);
         a.timer_left_ms = 25 * 60 * 1000;
         a.timer_start = Some(Instant::now());
         shot(&a, EXP_W, EXP_H, 700, "One click starts a focus timer on a task");
@@ -3229,7 +3290,7 @@ mod preview {
         shot(&a, COL_TIMER_W, ch, 1600, "Close the panel: the countdown rides in the notch");
         a.timer_start = None;
         a.timer_left_ms = 25 * 60 * 1000;
-        a.timer_task = None;
+        a.timer_todo = None;
 
         // 4. the other tabs
         full(&mut a, Page::Stats);
@@ -3413,6 +3474,7 @@ mod preview {
         let mut tabs: Vec<String> = Vec::new();
         for p in PAGES.iter() {
             a.page = *p;
+            a.snap_tab();
             let hits = page_shot(&a, &format!("page_{}", format!("{p:?}").to_lowercase()));
             if tabs.is_empty() {
                 for h in &hits {
@@ -3425,8 +3487,9 @@ mod preview {
                 }
             }
         }
-        // Today: typing a task, ticking it, a running focus timer
-        a.page = Page::Tasks;
+        // Todo: typing and completing a task
+        a.page = Page::Todo;
+        a.snap_tab();
         let text = "Ship the demo";
         for (i, k) in [0usize, 4, 8, 13].iter().enumerate() {
             a.entering = Some(text.chars().take(*k).collect::<String>().encode_utf16().collect());
@@ -3437,7 +3500,9 @@ mod preview {
         page_shot(&a, "today_added");
         a.todos[1].done = true;
         page_shot(&a, "today_ticked");
-        a.timer_task = Some(text.into());
+        a.page = Page::Today;
+        a.snap_tab();
+        a.timer_todo = Some(0);
         a.timer_left_ms = 24 * 60 * 1000 + 41_000;
         a.timer_start = Some(Instant::now());
         page_shot(&a, "today_timer");

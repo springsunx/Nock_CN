@@ -403,6 +403,19 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
         let _ = AppendMenuW(menu, MF_STRING | fh, 16, w!("全屏应用中隐藏"));
         let ah = if a.cfg.auto_hide { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | ah, 50, w!("自动隐藏（鼠标移到屏幕顶边时显示）"));
+        if let Ok(sub) = CreatePopupMenu() {
+            let hidden = a.cfg.hidden_tabs;
+            let last_visible = hidden.count_ones() == (app::PAGES.len() - 1) as u32;
+            for (i, page) in app::PAGES.into_iter().enumerate() {
+                let visible = page.visible(hidden);
+                let mut flags = MF_STRING | if visible { MF_CHECKED } else { MF_UNCHECKED };
+                if visible && last_visible {
+                    flags |= MF_GRAYED;
+                }
+                let _ = AppendMenuW(sub, flags, 120 + i, &HSTRING::from(ui::tab_label(page)));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("显示标签页"));
+        }
         let sh = if a.cfg.smart_hide { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | sh, 51, w!("被窗口遮挡时淡出"));
         let ac = if a.cfg.auto_close { MF_CHECKED } else { MF_UNCHECKED };
@@ -569,6 +582,7 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
             80..=83 => a.set_eye_min([0u16, 20, 30, 45][(cmd.0 - 80) as usize]),
             70..=74 => a.set_water_min([0u16, 30, 45, 60, 90][(cmd.0 - 70) as usize]),
             100..=116 => a.set_monitor((cmd.0 - 100) as u8),
+            120..=129 => a.toggle_tab(app::PAGES[(cmd.0 - 120) as usize]),
             31..=45 => a.play_scene((cmd.0 - 31) as usize),
             9 => {
                 // Clean up, then end the process outright so no helper thread,

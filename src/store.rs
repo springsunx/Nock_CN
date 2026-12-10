@@ -91,6 +91,9 @@ pub struct Config {
     pub fs_hide: bool,
     /// Keep the notch and bar hidden until the pointer touches the top edge.
     pub auto_hide: bool,
+    /// Windows panel tabs suppressed by the user, keyed by stable Page discriminants.
+    #[cfg(windows)]
+    pub hidden_tabs: u16,
     /// Fade the notch and bar out while a window covers the notch, and back in when it moves away.
     pub smart_hide: bool,
     /// Close the open panel when the pointer leaves it or another window comes to the front.
@@ -185,6 +188,8 @@ pub fn load_config() -> Config {
         start_menu: true,
         fs_hide: true,
         auto_hide: false,
+        #[cfg(windows)]
+        hidden_tabs: 0,
         smart_hide: false,
         auto_close: true,
         smart: true,
@@ -220,6 +225,11 @@ pub fn load_config() -> Config {
                 "start_menu" => cfg.start_menu = on,
                 "fs_hide" => cfg.fs_hide = on,
                 "auto_hide" => cfg.auto_hide = on,
+                #[cfg(windows)]
+                "hidden_tabs" => {
+                    let mask = v.trim().parse::<u16>().unwrap_or(0) & WINDOWS_TAB_MASK;
+                    cfg.hidden_tabs = if mask == WINDOWS_TAB_MASK { 0 } else { mask };
+                }
                 "smart_hide" => cfg.smart_hide = on,
                 "auto_close" => cfg.auto_close = on,
                 "smart" => cfg.smart = on,
@@ -295,8 +305,16 @@ pub fn save_config(c: &Config) {
         b(c.state_dot),
         b(c.peek)
     );
+    #[cfg(windows)]
+    let text = text + &format!(
+        "# 隐藏的面板标签（位掩码）\nhidden_tabs={}\n",
+        c.hidden_tabs,
+    );
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
+
+#[cfg(windows)]
+pub const WINDOWS_TAB_MASK: u16 = (1 << crate::app::PAGES.len()) - 1;
 
 // -------------------------------------------------------------------- apps
 
