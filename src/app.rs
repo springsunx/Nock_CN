@@ -3821,12 +3821,13 @@ impl App {
     }
 
     fn update_foreground_visibility(&mut self, fgw: HWND) {
-        // Never hide because of our own window (typing a task makes us the
-        // foreground window), and never hide while a task is being typed.
         let ours = fgw == self.hwnd || self.pop.as_ref().map(|p| p.hwnd) == Some(fgw);
         self.smart_hit = self.overlaps_notch(fgw);
         let editing = self.entering.is_some() || self.pw.is_some();
-        let kind = if self.tucked || ours || editing {
+        // Keep an auto-hide reveal above the existing work area even when the
+        // shelf or a text field temporarily takes focus to handle keyboard input.
+        let auto_hide_reveal = self.cfg.auto_hide && self.peek;
+        let kind = if self.tucked || ((ours || editing) && !auto_hide_reveal) {
             0
         } else if self.cfg.auto_hide || self.smart_hit {
             1 // hidden, but the top edge peeks it back (same as a full-screen app)
@@ -4396,6 +4397,15 @@ mod preview {
         app.expanded = true;
         app.sw = Spring::new(EXP_W);
         app.sh = Spring::new(TALL_EXP_H);
+        app.cfg.auto_hide = true;
+        app.cfg.top_bar = true;
+        app.cfg.auto_close = false;
+        app.peek = true;
+        app.update_foreground_visibility(unsafe { GetDesktopWindow() });
+        app.do_act(Act::Tab(Page::Shelf), 0.0);
+        app.update_foreground_visibility(app.hwnd);
+        assert!(app.peek && app.fs_hidden && !app.hidden);
+        assert!(app.panel_prev_fg.is_some());
         app.render();
         let first = app.rect_of(Act::ShelfItem(0)).unwrap();
         let second = app.rect_of(Act::ShelfItem(1)).unwrap();
