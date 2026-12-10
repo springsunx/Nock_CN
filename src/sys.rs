@@ -1326,12 +1326,13 @@ pub fn clipboard_text(hwnd: HWND) -> Option<String> {
         let result = (|| {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
             let g = HGLOBAL(h.0);
+            let limit = (GlobalSize(g) / std::mem::size_of::<u16>()).min(20_000);
             let p = GlobalLock(g) as *const u16;
             if p.is_null() {
                 return None;
             }
             let mut len = 0usize;
-            while *p.add(len) != 0 && len < 20_000 {
+            while len < limit && *p.add(len) != 0 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));

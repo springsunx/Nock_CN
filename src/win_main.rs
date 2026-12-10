@@ -207,7 +207,18 @@ fn main() -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
+            if msg.message == WM_KEYDOWN
+                && text_input::paste_shortcut(VIRTUAL_KEY(msg.wParam.0 as u16))
+                && app().is_some_and(|a| a.is_editing_window(msg.hwnd))
+            {
+                // Route the key before TranslateMessage can also generate a
+                // WM_CHAR for Ctrl+V. A single shortcut inserts text once.
+                msg.message = WM_PASTE;
+                msg.wParam = WPARAM(0);
+                msg.lParam = LPARAM(0);
+            } else {
+                let _ = TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
 
@@ -265,9 +276,16 @@ unsafe extern "system" fn win_event(
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CONTEXTMENU && show_editor_context_menu(hwnd, lp) {
+        return LRESULT(0);
+    }
     let Some(a) = app() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
+    if msg == WM_PASTE && a.is_editing_window(hwnd) {
+        a.paste_editor(hwnd);
+        return LRESULT(0);
+    }
     a.ime.on_message(hwnd, msg, wp, lp);
     if a.is_bar(hwnd) {
         return a.bar_msg(hwnd, msg, wp, lp);
@@ -346,6 +364,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)
+}
+
+fn show_editor_context_menu(hwnd: HWND, lp: LPARAM) -> bool {
+    if text_input::menu_open() { return false; }
+    let mouse = (lp.0 != -1).then(|| POINT { x: lo(lp), y: hi(lp) });
+    let Some(at) = app().and_then(|a| a.editor_menu_point(hwnd, mouse)) else { return false };
+    let paste = text_input::show_paste_menu(hwnd, at);
+    if let Some(a) = app() {
+        if paste {
+            a.paste_editor(hwnd);
+        }
+        if unsafe { GetForegroundWindow() } != hwnd {
+            if a.is_pop(hwnd) {
+                a.end_pw(false);
+                a.render_pop();
+            } else {
+                a.on_kill_focus();
+            }
+        }
+    }
+    true
 }
 
 // --------------------------------------------------------------------- tray

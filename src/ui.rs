@@ -1010,6 +1010,7 @@ fn draw_panel_search(a: &App, r: Rect, search: PanelSearch<'_>, ca: f32, hits: &
     let right_pad = if clear.is_some() { 30.0 } else { 10.0 };
     let field = Rect::new(r.x + 31.0, r.y, r.w - 31.0 - right_pad, r.h);
     if search.editing {
+        hits.push(Hit { r, act: Act::TextEntry });
         g.edit_text(search.value, "", field, &f.small, T1.fade(ca));
         return;
     }
@@ -1547,6 +1548,7 @@ fn page_today(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     );
     let face = Rect::new(32.0, 34.0, 236.0, 52.0);
     if let (Some(buf), true) = (&a.entering, a.page == Page::Today && a.entry_timer) {
+        hits.push(Hit { r: face, act: Act::TextEntry });
         g.edit_text(&String::from_utf16_lossy(buf), " 分钟", face, &f.big, T1.fade(ca));
         g.text(
             "回车开始 · Esc 取消",
@@ -1673,6 +1675,7 @@ fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     if let (Some(buf), true) = (&a.entering, entering) {
         let y = 52.0 + a.todos.len().min(MAX_TODO - 1) as f32 * 43.0;
         let r = Rect::new(PANEL_X, y, PANEL_W, 37.0);
+        hits.push(Hit { r, act: Act::TextEntry });
         g.fill_rrect(r, 10.0, PANEL_FIELD.fade(ca));
         g.edit_text(&String::from_utf16_lossy(buf), "",
             Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h), &f.small, T1.fade(ca));

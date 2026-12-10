@@ -11,6 +11,7 @@ use crate::app::*;
 use crate::bar::{theme, BarAct, BAR_H};
 use crate::gfx::*;
 use crate::sys;
+use crate::text_input;
 
 const POP_W: f32 = 300.0;
 const POP_MAX_H: f32 = 340.0;
@@ -63,6 +64,7 @@ enum PopAct {
     Link(&'static str),
     CalMonth(i32),
     CalToday,
+    PwField,
     PwShow,
     PwJoin,
     PwCancel,
@@ -448,6 +450,7 @@ impl App {
 
     pub fn on_pop_leave_timer(&mut self) {
         self.kill_timer(T_POPLEAVE);
+        if text_input::menu_open() { return; }
         let Some(p) = self.pop.as_ref() else { return };
         if p.kind.is_none() || p.drag.is_some() {
             return;
@@ -651,7 +654,8 @@ impl App {
                         };
                         let empty = entry.buf.is_empty();
                         let field = Rect::new(16.0, y, w - 32.0, 32.0);
-                        ops.push(Box::new(move |g, _h, _| {
+                        ops.push(Box::new(move |g, hits, _| {
+                            hits.push((field, PopAct::PwField));
                             g.fill_rrect(field, 8.0, th.hover);
                             g.stroke_rrect(field, 8.0, accent, 1.5);
                             let input = Rect::new(field.x + 10.0, field.y, field.w - 20.0, field.h);
@@ -1000,6 +1004,13 @@ impl App {
 
     // -------------------------------------------------------------- input --
 
+    pub(crate) fn wifi_password_menu_point(&self, hwnd: HWND, mouse: Option<POINT>) -> Option<POINT> {
+        let _entry = self.pw.as_ref()?;
+        let pop = self.pop.as_ref().filter(|pop| pop.hwnd == hwnd)?;
+        let (field, _) = pop.hits.iter().find(|(_, act)| matches!(act, PopAct::PwField))?;
+        text_input::menu_position(hwnd, *field, self.scale, mouse)
+    }
+
     pub fn pop_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if self.pop.as_ref().is_some_and(|p| p.panel_tip) {
             return if msg == WM_NCHITTEST {
@@ -1063,7 +1074,7 @@ impl App {
                     p.hot = None;
                 }
                 let dragging = self.pop.as_ref().map(|p| p.drag.is_some()).unwrap_or(false);
-                if !dragging {
+                if !dragging && !text_input::menu_open() {
                     self.set_timer(T_POPLEAVE, 500);
                     self.render_pop();
                 }
@@ -1197,22 +1208,14 @@ impl App {
             WM_CHAR => {
                 if self.pw.is_some() {
                     let c = wp.0 as u16;
+                    if c == text_input::PASTE_CHAR {
+                        self.paste_editor(hwnd);
+                        return LRESULT(0);
+                    }
                     match c {
                         0x0D => self.pw_join(),
                         0x1B => {
                             self.end_pw(true);
-                        }
-                        0x16 => {
-                            // Ctrl+V
-                            if let Some(t) = sys::clipboard_text(hwnd) {
-                                if let Some(pw) = self.pw.as_mut() {
-                                    for u in t.trim().encode_utf16() {
-                                        if u >= 0x20 && pw.buf.len() < 63 {
-                                            pw.buf.push(u);
-                                        }
-                                    }
-                                }
-                            }
                         }
                         0x08 => {
                             if let Some(pw) = self.pw.as_mut() {
@@ -1233,7 +1236,7 @@ impl App {
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
-                if self.pw.is_some() {
+                if self.pw.is_some() && !text_input::menu_open() {
                     self.end_pw(false);
                     self.render_pop();
                 }

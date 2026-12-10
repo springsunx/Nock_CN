@@ -23,6 +23,8 @@ mod hotkey;
 mod ime;
 #[cfg(windows)]
 mod options;
+#[cfg(windows)]
+mod text_input;
 mod cal;
 mod cast;
 mod game;

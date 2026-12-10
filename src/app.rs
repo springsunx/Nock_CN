@@ -23,6 +23,7 @@ use crate::radio::{self, Kind, Radios, Req};
 use crate::player_volume;
 use crate::store::{self, AppEntry, Config, Todo};
 use crate::sys;
+use crate::text_input;
 
 // ------------------------------------------------------------------ layout
 
@@ -174,6 +175,7 @@ impl Page {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
     Options,
+    TextEntry,
     Collapse,
     Pin,
     AutoHide,
@@ -2193,6 +2195,7 @@ impl App {
     pub(crate) fn do_act(&mut self, act: Act, x: f32) {
         match act {
             Act::Options => crate::options::request_open(self.hwnd),
+            Act::TextEntry => {}
             Act::Collapse => {
                 self.pinned = false;
                 self.set_expanded(false);
@@ -2680,6 +2683,73 @@ impl App {
         self.entering.is_some()
     }
 
+    pub(crate) fn is_editing_window(&self, hwnd: HWND) -> bool {
+        (hwnd == self.hwnd && self.is_entering()) || (self.is_pop(hwnd) && self.pw.is_some())
+    }
+
+    pub(crate) fn editor_menu_point(&mut self, hwnd: HWND, mouse: Option<POINT>) -> Option<POINT> {
+        if hwnd != self.hwnd {
+            return self.wifi_password_menu_point(hwnd, mouse);
+        }
+        if !self.expanded {
+            return None;
+        }
+        let (act, point) = if mouse.is_some() {
+            self.hits.iter().rev().find_map(|hit| {
+                let field = match hit.act {
+                    Act::TextEntry | Act::HotkeyField(_) => self.is_entering(),
+                    Act::ClipSearch | Act::AppSearch | Act::ShelfSearch => true,
+                    _ => false,
+                };
+                if !field { return None; }
+                text_input::menu_position(hwnd, hit.r, self.scale, mouse).map(|point| (hit.act, point))
+            })?
+        } else {
+            if !self.is_entering() {
+                return None;
+            }
+            let act = self.hotkey_editor.as_ref()
+                .map_or(Act::TextEntry, |form| Act::HotkeyField(form.active));
+            let rect = self.rect_of(act)?;
+            (act, text_input::menu_position(hwnd, rect, self.scale, None)?)
+        };
+        if act != Act::TextEntry {
+            self.do_act(act, 0.0);
+            self.render();
+        }
+        Some(point)
+    }
+
+    pub(crate) fn paste_editor(&mut self, hwnd: HWND) {
+        if self.is_editing_window(hwnd) {
+            if let Some(text) = sys::clipboard_text(hwnd) {
+                self.paste_editor_text(hwnd, &text);
+            }
+        }
+    }
+
+    fn paste_editor_text(&mut self, hwnd: HWND, text: &str) {
+        if hwnd != self.hwnd {
+            if self.is_pop(hwnd) {
+                if let Some(password) = &mut self.pw {
+                    text_input::append(&mut password.buf, text, 63, false);
+                    self.render_pop();
+                }
+            }
+            return;
+        }
+        let Some(buf) = &mut self.entering else { return };
+        if let Some(form) = &mut self.hotkey_editor {
+            text_input::append(&mut form.fields[form.active], text, 80, false);
+            form.error = None;
+        } else {
+            let limit = if self.entry_timer { 3 } else { 80 };
+            text_input::append(buf, text, limit, self.entry_timer);
+            self.refresh_entry_search();
+        }
+        self.render();
+    }
+
     fn start_entry(&mut self) {
         self.entry_timer = false;
         self.entry_search = false;
@@ -2750,6 +2820,10 @@ impl App {
     }
 
     pub fn on_char(&mut self, c: u16) {
+        if c == text_input::PASTE_CHAR {
+            self.paste_editor(self.hwnd);
+            return;
+        }
         if self.hotkey_editor.is_some() {
             self.on_hotkey_char(c);
             return;
@@ -2783,23 +2857,7 @@ impl App {
                 _ => Do::Redraw,
             }
         };
-        if self.entry_search {
-            if let Some(buf) = &self.entering {
-                let t = String::from_utf16_lossy(buf);
-                if self.page == Page::Apps {
-                    self.app_filter = t;
-                    self.app_scroll = 0;
-                } else if self.page == Page::Shelf {
-                    self.set_shelf_filter(t);
-                } else {
-                    self.clip_filter = t;
-                    self.clip_scroll = 0;
-                }
-            }
-            if self.page == Page::Apps {
-                self.ensure_picker_icons();
-            }
-        }
+        self.refresh_entry_search();
         match d {
             Do::Commit => self.finish_entry(true, true),
             Do::Cancel => self.finish_entry(false, true),
@@ -2808,8 +2866,26 @@ impl App {
         self.render();
     }
 
+    fn refresh_entry_search(&mut self) {
+        let Some(buf) = self.entering.as_ref().filter(|_| self.entry_search) else { return };
+        let text = String::from_utf16_lossy(buf);
+        match self.page {
+            Page::Apps => {
+                self.app_filter = text;
+                self.app_scroll = 0;
+                self.ensure_picker_icons();
+            }
+            Page::Shelf => self.set_shelf_filter(text),
+            _ => {
+                self.clip_filter = text;
+                self.clip_scroll = 0;
+            }
+        }
+    }
+
     /// Our window lost focus while typing a task: cancel quietly.
     pub fn on_kill_focus(&mut self) {
+        if text_input::menu_open() { return; }
         if !self.shelf_picking {
             self.release_panel_focus(false);
         }
@@ -2989,12 +3065,6 @@ impl App {
                 match c {
                     0x08 => { field.pop(); }
                     0x09 => form.active = (form.active + 1) % form.fields.len(),
-                    0x16 => {
-                        if let Some(text) = sys::clipboard_text(self.hwnd) {
-                            let limit = 80usize.saturating_sub(field.len());
-                            field.extend(text.lines().next().unwrap_or("").encode_utf16().take(limit));
-                        }
-                    }
                     0x7f => delete_word(field),
                     c if c >= 0x20 && field.len() < 80 => field.push(c),
                     _ => {}
@@ -3815,7 +3885,7 @@ impl App {
     }
 
     pub fn on_foreground(&mut self) {
-        if self.shelf_picking { return; }
+        if self.shelf_picking || text_input::menu_open() { return; }
         self.update_call();
         self.update_foreground_visibility(unsafe { GetForegroundWindow() });
     }
@@ -4321,6 +4391,125 @@ mod preview {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("Windows did not deliver the test global hotkey");
+    }
+
+    #[test]
+    #[ignore = "requires a Windows drawing surface and isolated NOCK_TEST_APPDATA"]
+    fn paste_and_context_targets_cover_all_windows_editors() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+
+        struct TestWindow(HWND);
+        impl TestWindow {
+            fn new() -> Self {
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        w!("STATIC"), w!(""), WS_POPUP, 40, 50, 640, 400,
+                        None, None, None, None,
+                    ).unwrap()
+                };
+                Self(hwnd)
+            }
+        }
+        impl Drop for TestWindow {
+            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+        }
+
+        let window = TestWindow::new();
+        let popup = TestWindow::new();
+        let mut app = App::new(window.0, 1.0).unwrap();
+        let show_page = |app: &mut App, page: Page| {
+            app.finish_entry(false, false);
+            app.page = page;
+            app.prev_page = page;
+            app.page_t = 1.0;
+            app.expanded = true;
+            app.sw = Spring::new(EXP_W);
+            app.sh = Spring::new(page.expanded_height());
+            app.render();
+        };
+        let right_click = |app: &mut App, act: Act| {
+            let rect = app.rect_of(act).unwrap();
+            let mut mouse = POINT {
+                x: (rect.cx() * app.scale).round() as i32,
+                y: (rect.cy() * app.scale).round() as i32,
+            };
+            assert!(unsafe { ClientToScreen(window.0, &mut mouse).as_bool() });
+            assert!(app.editor_menu_point(window.0, Some(mouse)).is_some());
+        };
+
+        show_page(&mut app, Page::Todo);
+        assert!(app.editor_menu_point(window.0, None).is_none());
+        app.do_act(Act::TodoAdd, 0.0);
+        app.render();
+        right_click(&mut app, Act::TextEntry);
+        assert!(app.editor_menu_point(window.0, None).is_some());
+        app.paste_editor_text(window.0, "新增😀待办\r\n第二行");
+        assert!(store::load_todos().is_empty());
+        app.on_char(0x0d);
+        assert_eq!(store::load_todos()[0].text, "新增😀待办");
+
+        app.set_expanded(false);
+        app.quick_capture();
+        app.paste_editor_text(window.0, "快捷键新建");
+        app.on_char(0x0d);
+        assert_eq!(store::load_todos()[1].text, "快捷键新建");
+
+        for (page, search) in [(Page::Clipboard, Act::ClipSearch), (Page::Shelf, Act::ShelfSearch), (Page::Apps, Act::AppSearch)] {
+            app.picking = page == Page::Apps;
+            show_page(&mut app, page);
+            // A right click on an inactive search box can also select Paste.
+            right_click(&mut app, search);
+            assert!(app.is_entering());
+            right_click(&mut app, Act::TextEntry);
+            app.paste_editor_text(window.0, "项目😀");
+            let filter = match page {
+                Page::Clipboard => &app.clip_filter,
+                Page::Shelf => &app.shelf_filter,
+                _ => &app.app_filter,
+            };
+            assert_eq!(filter, "项目😀", "{page:?}");
+        }
+
+        show_page(&mut app, Page::Today);
+        app.do_act(Act::TimerCustom, 0.0);
+        app.render();
+        right_click(&mut app, Act::TextEntry);
+        app.paste_editor_text(window.0, " 25 ");
+        app.paste_editor_text(window.0, "abc");
+        app.on_char(0x0d);
+        assert_eq!(app.timer_total_s, 25 * 60);
+        app.do_act(Act::TimerReset, 0.0);
+
+        show_page(&mut app, Page::Apps);
+        app.picking = false;
+        app.do_act(Act::AddHotkey, 0.0);
+        app.render();
+        right_click(&mut app, Act::HotkeyField(1));
+        app.paste_editor_text(window.0, "图标名称");
+        right_click(&mut app, Act::HotkeyField(0));
+        app.paste_editor_text(window.0, "Ctrl+Alt+K");
+        let form = app.hotkey_editor.as_ref().unwrap();
+        assert_eq!(String::from_utf16(&form.fields[0]).unwrap(), "Ctrl+Alt+K");
+        assert_eq!(String::from_utf16(&form.fields[1]).unwrap(), "图标名称");
+        app.finish_entry(false, false);
+
+        app.pop = crate::pop::Pop::new(popup.0, app.scale);
+        app.pop.as_mut().unwrap().kind = Some(crate::bar::BarAct::Wifi);
+        app.radios.wifi = Some(true);
+        app.pw = Some(crate::pop::PwEntry {
+            ssid: "测试网络".into(), auth: String::new(), buf: Vec::new(), show: false,
+        });
+        app.render_pop();
+        let anchor = app.editor_menu_point(popup.0, None).unwrap();
+        let click = POINT { x: anchor.x, y: anchor.y - 10 };
+        assert!(app.editor_menu_point(popup.0, Some(click)).is_some());
+        app.paste_editor_text(popup.0, " test Wi-Fi password ");
+        let password = app.pw.as_ref().unwrap();
+        assert_eq!(String::from_utf16(&password.buf).unwrap(), " test Wi-Fi password ");
+        assert!(!password.show);
     }
 
     #[test]
