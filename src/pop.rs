@@ -4,6 +4,7 @@
 //! you click into another window, or when you click its icon again.
 
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -1024,6 +1025,26 @@ impl App {
         let s = self.scale;
         let (x, y) = (lox as f32 / s, hix as f32 / s);
         match msg {
+            WM_MOUSEWHEEL if self.pop_kind() == Some(BarAct::Volume) => {
+                let mut cursor = POINT { x: lox, y: hix };
+                let delta = ((wp.0 >> 16) as i16) as i32;
+                if delta != 0 && unsafe { ScreenToClient(hwnd, &mut cursor) }.as_bool()
+                    && self.pop.as_ref().is_some_and(|p| {
+                        p.drag.is_none() && p.hits.iter().any(|(r, act)| {
+                            matches!(act, PopAct::Vol(_)) && r.contains(cursor.x as f32 / s, cursor.y as f32 / s)
+                        })
+                    })
+                {
+                    self.read_volume();
+                    let next = wheel_volume(self.volume, delta);
+                    if self.has_volume && next != self.volume {
+                        self.set_system_volume(next);
+                        self.render_pop();
+                        self.render_bar();
+                    }
+                }
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 self.kill_timer(T_POPLEAVE);
                 let mut redraw = false;
@@ -1246,13 +1267,65 @@ impl App {
         }
     }
 
-    pub(crate) fn set_vol_from(&mut self, r: Rect, x: f32) {
-        let v = ((x - r.x) / r.w).clamp(0.0, 1.0);
+    fn set_vol_from(&mut self, r: Rect, x: f32) {
+        self.set_system_volume(((x - r.x) / r.w).clamp(0.0, 1.0));
+    }
+
+    fn set_system_volume(&mut self, v: f32) {
         self.volume = v;
         if self.muted {
             self.muted = false;
             sys::set_mute(false);
         }
         sys::set_volume(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    #[ignore = "requires an isolated APPDATA and briefly changes the default output volume"]
+    fn popup_volume_wheel_uses_screen_coordinates() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let (start, muted) = sys::get_volume().unwrap();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP,
+                123, 67, 300, 140, None, None, None, None,
+            ).unwrap()
+        };
+        struct Restore(HWND, f32, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                sys::set_volume(self.1);
+                sys::set_mute(self.2);
+                unsafe { let _ = DestroyWindow(self.0); }
+            }
+        }
+        let _restore = Restore(hwnd, start, muted);
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+        let mut pop = Pop::new(hwnd, app.scale).unwrap();
+        pop.kind = Some(BarAct::Volume);
+        let slider = Rect::new(20.0, 60.0, 260.0, 24.0);
+        pop.hits.push((slider, PopAct::Vol(slider)));
+        app.pop = Some(pop);
+        let delta = if start >= 0.5 { -(WHEEL_DELTA as i32) } else { WHEEL_DELTA as i32 };
+        let send_wheel = |app: &mut App, y| {
+            let mut pt = POINT { x: slider.cx() as i32, y };
+            assert!(unsafe { ClientToScreen(hwnd, &mut pt) }.as_bool());
+            let coords = (pt.x as u16 as u32) | ((pt.y as u16 as u32) << 16);
+            app.pop_msg(hwnd, WM_MOUSEWHEEL, WPARAM((delta as u16 as usize) << 16), LPARAM(coords as isize));
+        };
+        send_wheel(&mut app, 10);
+        assert_eq!(sys::get_volume(), Some((start, muted)));
+        send_wheel(&mut app, slider.cy() as i32);
+        assert!((sys::get_volume().unwrap().0 - wheel_volume(start, delta)).abs() < 0.015);
     }
 }

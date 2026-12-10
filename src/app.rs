@@ -51,6 +51,10 @@ pub const SETTINGS_PAGES: [&str; 5] = [
 ];
 pub const CLIP_ROWS: usize = 7;
 
+pub(crate) fn wheel_volume(level: f32, delta: i32) -> f32 {
+    (level + 0.05 * delta as f32 / WHEEL_DELTA as f32).clamp(0.0, 1.0)
+}
+
 /// Posted once per display refresh while something animates (see `pump`).
 pub const WM_FRAME: u32 = 0x8000 + 12; // WM_APP + 12
 pub const WM_SHELF_FOLDER: u32 = 0x8000 + 14;
@@ -1849,8 +1853,8 @@ impl App {
                 Act::MediaMute if self.native_media_volume().map(|v| v.muted)
                     .or(self.media_volume.map(|(_, muted)| muted)) == Some(true) => Some("取消静音"),
                 Act::MediaMute => Some("静音"),
-                Act::MediaVolume if self.native_media_volume().is_some() => Some("音量"),
-                Act::MediaVolume => Some("Windows 混音器音量"),
+                Act::MediaVolume if self.native_media_volume().is_some() => Some("音量（可滚轮调节）"),
+                Act::MediaVolume => Some("Windows 混音器音量（可滚轮调节）"),
                 _ => None,
             },
             _ => None,
@@ -2029,15 +2033,7 @@ impl App {
             }
             Some(Drag::MediaVolume { rect, player }) => {
                 let fraction = ((x - rect.x) / rect.w).clamp(0.0, 1.0);
-                if player {
-                    if let Some(volume) = self.native_volume {
-                        self.native_volume = Some(volume.with_fraction(fraction));
-                        self.player_volume.set_volume(fraction);
-                    }
-                } else if let Some(audio) = &self.media_audio {
-                    audio.set_volume(fraction);
-                    self.media_volume = audio.state();
-                }
+                self.set_media_volume(player, fraction);
             }
             Some(Drag::Scroll { track, thumb_height, grab, pane }) => {
                 let fraction = ((y - track.y - grab) / (track.h - thumb_height)).clamp(0.0, 1.0);
@@ -2072,8 +2068,11 @@ impl App {
         self.apply_drag(x, self.cursor_y);
     }
 
-    pub fn on_wheel(&mut self, delta: i32, py: i32) {
-        let y = py as f32 / self.scale;
+    pub fn on_wheel(&mut self, delta: i32, px: i32, py: i32) {
+        if delta == 0 {
+            return;
+        }
+        let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         if !self.expanded {
             if delta < 0 {
                 // scrolling down opens the panel, as always
@@ -2084,7 +2083,19 @@ impl App {
             }
             return;
         }
-        if y < crate::ui::CONTENT_Y {
+        if self.drag.is_none() && self.hit_at(x, y) == Some(Act::MediaVolume) {
+            let native = self.native_media_volume();
+            let level = native.map(player_volume::Volume::fraction).or_else(|| {
+                self.media_audio.as_ref()?.state().map(|(level, _)| level)
+            });
+            if let Some(level) = level {
+                let next = wheel_volume(level, delta);
+                if next != level {
+                    self.set_media_volume(native.is_some(), next);
+                    self.render();
+                }
+            }
+        } else if y < crate::ui::CONTENT_Y {
             // over the tab row: switch pages
             let pages: Vec<_> = self.visible_pages().collect();
             if let Some(i) = pages.iter().position(|p| *p == self.page) {
@@ -3983,6 +3994,18 @@ impl App {
 
     // ------------------------------------------------------------ controls --
 
+    fn set_media_volume(&mut self, player: bool, fraction: f32) {
+        if player {
+            if let Some(volume) = self.native_volume {
+                self.native_volume = Some(volume.with_fraction(fraction));
+                self.player_volume.set_volume(fraction);
+            }
+        } else if let Some(audio) = &self.media_audio {
+            audio.set_volume(fraction);
+            self.media_volume = audio.state();
+        }
+    }
+
     fn read_media_volume(&mut self) {
         self.media_audio = sys::AppAudio::for_source(&self.mstate.source_app_id);
         self.media_volume = self.media_audio.as_ref().and_then(sys::AppAudio::state);
@@ -4227,7 +4250,7 @@ mod preview {
         let hotkey = a.rect_of(Act::AddHotkey).unwrap();
         assert!(add.y + add.h < TALL_EXP_H && hotkey.y + hotkey.h < TALL_EXP_H);
         for _ in 0..a.max_app_grid_row() {
-            a.on_wheel(120, 170);
+            a.on_wheel(120, 0, 170);
         }
         assert!(a.rect_of(Act::Launch(0)).is_some());
         assert!(a.rect_of(Act::Launch(last)).is_none());
@@ -4255,7 +4278,7 @@ mod preview {
         assert_eq!(a.rect_of(Act::AddHotkey), Some(hotkey));
         assert!(a.rect_of(Act::AppGridScroll).is_some());
 
-        a.on_wheel(120 * a.max_app_grid_row() as i32, 170);
+        a.on_wheel(120 * a.max_app_grid_row() as i32, 0, 170);
         assert!(a.rect_of(Act::Launch(31)).is_some_and(|tile| tile.y + tile.h < add.y));
         assert!(a.rect_of(Act::Launch(32)).is_none());
         let large = a.rect_of(Act::AppSmallIcons(false)).unwrap();
@@ -4280,7 +4303,7 @@ mod preview {
         assert_eq!(a.app_scroll, 21 - PICK_ROWS);
         assert!(a.rect_of(Act::AppPick(20)).is_some());
         assert!(a.entry_search && a.gfx.caret_rect().is_some());
-        a.on_wheel(120, 170);
+        a.on_wheel(120, 0, 170);
         assert_eq!(a.app_scroll, 20 - PICK_ROWS);
     }
 
@@ -4648,7 +4671,7 @@ mod preview {
         assert_eq!(app.rect_of(Act::ShelfAdd), Some(add));
         assert_eq!(app.rect_of(Act::ShelfOpenMode), Some(mode));
 
-        app.on_wheel(240, 170);
+        app.on_wheel(240, 0, 170);
         assert_eq!(app.shelf_row, 0);
         assert!(app.rect_of(Act::ShelfItem(0)).is_some());
         assert!(app.rect_of(Act::ShelfItem(last)).is_none());
@@ -4683,7 +4706,7 @@ mod preview {
         assert_eq!(app.rect_of(Act::ShelfAdd), Some(add));
         assert_eq!(app.rect_of(Act::ShelfOpenMode), Some(mode));
 
-        app.on_wheel(-120 * app.max_shelf_row() as i32, 170);
+        app.on_wheel(-120 * app.max_shelf_row() as i32, 0, 170);
         assert!(app.rect_of(Act::ShelfItem(last)).is_some());
         let first = app.shelf_start();
         let row = app.rect_of(Act::ShelfItem(first)).unwrap();
@@ -4803,7 +4826,7 @@ mod preview {
         let first = a.rect_of(Act::StatusOpenDisk(2)).unwrap();
         assert_eq!(a.hit_at(first.cx(), first.cy()), Some(Act::StatusOpenDisk(2)));
         assert!(a.rect_of(Act::StatusOpenDisk(10)).is_none());
-        a.on_wheel(-120, 160);
+        a.on_wheel(-120, 0, 160);
         assert!(a.status_scroll > 0);
         let settings = a.rect_of(Act::StatusSettings).unwrap();
         assert!(settings.y > TALL_EXP_H * 0.85 && settings.y + settings.h < TALL_EXP_H);
@@ -4961,6 +4984,15 @@ mod preview {
         app.on_lbutton_up(x, y);
         let (level, muted) = unsafe { (mixer.GetMasterVolume().unwrap(), mixer.GetMute().unwrap().as_bool()) };
         assert!((level - 0.35).abs() < 0.02 && !muted);
+        let actual_level = || unsafe { mixer.GetMasterVolume().unwrap() };
+        let step = WHEEL_DELTA as i32;
+        app.on_wheel(step, x, y);
+        app.on_wheel(step, x, y);
+        assert!((actual_level() - level - 0.10).abs() < 0.002);
+        app.on_wheel(-step, mute.cx() as i32, mute.cy() as i32);
+        assert!((actual_level() - level - 0.10).abs() < 0.002);
+        app.on_wheel(-2 * step, x, y);
+        assert!((actual_level() - level).abs() < 0.002);
         app.on_lbutton_down(mute.cx() as i32, mute.cy() as i32);
         app.on_lbutton_up(mute.cx() as i32, mute.cy() as i32);
         assert!(unsafe { mixer.GetMute() }.unwrap().as_bool());

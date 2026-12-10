@@ -153,6 +153,15 @@ impl Handle {
         if state.watch.is_some() {
             change.fraction = change.fraction.or(state.pending.fraction);
             change.muted = change.muted.or(state.pending.muted);
+            // A queued window notification may arrive between two wheel events.
+            if let Some(volume) = state.volume.as_mut() {
+                if let Some(fraction) = change.fraction {
+                    *volume = volume.with_fraction(fraction);
+                }
+                if let Some(muted) = change.muted {
+                    volume.muted = muted;
+                }
+            }
             state.pending = change;
             state.revision += 1;
             let _ = self.wake.try_send(());
@@ -346,9 +355,9 @@ mod tests {
     fn native_player_volume_syncs_both_ways() {
         let handle = Handle::start(0);
         let mut tested = false;
-        let wait_for = |check: &dyn Fn(Volume) -> bool| {
+        let wait_for = |target: Target, check: &dyn Fn(Volume) -> bool| {
             for _ in 0..40 {
-                if let Some(value) = handle.volume().filter(|volume| check(*volume)) {
+                if let Some(value) = handle.volume().filter(|volume| check(*volume) && target.read().is_some_and(check)) {
                     return value;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -361,22 +370,22 @@ mod tests {
             assert!(handle.watch(Some(&source)));
             let target = Target::find(player, &source).expect(env);
             let initial = target.read().unwrap();
-            wait_for(&|v| v == initial);
+            wait_for(target, &|v| v == initial);
 
             handle.set_volume(0.30);
-            wait_for(&|v| (v.fraction() - 0.30).abs() < 0.015 && !v.muted);
+            wait_for(target, &|v| (v.fraction() - 0.30).abs() < 0.015 && !v.muted);
             assert!((target.read().unwrap().fraction() - 0.30).abs() < 0.015);
             handle.set_mute(true);
-            wait_for(&|v| v.muted);
+            wait_for(target, &|v| v.muted);
             assert!(target.read().unwrap().muted);
             target.write(target.read().unwrap(), Change {
                 fraction: Some(0.65), muted: Some(false)
             });
-            wait_for(&|v| (v.fraction() - 0.65).abs() < 0.015 && !v.muted);
+            wait_for(target, &|v| (v.fraction() - 0.65).abs() < 0.015 && !v.muted);
 
             if player == Player::Foobar {
                 handle.set_volume(0.0);
-                let minimum = wait_for(&|v| v.fraction() == 0.0);
+                let minimum = wait_for(target, &|v| v.fraction() == 0.0 && v.muted);
                 assert!(minimum.muted);
             }
         }

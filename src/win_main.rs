@@ -314,7 +314,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 y: hi(lp),
             };
             let _ = ScreenToClient(hwnd, &mut p);
-            a.on_wheel(delta, p.y);
+            a.on_wheel(delta, p.x, p.y);
         }
         WM_KEYDOWN if a.on_shelf_key(wp.0 as u16) => {}
         WM_CHAR => a.on_char(wp.0 as u16),
