@@ -21,6 +21,8 @@ mod chrome_volume;
 mod hotkey;
 #[cfg(windows)]
 mod ime;
+#[cfg(windows)]
+mod options;
 mod cal;
 mod cast;
 mod game;

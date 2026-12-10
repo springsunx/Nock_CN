@@ -449,7 +449,7 @@ pub fn tab_rects(hidden_tabs: u16) -> Vec<(Page, Rect)> {
     let widths: Vec<_> = PAGES.into_iter().filter(|p| p.visible(hidden_tabs))
         .map(|p| (p, tab_label(p).chars().count() as f32 * 12.0 + 16.0)).collect();
     let total: f32 = widths.iter().map(|(_, w)| w).sum();
-    let (left, right) = (46.0, EXP_W - 46.0);
+    let (left, right) = (46.0, EXP_W - 72.0);
     let gaps = widths.len().saturating_sub(1) as f32;
     let gap = ((right - left - total) / gaps.max(1.0)).clamp(2.0, 12.0);
     let used = total + gap * gaps;
@@ -473,6 +473,13 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     hits.push(Hit { r: pin, act: Act::Pin });
     let pc = if a.pinned { a.accent } else if hot(a, Act::Pin) { T1 } else { T3 };
     g.icon('\u{E718}', pin, &f.icon14, pc.fade(ca));
+
+    let settings = Rect::new(EXP_W - 68.0, 8.0, 26.0, 28.0);
+    hits.push(Hit { r: settings, act: Act::Options });
+    if hot(a, Act::Options) {
+        g.fill_rrect(settings, 10.0, HOVER.fade(ca));
+    }
+    g.icon('\u{E713}', settings, &f.icon14, (if hot(a, Act::Options) { T1 } else { T2 }).fade(ca));
 
     let chev = Rect::new(EXP_W - 40.0, 8.0, 28.0, 28.0);
     hits.push(Hit { r: chev, act: Act::Collapse });

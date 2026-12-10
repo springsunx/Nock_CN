@@ -316,7 +316,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_DPICHANGED => a.on_display_change((wp.0 & 0xffff) as f32 / 96.0),
-        WM_DISPLAYCHANGE => a.on_display_change(sys::scale_of(sys::pick_monitor(a.cfg.monitor))),
+        WM_DISPLAYCHANGE => {
+            a.on_display_change(sys::scale_of(sys::pick_monitor(a.cfg.monitor)));
+            options::display_changed(a);
+        }
         WM_TRAY => on_tray(hwnd, a, lp),
         WM_DESTROY => {
             sys::reserve_top(hwnd, &RECT::default(), 0);
@@ -327,13 +330,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == player_volume::WM_PLAYER_VOLUME => a.on_player_volume(),
         m if m == app::WM_SHELF_FOLDER => a.on_shelf_folder_ready(),
         m if m == app::WM_DISK_SPACE => a.on_disk_space_ready(),
+        m if m == options::WM_OPEN => options::open(a),
         m if m == radio::WM_RADIO => a.on_radio(),
         m if m == radio::WM_BTDONE => a.on_bt_done(wp.0 != 0),
         m if m == sys::WM_POP => a.on_pop_data(),
         m if m == sys::WM_EDGE => a.on_edge(),
         m if m == sys::WM_FSCHK => a.on_fullscreen_check(),
         m if m == sys::WM_APPLIST => a.on_app_list(),
-        m if m == sys::WM_UPDATE => on_update(hwnd, wp.0),
+        m if m == sys::WM_UPDATE => {
+            options::update_finished(a);
+            on_update(options::visible_window(a).unwrap_or(hwnd), wp.0);
+        }
         m if m == sys::WM_MIC => a.update_call(),
         m if m == sys::WM_BRIGHT => a.on_brightness(wp.0 != 0, lp.0 as u32),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -394,210 +401,25 @@ fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
     }
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let auto = if sys::autostart_enabled() {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            5,
-            if a.tucked { w!("显示刘海  (Ctrl+Alt+H)") } else { w!("隐藏刘海  (Ctrl+Alt+H)") },
-        );
-        let c24 = if a.cfg.clock_24h { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | c24, 11, w!("24 小时制"));
-        let tb = if a.cfg.top_bar { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | tb, 7, w!("顶部栏"));
-        let st = if a.cfg.stats { MF_CHECKED } else { MF_UNCHECKED };
-        let fh = if a.cfg.fs_hide { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | fh, 16, w!("全屏应用中隐藏"));
-        let ah = if a.cfg.auto_hide { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | ah, 50, w!("自动隐藏（鼠标移到屏幕顶边时显示）"));
-        if let Ok(sub) = CreatePopupMenu() {
-            let hidden = a.cfg.hidden_tabs;
-            let last_visible = hidden.count_ones() == (app::PAGES.len() - 1) as u32;
-            for (i, page) in app::PAGES.into_iter().enumerate() {
-                let visible = page.visible(hidden);
-                let mut flags = MF_STRING | if visible { MF_CHECKED } else { MF_UNCHECKED };
-                if visible && last_visible {
-                    flags |= MF_GRAYED;
-                }
-                let _ = AppendMenuW(sub, flags, 120 + i, &HSTRING::from(ui::tab_label(page)));
-            }
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("显示标签页"));
-        }
-        let sh = if a.cfg.smart_hide { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | sh, 51, w!("被窗口遮挡时淡出"));
-        let ac = if a.cfg.auto_close { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | ac, 17, w!("鼠标移出时收起面板"));
-        let sm = if a.cfg.smart { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | sm, 18, w!("智能提示（电量、休息、复制链接）"));
-        let ss = if a.cfg.smart_sound { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | ss, 19, w!("会议、低电量和休息提示音"));
-        let ab = if a.cfg.auto_break { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | ab, 13, w!("专注结束后自动休息 5 分钟"));
-        let _ = AppendMenuW(menu, MF_STRING | st, 10, w!("在顶部栏显示 CPU 和内存"));
-        let res = if a.cfg.reserve_space { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | res, 6, w!("隐藏顶部栏时预留屏幕空间"));
-        if let Ok(sub) = CreatePopupMenu() {
-            let cur = a.cfg.buddy;
-            let mark = |id: u8| if cur == id { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(sub, MF_STRING | mark(0), 20, w!("关闭"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(5), 25, w!("机器人（默认）"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(2), 22, w!("小猫"));
-            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(sub, MF_STRING | mark(6), 26, w!("浪人（像素风，会说话）"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(7), 27, w!("快递员（像素风，会说话）"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(8), 28, w!("死灵法师（像素风，会说话）"));
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("桌面伙伴"));
-        }
-        if let Ok(sub) = CreatePopupMenu() {
-            let cur = a.cfg.idle_glance;
-            let mark = |id: u8| if cur == id { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(sub, MF_STRING | mark(0), 90, w!("关闭"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(1), 91, w!("剩余任务"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(2), 92, w!("今日专注时长"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(3), 93, w!("CPU 和内存"));
-            let _ = AppendMenuW(sub, MF_STRING | mark(4), 94, w!("下一场会议"));
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("常驻速览"));
-        }
-        let fb = if a.cfg.idle_focus_bar { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | fb, 95, w!("在刘海显示专注进度"));
-        let dl = if a.cfg.day_line { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | dl, 96, w!("在刘海显示工作日进度"));
-        let ic = if a.cfg.idle_cycle { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | ic, 97, w!("在刘海上滚动切换时间、日期和任务"));
-        let sd = if a.cfg.state_dot { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | sd, 98, w!("在刘海显示状态点（麦克风、电池、专注）"));
-        let pk = if a.cfg.peek { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | pk, 99, w!("让桌面伙伴偶尔从刘海探头"));
-        if let Ok(sub) = CreatePopupMenu() {
-            let on = if a.cfg.scenes { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(sub, MF_STRING | on, 30, w!("偶尔播放小剧场"));
-            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(sub, MF_STRING, 31, w!("播放：对决"));
-            let _ = AppendMenuW(sub, MF_STRING, 32, w!("播放：夺宝"));
-            let _ = AppendMenuW(sub, MF_STRING, 33, w!("播放：联手"));
-            let _ = AppendMenuW(sub, MF_STRING, 34, w!("播放：黄昏决斗"));
-            let _ = AppendMenuW(sub, MF_STRING, 35, w!("播放：复活"));
-            let _ = AppendMenuW(sub, MF_STRING, 36, w!("播放：巷战"));
-            let _ = AppendMenuW(sub, MF_STRING, 38, w!("播放：哈利对战伏地魔"));
-            let _ = AppendMenuW(sub, MF_STRING, 39, w!("播放：猫头鹰送信"));
-            let _ = AppendMenuW(sub, MF_STRING, 40, w!("播放：哈利和朋友对战伏地魔"));
-            let _ = AppendMenuW(sub, MF_STRING, 41, w!("播放：魁地奇"));
-            let _ = AppendMenuW(sub, MF_STRING, 42, w!("播放：摄魂怪"));
-            let _ = AppendMenuW(sub, MF_STRING, 43, w!("播放：周五部署"));
-            let _ = AppendMenuW(sub, MF_STRING, 44, w!("播放：你静音了"));
-            let _ = AppendMenuW(sub, MF_STRING, 45, w!("播放：电量告急"));
-            let _ = AppendMenuW(sub, MF_STRING, 37, w!("播放：板球六分球")); // scene 6
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("小剧场"));
-        }
-        if let Ok(sub) = CreatePopupMenu() {
-            let cur = a.cfg.clock_style;
-            for (i, name) in [w!("数字"), w!("指针"), w!("二进制"), w!("周五倒计时")].into_iter().enumerate() {
-                let m = if cur as usize == i { MF_CHECKED } else { MF_UNCHECKED };
-                let _ = AppendMenuW(sub, MF_STRING | m, 60 + i, name);
-            }
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("时钟样式"));
-        }
-        if let Ok(sub) = CreatePopupMenu() {
-            let cur = a.cfg.water_min;
-            for (i, (mins, name)) in [(0u16, w!("关闭")), (30, w!("每 30 分钟")), (45, w!("每 45 分钟")), (60, w!("每小时")), (90, w!("每 90 分钟"))].into_iter().enumerate() {
-                let m = if cur == mins { MF_CHECKED } else { MF_UNCHECKED };
-                let _ = AppendMenuW(sub, MF_STRING | m, 70 + i, name);
-            }
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("喝水提醒"));
-        }
-        if let Ok(sub) = CreatePopupMenu() {
-            let cur = a.cfg.eye_min;
-            for (i, (mins, name)) in [(0u16, w!("关闭")), (20, w!("每 20 分钟")), (30, w!("每 30 分钟")), (45, w!("每 45 分钟"))].into_iter().enumerate() {
-                let m = if cur == mins { MF_CHECKED } else { MF_UNCHECKED };
-                let _ = AppendMenuW(sub, MF_STRING | m, 80 + i, name);
-            }
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("远眺护眼提醒"));
-        }
-        let mons = sys::monitors().len();
-        if mons > 1 {
-            if let Ok(sub) = CreatePopupMenu() {
-                let cur = a.cfg.monitor as usize;
-                let _ = AppendMenuW(sub, MF_STRING | if cur == 0 { MF_CHECKED } else { MF_UNCHECKED }, 100, w!("主显示器"));
-                for i in 1..=mons.min(16) {
-                    let m = if cur == i { MF_CHECKED } else { MF_UNCHECKED };
-                    let _ = AppendMenuW(sub, MF_STRING | m, 100 + i, &HSTRING::from(format!("显示器 {i}")));
-                }
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("选择显示器"));
-            }
-        }
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("选项"));
+        let notch = if a.tucked { w!("显示刘海\tCtrl+Alt+H") } else { w!("隐藏刘海\tCtrl+Alt+H") };
+        let _ = AppendMenuW(menu, MF_STRING, 5, notch);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING | auto, 1, w!("随 Windows 启动"));
-        let sm = if a.cfg.start_menu { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | sm, 14, w!("在开始菜单和搜索中显示"));
-        let _ = AppendMenuW(menu, MF_STRING, 2, w!("编辑固定的应用"));
-        let _ = AppendMenuW(menu, MF_STRING, 3, w!("重新加载固定的应用"));
-        let _ = AppendMenuW(menu, MF_STRING, 4, w!("打开设置文件夹"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 15, w!("查看上游版本"));
-        let _ = AppendMenuW(menu, MF_STRING, 9, w!("退出"));
+        let _ = AppendMenuW(menu, MF_STRING, 9, w!("退出 Nock"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
+            menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None,
         );
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
 
         match cmd.0 {
-            1 => sys::set_autostart(!sys::autostart_enabled()),
-            2 => sys::open(
-                "notepad.exe",
-                &format!("\"{}\"", store::apps_path().display()),
-            ),
-            3 => a.reload_apps(),
+            1 => options::request_open(hwnd),
             5 => a.toggle_tucked(),
-            6 => a.toggle_reserve(),
-            7 => a.toggle_top_bar(),
-            10 => a.toggle_stats(),
-            11 => a.toggle_clock24(),
-            13 => a.toggle_auto_break(),
-            16 => a.toggle_fs_hide(),
-            17 => a.toggle_auto_close(),
-            50 => a.toggle_auto_hide(),
-            51 => a.toggle_smart_hide(),
-            18 => a.toggle_smart(),
-            19 => a.toggle_smart_sound(),
-            14 => {
-                a.cfg.start_menu = !a.cfg.start_menu;
-                store::save_config(&a.cfg);
-                sys::sync_start_menu(a.cfg.start_menu);
-            }
-            4 => sys::open(&store::data_dir().to_string_lossy(), ""),
-            15 => sys::check_update(hwnd.0 as isize),
-            20..=29 => a.set_buddy((cmd.0 - 20) as u8),
-            90..=94 => a.set_idle_glance((cmd.0 - 90) as u8),
-            95 => a.toggle_idle_focus_bar(),
-            96 => a.toggle_day_line(),
-            97 => a.toggle_idle_cycle(),
-            98 => a.toggle_state_dot(),
-            99 => a.toggle_peek(),
-            30 => a.toggle_scenes(),
-            60..=63 => a.set_clock_style((cmd.0 - 60) as u8),
-            80..=83 => a.set_eye_min([0u16, 20, 30, 45][(cmd.0 - 80) as usize]),
-            70..=74 => a.set_water_min([0u16, 30, 45, 60, 90][(cmd.0 - 70) as usize]),
-            100..=116 => a.set_monitor((cmd.0 - 100) as u8),
-            120..=129 => a.toggle_tab(app::PAGES[(cmd.0 - 120) as usize]),
-            31..=45 => a.play_scene((cmd.0 - 31) as usize),
             9 => {
-                // Clean up, then end the process outright so no helper thread,
-                // hook or COM apartment can keep notch.exe alive.
                 let _ = DestroyWindow(hwnd);
                 quit_now(hwnd);
             }
@@ -617,6 +439,7 @@ mod tests {
             ("player volume", player_volume::WM_PLAYER_VOLUME),
             ("shelf folder", app::WM_SHELF_FOLDER),
             ("disk space", app::WM_DISK_SPACE),
+            ("options", options::WM_OPEN),
             ("brightness", sys::WM_BRIGHT),
             ("tray", WM_TRAY),
             ("radio", radio::WM_RADIO),

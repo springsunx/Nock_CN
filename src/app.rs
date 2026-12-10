@@ -173,6 +173,7 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
+    Options,
     Collapse,
     Pin,
     AutoHide,
@@ -336,6 +337,7 @@ pub struct Skip {
 
 pub struct App {
     pub(crate) ime: crate::ime::ImeCaret,
+    pub(crate) options: Option<crate::options::Options>,
     pub hwnd: HWND,
     pub gfx: Gfx,
     pub scale: f32,
@@ -574,6 +576,7 @@ impl App {
         let page = PAGES.into_iter().find(|p| p.visible(cfg.hidden_tabs)).unwrap_or(Page::Media);
         let mut a = App {
             ime: crate::ime::ImeCaret::default(),
+            options: None,
             hwnd,
             gfx,
             scale,
@@ -1815,7 +1818,8 @@ impl App {
             return;
         }
         let Some(label) = self.panel_tip_text() else { return };
-        let Some(hit) = self.hot.and_then(|act| self.rect_of(act)) else { return };
+        let Some(act) = self.hot else { return };
+        let Some(hit) = self.rect_of(act) else { return };
         let mut cursor = POINT::default();
         let mut bounds = RECT::default();
         let found = unsafe { GetCursorPos(&mut cursor).is_ok() && GetWindowRect(self.hwnd, &mut bounds).is_ok() };
@@ -1823,14 +1827,15 @@ impl App {
             (cursor.x - bounds.left) as f32 / self.scale,
             (cursor.y - bounds.top) as f32 / self.scale,
         ) {
-            let anchor = bounds.left + (hit.cx() * self.scale).round() as i32;
-            self.show_panel_tip(label, anchor, bounds.bottom);
+            let anchor = panel_tip_anchor(act, hit, bounds, self.scale);
+            self.show_panel_tip(label, anchor.x, anchor.y);
         }
     }
 
     fn panel_tip_text(&self) -> Option<&'static str> {
         match self.hot {
             Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
+            Some(Act::Options) if self.expanded => Some("选项"),
             Some(act) if self.expanded && self.page == Page::Media => match act {
                 Act::Prev => Some("上一首"),
                 Act::Next => Some("下一首"),
@@ -2185,6 +2190,7 @@ impl App {
 
     pub(crate) fn do_act(&mut self, act: Act, x: f32) {
         match act {
+            Act::Options => crate::options::request_open(self.hwnd),
             Act::Collapse => {
                 self.pinned = false;
                 self.set_expanded(false);
@@ -3949,6 +3955,17 @@ impl App {
     }
 }
 
+fn panel_tip_anchor(act: Act, hit: Rect, bounds: RECT, scale: f32) -> POINT {
+    POINT {
+        x: bounds.left + (hit.cx() * scale).round() as i32,
+        y: if act == Act::Options {
+            bounds.top + ((hit.y + hit.h) * scale).round() as i32
+        } else {
+            bounds.bottom
+        },
+    }
+}
+
 /// Make the album colour usable as an accent on black (never too dark/dull).
 struct Hint {
     msg: &'static str,
@@ -4057,6 +4074,17 @@ fn delete_word(buf: &mut Vec<u16>) {
 #[cfg(test)]
 mod smart_tests {
     use super::*;
+
+    #[test]
+    fn options_tip_stays_under_gear_at_both_panel_heights() {
+        let gear = Rect::new(EXP_W - 68.0, 8.0, 26.0, 28.0);
+        for height in [EXP_H, TALL_EXP_H] {
+            let bounds = RECT { left: -900, top: 100, right: 0, bottom: 100 + (height * 1.5) as i32 };
+            let tip = panel_tip_anchor(Act::Options, gear, bounds, 1.5);
+            assert_eq!((tip.x, tip.y), (-82, 154));
+            assert_eq!(panel_tip_anchor(Act::MediaVolume, gear, bounds, 1.5).y, bounds.bottom);
+        }
+    }
 
     #[test]
     fn ctrl_backspace_deletes_a_word() {

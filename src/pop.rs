@@ -351,7 +351,7 @@ impl App {
         self.raise_windows();
     }
 
-    pub(crate) fn show_panel_tip(&mut self, label: &str, anchor: i32, notch_bottom: i32) {
+    pub(crate) fn show_panel_tip(&mut self, label: &str, anchor: i32, anchor_bottom: i32) {
         let Some(p) = self.pop.as_mut() else { return };
         if p.kind.is_some() {
             return;
@@ -368,7 +368,7 @@ impl App {
         g.text(label, box_rect, &g.fonts.small, Color::white(0.96), Align::Center);
         let _ = g.end();
         let x = (anchor - pw / 2).clamp(self.mon.left, (self.mon.right - pw).max(self.mon.left));
-        let y = notch_bottom + (GAP * self.scale).round() as i32;
+        let y = anchor_bottom + (GAP * self.scale).round() as i32;
         let _ = g.present(p.hwnd, x, y, pw, ph);
         p.panel_tip = true;
         unsafe { let _ = ShowWindow(p.hwnd, SW_SHOWNOACTIVATE); }

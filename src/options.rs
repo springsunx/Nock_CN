@@ -1,0 +1,899 @@
+//! The modeless Windows options window. Controls apply changes through the same
+//! App methods as the main panel, then redraw from the resulting configuration.
+
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app::{App, Page, PAGES};
+use crate::gfx::{Align, Color, Gfx, Rect};
+use crate::{store, sys, ui};
+
+pub(crate) const WM_OPEN: u32 = WM_APP + 16;
+const WM_REPOSITION: u32 = WM_APP + 17;
+const WIDTH: f32 = 682.0;
+const HEIGHT: f32 = 472.0;
+const HEADER: f32 = 53.0;
+const FOOTER: f32 = 50.0;
+const BG: Color = Color::rgb(25, 24, 21);
+const SIDE: Color = Color::rgb(30, 29, 25);
+const GROUP: Color = Color::rgb(35, 34, 30);
+const HOVER: Color = Color::rgb(45, 43, 37);
+const LINE: Color = Color::rgb(57, 54, 46);
+const TEXT: Color = Color::rgb(242, 240, 235);
+const MUTED: Color = Color::rgb(185, 181, 170);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Category { Display, Tabs, Clock, Focus, Buddy, System }
+
+const CATEGORIES: [(Category, &str, char); 6] = [
+    (Category::Display, "显示", '\u{E7F4}'),
+    (Category::Tabs, "标签页", '\u{E8A9}'),
+    (Category::Clock, "顶部栏与时钟", '\u{E916}'),
+    (Category::Focus, "提醒与专注", '\u{EA8F}'),
+    (Category::Buddy, "桌面伙伴", '\u{E716}'),
+    (Category::System, "应用与系统", '\u{E713}'),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
+    FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound,
+    AutoBreak, Peek, Scenes, Autostart, StartMenu,
+}
+
+impl Switch {
+    fn value(self, config: &store::Config, autostart: bool) -> bool {
+        match self {
+            Self::AutoHide => config.auto_hide,
+            Self::Fullscreen => config.fs_hide,
+            Self::Covered => config.smart_hide,
+            Self::AutoClose => config.auto_close,
+            Self::TopBar => config.top_bar,
+            Self::Stats => config.stats,
+            Self::Reserve => config.reserve_space,
+            Self::Clock24 => config.clock_24h,
+            Self::FocusProgress => config.idle_focus_bar,
+            Self::WorkProgress => config.day_line,
+            Self::IdleCycle => config.idle_cycle,
+            Self::StateDot => config.state_dot,
+            Self::SmartHints => config.smart,
+            Self::HintSound => config.smart_sound,
+            Self::AutoBreak => config.auto_break,
+            Self::Peek => config.peek,
+            Self::Scenes => config.scenes,
+            Self::Autostart => autostart,
+            Self::StartMenu => config.start_menu,
+        }
+    }
+
+    fn toggle(self, app: &mut App) {
+        match self {
+            Self::AutoHide => app.toggle_auto_hide(),
+            Self::Fullscreen => app.toggle_fs_hide(),
+            Self::Covered => app.toggle_smart_hide(),
+            Self::AutoClose => app.toggle_auto_close(),
+            Self::TopBar => app.toggle_top_bar(),
+            Self::Stats => app.toggle_stats(),
+            Self::Reserve => app.toggle_reserve(),
+            Self::Clock24 => app.toggle_clock24(),
+            Self::FocusProgress => app.toggle_idle_focus_bar(),
+            Self::WorkProgress => app.toggle_day_line(),
+            Self::IdleCycle => app.toggle_idle_cycle(),
+            Self::StateDot => app.toggle_state_dot(),
+            Self::SmartHints => app.toggle_smart(),
+            Self::HintSound => app.toggle_smart_sound(),
+            Self::AutoBreak => app.toggle_auto_break(),
+            Self::Peek => app.toggle_peek(),
+            Self::Scenes => app.toggle_scenes(),
+            Self::Autostart => {
+                sys::set_autostart(!sys::autostart_enabled());
+                if let Some(options) = &mut app.options {
+                    options.autostart = sys::autostart_enabled();
+                }
+            }
+            Self::StartMenu => {
+                app.cfg.start_menu = !app.cfg.start_menu;
+                store::save_config(&app.cfg);
+                sys::sync_start_menu(app.cfg.start_menu);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice { Monitor, ClockStyle, Glance, Water, Eyes, Buddy, Scene }
+
+const CLOCKS: &[(u16, &str)] = &[(0, "数字"), (1, "指针"), (2, "二进制"), (3, "周五倒计时")];
+const GLANCES: &[(u16, &str)] = &[
+    (0, "关闭"), (1, "剩余任务"), (2, "今日专注时长"), (3, "CPU 和内存"), (4, "下一场会议"),
+];
+const WATER: &[(u16, &str)] = &[(0, "关闭"), (30, "每 30 分钟"), (45, "每 45 分钟"), (60, "每小时"), (90, "每 90 分钟")];
+const EYES: &[(u16, &str)] = &[(0, "关闭"), (20, "每 20 分钟"), (30, "每 30 分钟"), (45, "每 45 分钟")];
+const BUDDIES: &[(u16, &str)] = &[
+    (0, "关闭"), (5, "机器人（默认）"), (2, "小猫"), (6, "浪人"), (7, "快递员"), (8, "死灵法师"),
+];
+const SCENES: &[(u16, &str)] = &[
+    (0, "对决"), (1, "夺宝"), (2, "联手"), (3, "黄昏决斗"), (4, "复活"), (5, "巷战"),
+    (7, "哈利对战伏地魔"), (8, "猫头鹰送信"), (9, "哈利和朋友对战伏地魔"), (10, "魁地奇"),
+    (11, "摄魂怪"), (12, "周五部署"), (13, "你静音了"), (14, "电量告急"), (6, "板球六分球"),
+];
+
+impl Choice {
+    fn entries(self) -> &'static [(u16, &'static str)] {
+        match self {
+            Self::Monitor => &[],
+            Self::ClockStyle => CLOCKS,
+            Self::Glance => GLANCES,
+            Self::Water => WATER,
+            Self::Eyes => EYES,
+            Self::Buddy => BUDDIES,
+            Self::Scene => SCENES,
+        }
+    }
+
+    fn value(self, cfg: &store::Config, options: &Options) -> u16 {
+        match self {
+            Self::Monitor => if cfg.monitor > 1 && cfg.monitor <= options.monitors { cfg.monitor as u16 } else { 0 },
+            Self::ClockStyle => cfg.clock_style as u16,
+            Self::Glance => cfg.idle_glance as u16,
+            Self::Water => cfg.water_min,
+            Self::Eyes => cfg.eye_min,
+            Self::Buddy => cfg.buddy as u16,
+            Self::Scene => options.scene,
+        }
+    }
+
+    fn label(self, value: u16) -> String {
+        if self == Self::Monitor {
+            if value == 0 { "主显示器".into() } else { format!("显示器 {value}") }
+        } else {
+            self.entries().iter().find(|&&(id, _)| id == value)
+                .map_or("—", |&(_, label)| label).to_owned()
+        }
+    }
+
+    fn apply(self, app: &mut App, value: u16) {
+        match self {
+            Self::Monitor => app.set_monitor(value as u8),
+            Self::ClockStyle => app.set_clock_style(value as u8),
+            Self::Glance => app.set_idle_glance(value as u8),
+            Self::Water => app.set_water_min(value),
+            Self::Eyes => app.set_eye_min(value),
+            Self::Buddy => app.set_buddy(value as u8),
+            Self::Scene => {
+                if let Some(options) = &mut app.options {
+                    options.scene = value;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command { OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Category(Category),
+    Toggle(Switch),
+    Pick(Choice),
+    Tab(Page),
+    Run(Command),
+    Close,
+}
+
+struct Row { label: &'static str, detail: &'static str, action: Action }
+
+const fn row(label: &'static str, action: Action) -> Row { Row { label, detail: "", action } }
+const fn toggle(label: &'static str, switch: Switch) -> Row { row(label, Action::Toggle(switch)) }
+const fn detail(label: &'static str, text: &'static str, switch: Switch) -> Row {
+    Row { label, detail: text, action: Action::Toggle(switch) }
+}
+const fn pick(label: &'static str, choice: Choice) -> Row { row(label, Action::Pick(choice)) }
+
+struct Group { title: &'static str, rows: &'static [Row] }
+
+impl Category {
+    fn groups(self) -> &'static [Group] {
+        match self {
+            Self::Display => const { &[
+                Group { title: "", rows: &[
+                    detail("自动隐藏", "鼠标移到屏幕顶边时显示刘海", Switch::AutoHide),
+                    toggle("全屏应用中隐藏", Switch::Fullscreen),
+                    toggle("被窗口遮挡时淡出", Switch::Covered),
+                    toggle("鼠标移出时收起面板", Switch::AutoClose),
+                ] },
+                Group { title: "", rows: &[pick("显示器", Choice::Monitor)] },
+            ] },
+            Self::Tabs => &[],
+            Self::Clock => const { &[
+                Group { title: "", rows: &[
+                    toggle("顶部栏", Switch::TopBar),
+                    toggle("在顶部栏显示 CPU 和内存", Switch::Stats),
+                    toggle("隐藏顶部栏时预留屏幕空间", Switch::Reserve),
+                    toggle("24 小时制", Switch::Clock24),
+                    pick("时钟样式", Choice::ClockStyle),
+                ] },
+                Group { title: "刘海速览", rows: &[
+                    pick("常驻速览", Choice::Glance),
+                    toggle("显示专注进度", Switch::FocusProgress),
+                    toggle("显示工作日进度", Switch::WorkProgress),
+                    toggle("滚动切换时间、日期和任务", Switch::IdleCycle),
+                    detail("显示状态点", "麦克风、电池、专注状态", Switch::StateDot),
+                ]},
+            ] },
+            Self::Focus => const { &[
+                Group { title: "", rows: &[
+                    detail("智能提示", "低电量、休息、复制链接", Switch::SmartHints),
+                    toggle("会议、低电量和休息提示音", Switch::HintSound),
+                    toggle("专注结束后自动休息 5 分钟", Switch::AutoBreak),
+                ] },
+                Group { title: "", rows: &[pick("喝水提醒", Choice::Water), pick("远眺护眼提醒", Choice::Eyes)] },
+            ] },
+            Self::Buddy => const { &[
+                Group { title: "", rows: &[pick("桌面伙伴", Choice::Buddy), toggle("偶尔从刘海探头", Switch::Peek)] },
+                Group { title: "", rows: &[toggle("偶尔播放小剧场", Switch::Scenes), pick("播放小剧场", Choice::Scene)] },
+            ] },
+            Self::System => const { &[
+                Group { title: "", rows: &[toggle("随 Windows 启动", Switch::Autostart), toggle("在开始菜单和搜索中显示", Switch::StartMenu)] },
+                Group { title: "", rows: &[
+                    row("编辑固定的应用", Action::Run(Command::EditApps)),
+                    row("重新加载固定的应用", Action::Run(Command::ReloadApps)),
+                    row("查看上游版本", Action::Run(Command::CheckUpdate)),
+                ] },
+            ] },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hit { rect: Rect, action: Action, content: bool }
+
+pub(crate) struct Options {
+    hwnd: HWND,
+    gfx: Gfx,
+    scale: f32,
+    width: f32,
+    height: f32,
+    monitors: u8,
+    autostart: bool,
+    scene: u16,
+    category: Category,
+    scroll: f32,
+    scroll_max: f32,
+    track: Option<Rect>,
+    scroll_grab: Option<f32>,
+    hits: Vec<Hit>,
+    hot: Option<Action>,
+    focus: Option<Action>,
+    tracking: bool,
+    status: &'static str,
+}
+
+fn screen_work_area(monitor: HMONITOR) -> RECT {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { let _ = GetMonitorInfoW(monitor, &mut info); }
+    if info.rcWork.right > info.rcWork.left {
+        info.rcWork
+    } else {
+        RECT { left: 0, top: 0, right: 800, bottom: 600 }
+    }
+}
+
+fn metrics(work: RECT, scale: f32) -> (f32, f32) {
+    (
+        WIDTH.min(((work.right - work.left) as f32 / scale - 24.0).max(330.0)),
+        HEIGHT.min(((work.bottom - work.top) as f32 / scale - 24.0).max(280.0)),
+    )
+}
+
+impl Options {
+    fn new(monitor: HMONITOR) -> Result<Self> {
+        let scale = sys::scale_of(monitor);
+        let work = screen_work_area(monitor);
+        let (width, height) = metrics(work, scale);
+        let gfx = Gfx::new((width * scale).ceil() as i32, (height * scale).ceil() as i32, scale)?;
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+        let name = w!("NockOptionsWindow");
+        let hwnd = unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: hinst,
+                lpszClassName: name,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let (pw, ph) = ((width * scale) as i32, (height * scale) as i32);
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW, name, w!("Nock 选项"), WS_POPUP | WS_SYSMENU,
+                work.left + (work.right - work.left - pw) / 2,
+                work.top + (work.bottom - work.top - ph) / 2,
+                pw, ph, None, None, Some(hinst), None,
+            )?
+        };
+        Ok(Self {
+            hwnd, gfx, scale, width, height, monitors: monitor_count(),
+            autostart: sys::autostart_enabled(), scene: 0, category: Category::Display,
+            scroll: 0.0, scroll_max: 0.0, track: None, scroll_grab: None,
+            hits: Vec::new(), hot: None, focus: None, tracking: false, status: "",
+        })
+    }
+
+    fn side(&self) -> f32 { if self.width < 470.0 { 124.0 } else { 155.0 } }
+
+    fn view(&self) -> Rect {
+        Rect::new(self.side() + 16.0, 108.0, self.width - self.side() - 34.0, self.height - 170.0)
+    }
+
+    fn bounds(&self) -> RECT {
+        let mut bounds = RECT::default();
+        unsafe { let _ = GetWindowRect(self.hwnd, &mut bounds); }
+        bounds
+    }
+
+    fn reflow(&mut self, bounds: RECT, new_scale: Option<f32>) {
+        // A window can straddle two monitors. Resolve its screen from the full
+        // rectangle, and use the DPI Windows supplied during a DPI transition.
+        let monitor = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST) };
+        let work = screen_work_area(monitor);
+        let scale = new_scale.unwrap_or_else(|| sys::scale_of(monitor));
+        let (width, height) = metrics(work, scale);
+        if (self.width, self.height, self.scale) != (width, height, scale) {
+            if let Ok(gfx) = Gfx::new((width * scale).ceil() as i32, (height * scale).ceil() as i32, scale) {
+                (self.gfx, self.width, self.height, self.scale) = (gfx, width, height, scale);
+            }
+        }
+        let (pw, ph) = ((self.width * self.scale).round() as i32, (self.height * self.scale).round() as i32);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None,
+                bounds.left.clamp(work.left, (work.right - pw).max(work.left)),
+                bounds.top.clamp(work.top, (work.bottom - ph).max(work.top)),
+                pw, ph, SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+    }
+
+    fn paint(&mut self, cfg: &store::Config, accent: Color) -> Result<()> {
+        let (pw, ph) = ((self.width * self.scale).round() as i32, (self.height * self.scale).round() as i32);
+        let g = &self.gfx;
+        let f = &g.fonts;
+        let mut hits = Vec::new();
+        g.begin(pw, ph)?;
+        let bounds = Rect::new(0.5, 0.5, self.width - 1.0, self.height - 1.0);
+        g.fill_rrect(bounds, 20.0, BG);
+        let footer = self.height - FOOTER;
+        g.fill_rrect(Rect::new(1.0, HEADER, self.side() - 1.0, footer - HEADER), 0.0, SIDE);
+        g.fill_rrect(Rect::new(self.side(), HEADER, 1.0, footer - HEADER), 0.0, LINE);
+        g.fill_rrect(Rect::new(1.0, HEADER - 1.0, self.width - 2.0, 1.0), 0.0, LINE);
+        g.fill_rrect(Rect::new(1.0, footer, self.width - 2.0, 1.0), 0.0, LINE);
+        g.stroke_rrect(bounds, 20.0, LINE, 1.0);
+
+        let mark = Rect::new(19.0, 20.0, 23.0, 14.0);
+        g.stroke_rrect(mark, 7.0, LINE, 1.0);
+        g.fill_rrect(Rect::new(mark.cx() - 3.5, mark.cy() - 1.0, 7.0, 2.0), 1.0, accent);
+        g.text("Nock 选项", Rect::new(52.0, 0.0, 210.0, HEADER), &f.body, TEXT, Align::Left);
+        let close = Rect::new(self.width - 48.0, 9.0, 34.0, 34.0);
+        self.draw_hit(Action::Close, close, &mut hits, false, accent, false);
+        g.icon('\u{E711}', close, &f.icon14, MUTED);
+
+        let mut heading = "";
+        let step = ((footer - HEADER - 18.0) / CATEGORIES.len() as f32).clamp(28.0, 40.0);
+        for (i, &(category, label, glyph)) in CATEGORIES.iter().enumerate() {
+            let r = Rect::new(9.0, HEADER + 10.0 + i as f32 * step, self.side() - 18.0, step - 3.0);
+            let current = self.category == category;
+            self.draw_hit(Action::Category(category), r, &mut hits, false, accent, current);
+            if current {
+                heading = label;
+                g.fill_rrect(Rect::new(r.x, r.cy() - 7.0, 2.0, 14.0), 1.0, accent);
+            }
+            let ink = if current { TEXT } else { MUTED };
+            g.icon(glyph, Rect::new(r.x + 7.0, r.y, 23.0, r.h), &f.icon14, ink);
+            g.text(label, Rect::new(r.x + 35.0, r.y, r.w - 37.0, r.h), &f.small, ink, Align::Left);
+        }
+        let view = self.view();
+        g.text(heading, Rect::new(view.x, 68.0, view.w, 30.0), &f.title, TEXT, Align::Left);
+        let length = if self.category == Category::Tabs { self.tabs_height(view, cfg.hidden_tabs) }
+            else { self.category.groups().iter().map(|group| group_height(group)).sum() };
+        self.scroll_max = (length - view.h).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.scroll_max);
+        g.clipped(view, || {
+            let y = view.y - self.scroll;
+            if self.category == Category::Tabs {
+                self.draw_tabs(view, y, cfg, accent, &mut hits);
+            } else {
+                self.draw_groups(view, y, cfg, accent, &mut hits);
+            }
+        });
+        self.track = (self.scroll_max > 0.0).then(|| Rect::new(view.x + view.w + 4.0, view.y, 10.0, view.h));
+        if let Some(track) = self.track {
+            let thumb = self.scroll_thumb(track);
+            g.fill_rrect(Rect::new(track.cx() - 1.5, track.y, 3.0, track.h), 1.5, LINE);
+            g.fill_rrect(Rect::new(track.cx() - 1.5, thumb.y, 3.0, thumb.h), 1.5, MUTED.fade(0.65));
+        }
+        let status = if self.status.is_empty() { "更改即时生效" } else { self.status };
+        g.text(status, Rect::new(19.0, footer, self.width - 174.0, FOOTER), &f.tiny, MUTED, Align::Left);
+        let folder = Rect::new(self.width - 142.0, footer + 9.0, 127.0, 32.0);
+        self.draw_hit(Action::Run(Command::OpenFolder), folder, &mut hits, false, accent, false);
+        g.icon('\u{E838}', Rect::new(folder.x + 3.0, folder.y, 22.0, folder.h), &f.icon14, MUTED);
+        g.text("打开设置文件夹", Rect::new(folder.x + 28.0, folder.y, folder.w - 28.0, folder.h), &f.small, MUTED, Align::Left);
+
+        g.end()?;
+        let window = self.bounds();
+        g.present(self.hwnd, window.left, window.top, pw, ph)?;
+        self.hits = hits;
+        Ok(())
+    }
+
+    fn draw_hit(&self, action: Action, r: Rect, hits: &mut Vec<Hit>, content: bool, accent: Color, selected: bool) {
+        hits.push(Hit { rect: r, action, content });
+        if selected {
+            self.gfx.fill_rrect(r, 8.0, accent.fade(0.19));
+        } else if self.hot == Some(action) {
+            self.gfx.fill_rrect(r, 8.0, HOVER);
+        }
+        if self.focus == Some(action) {
+            self.gfx.stroke_rrect(r, 8.0, accent, 1.0);
+        }
+    }
+
+    fn draw_groups(&self, view: Rect, mut y: f32, cfg: &store::Config, accent: Color, hits: &mut Vec<Hit>) {
+        let g = &self.gfx;
+        let f = &g.fonts;
+        for group in self.category.groups() {
+            if !group.title.is_empty() {
+                g.text(group.title, Rect::new(view.x + 1.0, y, view.w, 23.0), &f.small, MUTED, Align::Left);
+                y += 27.0;
+            }
+            let height: f32 = group.rows.iter().map(row_height).sum();
+            let card = Rect::new(view.x, y, view.w, height);
+            g.fill_rrect(card, 12.0, GROUP);
+            for (i, row) in group.rows.iter().enumerate() {
+                let r = Rect::new(view.x + 11.0, y, view.w - 22.0, row_height(row));
+                if i > 0 { g.fill_rrect(Rect::new(r.x, r.y, r.w, 1.0), 0.0, LINE); }
+                let mut text = Rect::new(r.x + 1.0, r.y, r.w - 45.0, r.h);
+                match row.action {
+                    Action::Toggle(switch) => {
+                        self.draw_hit(row.action, r, hits, true, accent, false);
+                        paint_switch(g, r, accent, switch.value(cfg, self.autostart));
+                    }
+                    Action::Pick(choice) => {
+                        let play_width = if choice == Choice::Scene { 53.0 } else { 0.0 };
+                        let select_width = (r.w * 0.48).min(if play_width > 0.0 { 180.0 } else { 140.0 });
+                        let button = Rect::new(r.x + r.w - select_width - play_width, r.cy() - 15.0, select_width, 30.0);
+                        let selectable = choice != Choice::Monitor || self.monitors > 1;
+                        g.fill_rrect(button, 7.0, HOVER);
+                        if selectable {
+                            self.draw_hit(row.action, button, hits, true, accent, false);
+                            g.icon('\u{E70D}', Rect::new(button.x + button.w - 21.0, button.y, 19.0, button.h), &f.icon14, MUTED);
+                        }
+                        let value = choice.label(choice.value(cfg, self));
+                        let w = button.w - if selectable { 24.0 } else { 11.0 };
+                        g.text(&value, Rect::new(button.x + 7.0, button.y, w - 5.0, button.h), &f.small, TEXT, Align::Left);
+                        text.w = (button.x - text.x - 6.0).max(1.0);
+                        if choice == Choice::Scene {
+                            let play = Rect::new(r.x + r.w - 47.0, button.y, 47.0, button.h);
+                            g.fill_rrect(play, 7.0, HOVER);
+                            self.draw_hit(Action::Run(Command::PlayScene), play, hits, true, accent, false);
+                            g.text("播放", play, &f.small, TEXT, Align::Center);
+                        }
+                    }
+                    Action::Run(_) => {
+                        self.draw_hit(row.action, r, hits, true, accent, false);
+                        g.icon('\u{E76C}', Rect::new(r.x + r.w - 19.0, r.y, 19.0, r.h), &f.icon14, MUTED);
+                    }
+                    _ => {}
+                }
+                if !row.detail.is_empty() {
+                    text.y += 6.0;
+                    text.h = 23.0;
+                    g.text(row.detail, Rect::new(text.x, r.y + 29.0, text.w, 17.0), &f.tiny, MUTED, Align::Left);
+                }
+                g.text(row.label, text, &f.small, TEXT, Align::Left);
+                y += r.h;
+            }
+            y += 11.0;
+        }
+    }
+
+    fn preview_rows(&self, view: Rect, hidden: u16, mut draw: impl FnMut(Page, Rect)) -> f32 {
+        let mut x = 8.0;
+        let mut y = 6.0;
+        for page in PAGES.into_iter().filter(|page| page.visible(hidden)) {
+            let width = ui::tab_label(page).chars().count() as f32 * 12.0 + 13.0;
+            if x + width > view.w - 5.0 && x > 8.0 {
+                x = 8.0;
+                y += 25.0;
+            }
+            draw(page, Rect::new(x, y, width, 23.0));
+            x += width + 3.0;
+        }
+        y + 30.0
+    }
+
+    fn tabs_height(&self, view: Rect, hidden: u16) -> f32 {
+        self.preview_rows(view, hidden, |_, _| {}) + 11.0 + 5.0 * 44.0 + 28.0
+    }
+
+    fn draw_tabs(&self, view: Rect, y: f32, cfg: &store::Config, accent: Color, hits: &mut Vec<Hit>) {
+        let g = &self.gfx;
+        let f = &g.fonts;
+        let preview_height = self.preview_rows(view, cfg.hidden_tabs, |_, _| {});
+        g.fill_rrect(Rect::new(view.x, y, view.w, preview_height), 11.0, GROUP);
+        let mut first = true;
+        self.preview_rows(view, cfg.hidden_tabs, |page, mut r| {
+            r.x += view.x;
+            r.y += y;
+            if first { g.fill_rrect(r, 11.0, accent.fade(0.21)); }
+            g.text(ui::tab_label(page), r, &f.tiny, if first { TEXT } else { MUTED }, Align::Center);
+            first = false;
+        });
+        let y = y + preview_height + 11.0;
+        let only_one = PAGES.iter().filter(|page| page.visible(cfg.hidden_tabs)).count() == 1;
+        g.fill_rrect(Rect::new(view.x, y, view.w, 5.0 * 44.0), 12.0, GROUP);
+        let half = view.w / 2.0;
+        for (i, page) in PAGES.into_iter().enumerate() {
+            let r = Rect::new(view.x + 10.0 + (i % 2) as f32 * half, y + (i / 2) as f32 * 44.0, half - 20.0, 44.0);
+            if i >= 2 { g.fill_rrect(Rect::new(r.x, r.y, r.w, 1.0), 0.0, LINE); }
+            let visible = page.visible(cfg.hidden_tabs);
+            if !visible || !only_one {
+                self.draw_hit(Action::Tab(page), r, hits, true, accent, false);
+            }
+            paint_switch(g, r, if visible && only_one { accent.fade(0.6) } else { accent }, visible);
+            g.text(ui::tab_label(page), Rect::new(r.x, r.y, r.w - 41.0, r.h), &f.small, TEXT, Align::Left);
+        }
+        g.text("至少保留一个标签页。", Rect::new(view.x, y + 226.0, view.w, 20.0), &f.tiny, MUTED, Align::Left);
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits.iter().rev().find(|hit| hit.rect.contains(x, y) && (!hit.content || self.view().contains(x, y))).copied()
+    }
+
+    fn scroll_thumb(&self, track: Rect) -> Rect {
+        let height = (track.h * track.h / (track.h + self.scroll_max)).clamp(20.0, track.h - 1.0);
+        Rect::new(track.x, track.y + (track.h - height) * self.scroll / self.scroll_max, track.w, height)
+    }
+
+    fn scroll_to(&mut self, offset: f32) {
+        self.scroll = offset.clamp(0.0, self.scroll_max);
+        self.hot = None;
+    }
+
+    fn drag_scroll(&mut self, y: f32) {
+        if let (Some(track), Some(grab)) = (self.track, self.scroll_grab) {
+            let travel = track.h - self.scroll_thumb(track).h;
+            self.scroll_to((y - track.y - grab) / travel * self.scroll_max);
+        }
+    }
+
+    fn focus_next(&mut self, backwards: bool) {
+        if self.hits.is_empty() { return; }
+        let len = self.hits.len();
+        let i = self.hits.iter().position(|hit| Some(hit.action) == self.focus);
+        let next = match (i, backwards) {
+            (None, false) => 0,
+            (None, true) => len - 1,
+            (Some(i), false) => (i + 1) % len,
+            (Some(i), true) => (i + len - 1) % len,
+        };
+        let hit = self.hits[next];
+        self.focus = Some(hit.action);
+        if hit.content {
+            let view = self.view();
+            let shift = if hit.rect.y < view.y { hit.rect.y - view.y }
+                else { (hit.rect.y + hit.rect.h - view.y - view.h).max(0.0) };
+            self.scroll_to(self.scroll + shift);
+        }
+    }
+}
+
+fn row_height(row: &Row) -> f32 { if row.detail.is_empty() { 47.0 } else { 54.0 } }
+
+fn group_height(group: &Group) -> f32 {
+    group.rows.iter().map(row_height).sum::<f32>() + 11.0 + if group.title.is_empty() { 0.0 } else { 27.0 }
+}
+
+fn paint_switch(g: &Gfx, r: Rect, accent: Color, on: bool) {
+    let r = Rect::new(r.x + r.w - 34.0, r.cy() - 9.0, 34.0, 18.0);
+    g.fill_rrect(r, 9.0, if on { accent } else { Color::rgb(77, 73, 64) });
+    g.fill_circle(r.x + if on { 25.0 } else { 9.0 }, r.cy(), 5.5, if on { BG } else { TEXT });
+}
+
+fn monitor_count() -> u8 { sys::monitors().len().clamp(1, 16) as u8 }
+
+pub(crate) fn request_open(hwnd: HWND) {
+    unsafe { let _ = PostMessageW(Some(hwnd), WM_OPEN, WPARAM(0), LPARAM(0)); }
+}
+
+pub(crate) fn visible_window(app: &App) -> Option<HWND> {
+    app.options.as_ref().map(|options| options.hwnd).filter(|&hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+}
+
+pub(crate) fn open(app: &mut App) {
+    if app.options.is_none() {
+        app.options = Options::new(sys::pick_monitor(app.cfg.monitor)).ok();
+    }
+    if let Some(options) = &mut app.options {
+        options.monitors = monitor_count();
+        options.autostart = sys::autostart_enabled();
+        options.status = "";
+        options.reflow(options.bounds(), None);
+        if options.paint(&app.cfg, app.accent).is_ok() {
+            unsafe {
+                let _ = ShowWindow(options.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(options.hwnd);
+            }
+        }
+    }
+}
+
+pub(crate) fn display_changed(app: &App) {
+    if let Some(hwnd) = visible_window(app) {
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_REPOSITION, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+fn redraw(app: &mut App) {
+    if let Some(options) = &mut app.options {
+        let _ = options.paint(&app.cfg, app.accent);
+    }
+}
+
+fn select_value(app: &App, choice: Choice, rect: Rect) -> Option<u16> {
+    let options = app.options.as_ref()?;
+    let hwnd = options.hwnd;
+    let scale = options.scale;
+    let current = choice.value(&app.cfg, options);
+    let entries: Vec<(u16, String)> = if choice == Choice::Monitor {
+        std::iter::once(0).chain(2..=options.monitors as u16).map(|id| (id, choice.label(id))).collect()
+    } else {
+        choice.entries().iter().map(|&(id, name)| (id, name.to_owned())).collect()
+    };
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let mut at = POINT { x: (rect.x * scale).round() as i32, y: ((rect.y + rect.h) * scale).round() as i32 };
+        let _ = ClientToScreen(hwnd, &mut at);
+        for (index, (id, label)) in entries.iter().enumerate() {
+            let mark = if *id == current { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | mark, index + 1, &HSTRING::from(label));
+        }
+        let result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, None, hwnd, None);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        entries.get((result.0 as usize).wrapping_sub(1)).map(|&(id, _)| id)
+    }
+}
+
+fn activate(app: &mut App, hit: Hit) {
+    let Some(options) = &mut app.options else { return };
+    options.status = "";
+    let scene = options.scene;
+    match hit.action {
+        Action::Category(category) => {
+            if options.category != category {
+                options.category = category;
+                options.scroll = 0.0;
+            }
+        }
+        Action::Close => {
+            options.focus = None;
+            options.hot = None;
+            unsafe { let _ = ShowWindow(options.hwnd, SW_HIDE); }
+            return;
+        }
+        Action::Tab(page) => app.toggle_tab(page),
+        Action::Toggle(switch) => switch.toggle(app),
+        Action::Pick(choice) => {
+            if let Some(value) = select_value(app, choice, hit.rect) {
+                choice.apply(app, value);
+            }
+        }
+        Action::Run(command) => match command {
+            Command::OpenFolder => sys::open(&store::data_dir().to_string_lossy(), ""),
+            Command::EditApps => sys::open("notepad.exe", &format!("\"{}\"", store::apps_path().display())),
+            Command::ReloadApps => {
+                app.reload_apps();
+                if let Some(options) = &mut app.options { options.status = "已重新加载固定的应用"; }
+            }
+            Command::CheckUpdate => {
+                options.status = "正在查询上游版本…";
+                sys::check_update(app.hwnd.0 as isize);
+            }
+            Command::PlayScene => app.play_scene(scene as usize),
+        },
+    }
+    redraw(app);
+}
+
+pub(crate) fn update_finished(app: &mut App) {
+    if let Some(options) = &mut app.options { options.status = ""; }
+    if visible_window(app).is_some() { redraw(app); }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Only input and asynchronous layout messages need app state. In particular,
+    // moving or presenting the layered window can synchronously send other messages.
+    if !matches!(msg, WM_CLOSE | WM_NCHITTEST | WM_MOUSEMOVE | crate::WM_MOUSELEAVE | WM_LBUTTONDOWN
+        | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN | WM_DPICHANGED | WM_REPOSITION)
+    {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    let Some(app) = crate::app() else { return LRESULT(0) };
+    let Some(options) = app.options.as_mut().filter(|option| option.hwnd == hwnd) else {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    };
+    let (x, y) = (crate::lo(lp) as f32 / options.scale, crate::hi(lp) as f32 / options.scale);
+    match msg {
+        WM_NCHITTEST => {
+            let bounds = options.bounds();
+            let x = x - bounds.left as f32 / options.scale;
+            let y = y - bounds.top as f32 / options.scale;
+            return LRESULT(if (0.0..HEADER).contains(&y) && x < options.width - 48.0 { HTCAPTION } else { HTCLIENT } as isize);
+        }
+        WM_CLOSE => activate(app, Hit { rect: Rect::new(0.0, 0.0, 0.0, 0.0), action: Action::Close, content: false }),
+        WM_MOUSEMOVE => {
+            if options.scroll_grab.is_some() {
+                options.drag_scroll(y);
+                redraw(app);
+            } else {
+                if !options.tracking {
+                    let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    options.tracking = unsafe { TrackMouseEvent(&mut track).is_ok() };
+                }
+                let hot = options.hit_at(x, y).map(|hit| hit.action);
+                if hot != options.hot {
+                    options.hot = hot;
+                    redraw(app);
+                }
+            }
+        }
+        crate::WM_MOUSELEAVE => {
+            options.tracking = false;
+            options.hot = None;
+            redraw(app);
+        }
+        WM_LBUTTONDOWN => {
+            options.focus = None;
+            if let Some(track) = options.track.filter(|track| track.contains(x, y)) {
+                let thumb = options.scroll_thumb(track);
+                options.scroll_grab = Some(if thumb.contains(x, y) { y - thumb.y } else { thumb.h / 2.0 });
+                unsafe { SetCapture(hwnd); }
+                options.drag_scroll(y);
+                redraw(app);
+            } else if let Some(hit) = options.hit_at(x, y) {
+                activate(app, hit);
+            }
+        }
+        WM_LBUTTONUP => {
+            if options.scroll_grab.take().is_some() {
+                unsafe { let _ = ReleaseCapture(); }
+            }
+        }
+        WM_CAPTURECHANGED => { options.scroll_grab = None; }
+        WM_MOUSEWHEEL => {
+            let delta = (wp.0 >> 16) as u16 as i16;
+            options.scroll_to(options.scroll - f32::from(delta) * 0.42);
+            redraw(app);
+        }
+        WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
+            VK_ESCAPE => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
+            VK_TAB => {
+                options.focus_next(unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 });
+                redraw(app);
+            }
+            VK_RETURN | VK_SPACE => {
+                if let Some(hit) = options.hits.iter().find(|hit| Some(hit.action) == options.focus).copied() {
+                    activate(app, hit);
+                }
+            }
+            VK_PRIOR | VK_NEXT => {
+                let page = options.view().h * 0.85;
+                options.scroll_to(options.scroll + if wp.0 as u16 == VK_NEXT.0 { page } else { -page });
+                redraw(app);
+            }
+            _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        },
+        WM_DPICHANGED => {
+            let suggested = unsafe { *(lp.0 as *const RECT) };
+            let dpi = (wp.0 & 0xffff) as u16;
+            options.reflow(suggested, (dpi != 0).then_some(f32::from(dpi) / 96.0));
+            redraw(app);
+        }
+        WM_REPOSITION => {
+            options.monitors = monitor_count();
+            options.reflow(options.bounds(), None);
+            redraw(app);
+        }
+        _ => {}
+    }
+    LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Act, EXP_H, EXP_W};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    #[ignore = "requires a Windows drawing surface and an isolated NOCK_TEST_APPDATA"]
+    fn options_change_live_configuration_and_keep_a_tab_visible() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+        app.page = Page::Media;
+        app.expanded = true;
+        app.sw.x = EXP_W;
+        app.sh.x = EXP_H;
+        app.render();
+        let gear = app.hits.iter().find(|hit| hit.act == Act::Options).unwrap().r;
+        let last_tab = app.hits.iter().filter(|hit| matches!(hit.act, Act::Tab(_))).last().unwrap().r;
+        let collapse = app.hits.iter().find(|hit| hit.act == Act::Collapse).unwrap().r;
+        assert!(last_tab.x + last_tab.w <= gear.x && gear.x + gear.w <= collapse.x);
+
+        let monitor = sys::pick_monitor(0);
+        app.options = Some(Options::new(monitor).unwrap());
+        assert!(app.options.as_mut().unwrap().paint(&app.cfg, app.accent).is_ok());
+        let click = |app: &mut App, action: Action| {
+            let options = app.options.as_ref().unwrap();
+            let hit = options.hits.iter().find(|hit| hit.action == action).copied().unwrap();
+            assert!(options.hit_at(hit.rect.cx(), hit.rect.cy()).is_some_and(|h| h.action == action));
+            activate(app, hit);
+        };
+        let prev = app.cfg.auto_hide;
+        click(&mut app, Action::Toggle(Switch::AutoHide));
+        assert_eq!(app.cfg.auto_hide, !prev);
+        assert_eq!(store::load_config().auto_hide, !prev);
+
+        click(&mut app, Action::Category(Category::Tabs));
+        for page in PAGES.into_iter().filter(|&page| page != Page::Media) {
+            click(&mut app, Action::Tab(page));
+        }
+        assert_eq!(app.cfg.hidden_tabs.count_ones(), (PAGES.len() - 1) as u32);
+        assert_eq!(store::load_config().hidden_tabs, app.cfg.hidden_tabs);
+        assert!(!app.options.as_ref().unwrap().hits.iter().any(|hit| hit.action == Action::Tab(Page::Media)));
+
+        click(&mut app, Action::Category(Category::Clock));
+        let options = app.options.as_mut().unwrap();
+        assert!(options.track.is_some() && options.scroll_max > 0.0);
+        let last = options.hits.iter().find(|hit| hit.action == Action::Toggle(Switch::StateDot)).unwrap();
+        assert!(last.rect.y >= options.view().y + options.view().h);
+        for _ in 0..options.hits.len() {
+            options.focus_next(false);
+            if options.focus == Some(Action::Toggle(Switch::StateDot)) { break; }
+        }
+        assert!(options.scroll > 0.0);
+        redraw(&mut app);
+        let prev = app.cfg.state_dot;
+        click(&mut app, Action::Toggle(Switch::StateDot));
+        assert_eq!(app.cfg.state_dot, !prev);
+
+        Choice::Water.apply(&mut app, 45);
+        assert_eq!(store::load_config().water_min, 45);
+        for category in [Category::Focus, Category::Buddy, Category::System, Category::Display] {
+            click(&mut app, Action::Category(category));
+        }
+
+        if let Some(path) = std::env::var_os("NOCK_OPTIONS_PREVIEW") {
+            let options = app.options.as_ref().unwrap();
+            let (bw, _, buf) = options.gfx.snapshot();
+            let (pw, ph) = ((options.width * options.scale).round() as i32, (options.height * options.scale).round() as i32);
+            let mut output = Vec::new();
+            output.extend_from_slice(&pw.to_le_bytes());
+            output.extend_from_slice(&ph.to_le_bytes());
+            for y in 0..ph {
+                let offset = (y * bw * 4) as usize;
+                output.extend_from_slice(&buf[offset..offset + (pw * 4) as usize]);
+            }
+            std::fs::write(path, output).unwrap();
+        }
+
+        let hwnd = app.options.take().unwrap().hwnd;
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+}
