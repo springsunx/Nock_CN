@@ -835,7 +835,11 @@ fn page_stats(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             let width = (w - (system - 1) as f32 * 8.0) / system as f32;
             for (slot, id) in (0..4).filter(|&id| a.status_card_visible(id)).enumerate() {
                 let r = Rect::new(slot as f32 * (width + 8.0), 0.0, width, STATUS_SYSTEM_H);
-                draw_status_system(a, id, r, ca);
+                let act = Act::StatusOpenTaskManager(id);
+                if id < 2 && !a.status_options {
+                    status_card_hit(r, offset, act, hits);
+                }
+                draw_status_system(a, id, r, ca, id < 2 && !a.status_options && hot(a, act));
             }
             y = STATUS_SYSTEM_H + 7.0;
         }
@@ -847,14 +851,22 @@ fn page_stats(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             let width = (w - 8.0) / 2.0;
             for (i, disk) in a.status_disks.iter().filter(|disk| a.status_card_visible(disk.drive + 4)).enumerate() {
                 let r = Rect::new((i % 2) as f32 * (width + 8.0), y + 21.0 + (i / 2) as f32 * STATUS_DISK_ROW, width, 54.0);
-                g.fill_rrect(r, 13.0, PANEL_SURFACE.fade(ca));
+                let act = Act::StatusOpenDisk(disk.drive);
+                if !a.status_options {
+                    status_card_hit(r, offset, act, hits);
+                }
+                let hover = !a.status_options && hot(a, act);
+                let fill = if hover { PANEL_FIELD } else { PANEL_SURFACE };
+                g.fill_rrect(r, 13.0, fill.fade(ca));
                 let used = (disk.total - disk.available) as f32 / disk.total as f32;
                 let left = r.x + 10.0;
                 let text_width = r.w - 20.0;
                 g.text(&format!("{}:", char::from(b'A' + disk.drive)),
                     Rect::new(left, r.y + 6.0, 50.0, 22.0), &f.body, T1.fade(ca), Align::Left);
                 g.text(&format!("已用 {:.0}%", used * 100.0),
-                    Rect::new(left, r.y + 6.0, text_width, 22.0), &f.tiny, T2.fade(ca), Align::Right);
+                    Rect::new(left, r.y + 6.0, text_width - 24.0, 22.0), &f.tiny, T2.fade(ca), Align::Right);
+                g.icon('\u{E838}', Rect::new(r.x + r.w - 28.0, r.y + 6.0, 18.0, 22.0),
+                    &f.icon14, (if hover { a.accent } else { T2 }).fade(ca));
                 status_bar(g, Rect::new(left, r.y + 27.0, text_width, 5.0), used, a.accent, ca);
                 g.text(&format!("{} 可用", disk_size(disk.available)),
                     Rect::new(left, r.y + 34.0, text_width / 2.0, 16.0), &f.tiny, T2.fade(ca), Align::Left);
@@ -874,7 +886,16 @@ fn page_stats(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
 }
 
-fn draw_status_system(a: &App, id: u8, r: Rect, ca: f32) {
+fn status_card_hit(card: Rect, offset: f32, act: Act, hits: &mut Vec<Hit>) {
+    let top = (card.y - offset).max(0.0);
+    let bottom = (card.y + card.h - offset).min(STATUS_VIEW.h);
+    if bottom > top {
+        let r = Rect::new(STATUS_VIEW.x + card.x, STATUS_VIEW.y + top, card.w, bottom - top);
+        hits.push(Hit { r, act });
+    }
+}
+
+fn draw_status_system(a: &App, id: u8, r: Rect, ca: f32, hover: bool) {
     let g = &a.gfx;
     let f = &g.fonts;
     let (value, note, level, color, glyph) = match id {
@@ -895,11 +916,16 @@ fn draw_status_system(a: &App, id: u8, r: Rect, ca: f32) {
             (value, "自启动以来", None, C_UP, '\u{E916}')
         }
     };
-    g.fill_rrect(r, 13.0, PANEL_SURFACE.fade(ca));
+    let fill = if hover { PANEL_FIELD } else { PANEL_SURFACE };
+    g.fill_rrect(r, 13.0, fill.fade(ca));
     let rect = Rect::new(r.x + 10.0, r.y + 5.0, r.w - 20.0, 20.0);
     g.icon(glyph, Rect::new(rect.x - 2.0, rect.y, 18.0, rect.h), &f.icon14, color.fade(ca));
     g.text(STATUS_NAMES[id as usize], Rect::new(rect.x + 18.0, rect.y, rect.w - 18.0, rect.h),
         &f.tiny, T2.fade(ca), Align::Left);
+    if id < 2 {
+        g.icon('\u{E8A7}', Rect::new(r.x + r.w - 28.0, rect.y, 18.0, rect.h),
+            &f.icon14, (if hover { a.accent } else { T2 }).fade(ca));
+    }
     g.text(&value, Rect::new(rect.x, r.y + 24.0, rect.w, 23.0),
         if id < 2 { &f.title } else { &f.small }, T1.fade(ca), Align::Left);
     if let Some(level) = level {

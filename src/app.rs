@@ -248,6 +248,8 @@ pub enum Act {
     StatusSettings,
     StatusCard(u8),
     StatusScroll,
+    StatusOpenDisk(u8),
+    StatusOpenTaskManager(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -2522,6 +2524,13 @@ impl App {
                 self.cfg.hidden_status_cards ^= 1 << id;
                 store::save_config(&self.cfg);
             }
+            Act::StatusOpenDisk(drive) => {
+                if !self.status_options && self.status_disks.iter().any(|disk| disk.drive == drive) {
+                    let root = format!("{}:\\", char::from(b'A' + drive));
+                    sys::open("explorer.exe", &root);
+                }
+            }
+            Act::StatusOpenTaskManager(_) => sys::open("taskmgr.exe", ""),
             Act::ShelfListView(list) => {
                 if self.cfg.shelf_list_view != list {
                     let first = self.shelf_start();
@@ -4587,12 +4596,22 @@ mod preview {
         a.sh = Spring::new(a.page.expanded_height());
         a.render();
         assert!(a.rect_of(Act::StatusScroll).is_some());
+        for id in [0, 1] {
+            let act = Act::StatusOpenTaskManager(id);
+            let rect = a.rect_of(act).unwrap();
+            assert_eq!(a.hit_at(rect.cx(), rect.cy()), Some(act));
+        }
+        let first = a.rect_of(Act::StatusOpenDisk(2)).unwrap();
+        assert_eq!(a.hit_at(first.cx(), first.cy()), Some(Act::StatusOpenDisk(2)));
+        assert!(a.rect_of(Act::StatusOpenDisk(10)).is_none());
         a.on_wheel(-120, 160);
         assert!(a.status_scroll > 0);
         let settings = a.rect_of(Act::StatusSettings).unwrap();
         assert!(settings.y > TALL_EXP_H * 0.85 && settings.y + settings.h < TALL_EXP_H);
         a.on_lbutton_down(settings.cx() as i32, settings.cy() as i32);
         a.on_lbutton_up(settings.cx() as i32, settings.cy() as i32);
+        assert!(a.rect_of(Act::StatusOpenDisk(2)).is_none());
+        assert!(a.rect_of(Act::StatusOpenTaskManager(0)).is_none());
         assert!(!a.status_card_visible(2));
         for id in [0, 2, 6] {
             let button = a.rect_of(Act::StatusCard(id)).unwrap();
@@ -4607,6 +4626,8 @@ mod preview {
         a.do_act(Act::StatusSettings, 0.0);
         a.render();
         assert!(a.rect_of(Act::StatusScroll).is_some());
+        assert!(a.rect_of(Act::StatusOpenDisk(2)).is_none());
+        assert!(a.rect_of(Act::StatusOpenDisk(3)).is_some());
         assert!(sys::fixed_disks().iter().all(|disk| disk.available <= disk.total));
     }
 
