@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use windows::core::*;
@@ -20,6 +21,14 @@ const WM_TRAY: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
+
+thread_local! {
+    static TRAY_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+fn tray_menu_open() -> bool {
+    TRAY_MENU_OPEN.with(Cell::get)
+}
 
 /// The app lives for the whole process and is only touched from the UI thread.
 fn app() -> Option<&'static mut App> {
@@ -279,6 +288,10 @@ unsafe extern "system" fn win_event(
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_TRAY {
+        on_tray(hwnd, lp);
+        return LRESULT(0);
+    }
     if msg == WM_CONTEXTMENU && show_editor_context_menu(hwnd, lp) {
         return LRESULT(0);
     }
@@ -341,7 +354,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             a.on_display_change(sys::scale_of(sys::pick_monitor(a.cfg.monitor)));
             options::display_changed(a);
         }
-        WM_TRAY => on_tray(hwnd, a, lp),
         WM_DESTROY => {
             sys::reserve_top(hwnd, &RECT::default(), 0);
             PostQuitMessage(0)
@@ -433,40 +445,74 @@ fn remove_tray(hwnd: HWND) {
     }
 }
 
-fn on_tray(hwnd: HWND, a: &mut App, lp: LPARAM) {
+fn on_tray(hwnd: HWND, lp: LPARAM) {
     let ev = (lp.0 & 0xffff) as u32;
     if ev != WM_RBUTTONUP && ev != WM_CONTEXTMENU {
         if ev == WM_LBUTTONUP {
-            a.toggle_pinned_open();
+            if let Some(a) = app() {
+                a.toggle_pinned_open();
+            }
         }
         return;
     }
+    if tray_menu_open() {
+        return;
+    }
+    let Some(tucked) = app().map(|a| a.tucked) else { return };
+    match show_tray_menu(tucked) {
+        1 => options::request_open(hwnd),
+        5 => {
+            if let Some(a) = app() {
+                a.toggle_tucked();
+            }
+        }
+        9 => {
+            unsafe { let _ = DestroyWindow(hwnd); }
+            quit_now(hwnd);
+        }
+        _ => {
+            if let Some(a) = app() {
+                a.on_foreground();
+            }
+        }
+    }
+}
+
+fn show_tray_menu(tucked: bool) -> i32 {
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("选项"));
-        let notch = if a.tucked { w!("显示刘海\tCtrl+Alt+H") } else { w!("隐藏刘海\tCtrl+Alt+H") };
+        let notch = if tucked { w!("显示刘海\tCtrl+Alt+H") } else { w!("隐藏刘海\tCtrl+Alt+H") };
         let _ = AppendMenuW(menu, MF_STRING, 5, notch);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 9, w!("退出 Nock"));
 
+        // A notification-area menu needs a foreground owner. Use a zero-sized
+        // tool window so Windows never activates the notch to show the menu.
+        let Ok(owner) = CreateWindowExW(
+            WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP,
+            0, 0, 0, 0, None, None, None, None,
+        ) else {
+            let _ = DestroyMenu(menu);
+            return 0;
+        };
+        let previous = GetForegroundWindow();
+        TRAY_MENU_OPEN.with(|open| open.set(true));
+        let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
+        let _ = SetForegroundWindow(owner);
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(
-            menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None,
+            menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, owner, None,
         );
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-
-        match cmd.0 {
-            1 => options::request_open(hwnd),
-            5 => a.toggle_tucked(),
-            9 => {
-                let _ = DestroyWindow(hwnd);
-                quit_now(hwnd);
-            }
-            _ => {}
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        if GetForegroundWindow() == owner && IsWindow(Some(previous)).as_bool() {
+            let _ = SetForegroundWindow(previous);
         }
+        let _ = DestroyWindow(owner);
+        let _ = DestroyMenu(menu);
+        TRAY_MENU_OPEN.with(|open| open.set(false));
+        cmd.0
     }
 }
 

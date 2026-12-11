@@ -1244,7 +1244,13 @@ impl App {
                 self.kill_timer(T_EDGE);
                 if self.fs_peekable && !self.peek && self.cursor_in_edge_zone() {
                     self.peek = true;
-                    self.on_foreground();
+                    if crate::tray_menu_open() {
+                        // The native menu holds mouse input. Release it before
+                        // revealing the notch with the normal foreground state.
+                        let _ = unsafe { EndMenu() };
+                    } else {
+                        self.on_foreground();
+                    }
                     self.set_timer(T_PEEK, 450);
                 }
             }
@@ -3896,7 +3902,7 @@ impl App {
     }
 
     pub fn on_foreground(&mut self) {
-        if self.shelf_picking || text_input::menu_open() { return; }
+        if self.shelf_picking || text_input::menu_open() || crate::tray_menu_open() { return; }
         self.update_call();
         self.update_foreground_visibility(unsafe { GetForegroundWindow() });
     }
