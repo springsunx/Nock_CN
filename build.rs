@@ -13,9 +13,20 @@ fn main() {
 
 #[cfg(windows)]
 fn windows_icon() {
+    use winresource::VersionInfo;
+
+    // The Cargo package version identifies the upstream base for update checks.
+    const NOCK_CN_VERSION: (u16, u16, u16) = (6, 2, 3);
+    let (major, minor, patch) = NOCK_CN_VERSION;
+    let version = format!("{major}.{minor}.{patch}");
+    let version_info = (u64::from(major) << 48) | (u64::from(minor) << 32) | (u64::from(patch) << 16);
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/notch.ico");
     res.set("ProductName", "Nock");
+    res.set("FileVersion", &version);
+    res.set("ProductVersion", &version);
+    res.set_version_info(VersionInfo::FILEVERSION, version_info);
+    res.set_version_info(VersionInfo::PRODUCTVERSION, version_info);
     res.set("FileDescription", "Nock - Windows 刘海面板和顶部栏");
     res.set("OriginalFilename", "nock.exe");
     res.set("LegalCopyright", "Copyright (c) 2026 Akhilesh Varute. MIT License.");
