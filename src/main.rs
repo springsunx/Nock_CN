@@ -11,6 +11,8 @@ macro_rules! game_text {
 
 #[cfg(windows)]
 mod app;
+#[cfg(all(windows, feature = "media"))]
+mod audiobookshelf;
 #[cfg(windows)]
 mod bar;
 #[cfg(windows)]

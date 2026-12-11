@@ -189,6 +189,8 @@ pub enum Act {
     Next,
     Seek,
     SeekUnavailable,
+    JumpBackward,
+    JumpForward,
     MediaVolume,
     MediaMute,
     Quick(u8),
@@ -1851,8 +1853,12 @@ impl App {
             Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
             Some(Act::Options) if self.expanded => Some("选项"),
             Some(act) if self.expanded && self.page == Page::Media => match act {
+                Act::Prev if self.mstate.audiobook.is_some() => Some("上一项"),
+                Act::Next if self.mstate.audiobook.is_some() => Some("下一项"),
                 Act::Prev => Some("上一首"),
                 Act::Next => Some("下一首"),
+                Act::JumpBackward => Some("向后跳转"),
+                Act::JumpForward => Some("向前跳转"),
                 Act::PlayPause if self.mstate.playing => Some("暂停"),
                 Act::PlayPause => Some("播放"),
                 Act::SeekUnavailable => Some("此播放器暂不支持拖动进度"),
@@ -2225,16 +2231,26 @@ impl App {
                     self.focus_panel();
                 }
             }
-            Act::Prev => {
-                self.begin_skip(false);
-                let _ = self.media.tx.send(Cmd::Prev);
-            }
             Act::PlayPause => {
                 let _ = self.media.tx.send(Cmd::PlayPause);
             }
-            Act::Next => {
-                self.begin_skip(true);
-                let _ = self.media.tx.send(Cmd::Next);
+            Act::Prev | Act::Next => {
+                let forward = act == Act::Next;
+                self.begin_skip(forward);
+                let command = if self.mstate.audiobook.is_some() {
+                    Cmd::Chapter { forward, track_gen: self.mstate.track_gen }
+                } else {
+                    if forward { Cmd::Next } else { Cmd::Prev }
+                };
+                let _ = self.media.tx.send(command);
+            }
+            Act::JumpBackward | Act::JumpForward => {
+                if self.mstate.audiobook.is_some() {
+                    let _ = self.media.tx.send(Cmd::Jump {
+                        forward: act == Act::JumpForward,
+                        track_gen: self.mstate.track_gen,
+                    });
+                }
             }
             Act::Seek => {
                 if let Some(rect) = self.rect_of(Act::Seek) {
@@ -2924,11 +2940,12 @@ impl App {
         }
     }
 
-    /// The press has been answered (a different track, or the same one restarted) or took too long.
+    /// The press changed the track or jumped within it, or the request timed out.
     fn skip_done(&self) -> bool {
         let Some(s) = &self.skip else { return false };
         let m = &self.mstate;
-        let moved = m.has_track() && (m.title != s.snap.title || m.pos_ticks + 20_000_000 < s.snap.pos_ticks);
+        let moved = m.has_track() && (m.track_gen != s.snap.track_gen
+            || m.jumped_from(&s.snap, sys::filetime_now()));
         moved || s.t0.elapsed().as_secs_f32() > 4.0
     }
 
@@ -4015,6 +4032,9 @@ impl App {
     fn read_media_volume(&mut self) {
         self.media_audio = sys::AppAudio::for_source(&self.mstate.source_app_id);
         self.media_volume = self.media_audio.as_ref().and_then(sys::AppAudio::state);
+        if self.expanded && !self.hidden && self.page == Page::Media && self.mstate.has_track() {
+            self.media.detect_audiobook(&self.mstate.source_app_id);
+        }
     }
 
     pub(crate) fn native_media_volume(&self) -> Option<player_volume::Volume> {
@@ -4897,6 +4917,43 @@ mod preview {
         assert!((fraction - 0.75).abs() < 0.005);
         assert_eq!(track_gen, 4);
         assert!((app.mstate.progress(sys::filetime_now()).0 - 75.0).abs() < 0.5);
+        assert!(app.rect_of(Act::JumpBackward).is_none());
+        assert!(app.rect_of(Act::JumpForward).is_none());
+        app.mstate.audiobook = Some(media::AudiobookControls { previous: true, next: true });
+        app.mstate.can_prev = true;
+        app.mstate.can_next = true;
+        app.render();
+        assert!(app.rect_of(Act::Prev).unwrap().cx() < app.rect_of(Act::JumpBackward).unwrap().cx());
+        assert!(app.rect_of(Act::Next).unwrap().cx() > app.rect_of(Act::JumpForward).unwrap().cx());
+        for (act, expected, label) in [
+            (Act::JumpBackward, false, "向后跳转"), (Act::JumpForward, true, "向前跳转"),
+        ] {
+            let button = app.rect_of(act).unwrap();
+            assert!(button.x + button.w <= play.x || button.x >= play.x + play.w);
+            app.hot = Some(act);
+            assert_eq!(app.panel_tip_text(), Some(label));
+            let x = button.cx().round() as i32;
+            let y = button.cy().round() as i32;
+            app.on_lbutton_down(x, y);
+            app.on_lbutton_up(x, y);
+            let Cmd::Jump { forward, track_gen } = rx.try_recv().unwrap() else {
+                panic!("expected an audiobook jump request");
+            };
+            assert_eq!((forward, track_gen), (expected, 4));
+            assert!(app.skip_loading().is_none());
+        }
+        app.do_act(Act::Next, 0.0);
+        assert!(matches!(rx.try_recv().unwrap(), Cmd::Chapter { forward: true, track_gen: 4 }));
+        app.mstate.audiobook = None;
+        app.begin_skip(true);
+        assert!(app.skip_loading().is_some());
+        {
+            let mut reported = app.media.state.lock().unwrap();
+            *reported = app.mstate.clone();
+            reported.pos_ticks += 100_000_000;
+        }
+        app.on_media();
+        assert!(app.skip_loading().is_none());
     }
 
     #[test]

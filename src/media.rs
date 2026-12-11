@@ -6,6 +6,7 @@
 //! posts one window message to the UI thread. No polling.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
+#[cfg(feature = "media")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +22,12 @@ struct Timeline {
     end: i64,
     min_seek: i64,
     max_seek: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudiobookControls {
+    pub previous: bool,
+    pub next: bool,
 }
 
 #[derive(Default, Clone)]
@@ -45,6 +52,7 @@ pub struct MediaState {
     /// the app currently offers previous / next (greyed out in the panel when not)
     pub can_prev: bool,
     pub can_next: bool,
+    pub audiobook: Option<AudiobookControls>,
     pub rate: f64,
     pub art: Option<Arc<Vec<u8>>>,
     /// Bumped whenever `art` changes so the UI knows to re-decode.
@@ -85,6 +93,12 @@ impl MediaState {
         self.seek_position(fraction).map(|ticks| ticks as f64 / TICKS_PER_SECOND)
     }
 
+    pub fn jumped_from(&self, previous: &Self, now: i64) -> bool {
+        self.dur_ticks > 0 && previous.dur_ticks > 0
+            && (self.pos_stamp, self.pos_ticks) != (previous.pos_stamp, previous.pos_ticks)
+            && (self.progress(now).0 - previous.progress(now).0).abs() > 2.0
+    }
+
     fn sync_timeline(&mut self, sample: Option<Timeline>, playing: bool, rate: f64, now: i64) {
         if let Some(sample) = sample.filter(|sample| Some(*sample) != self.reported_timeline) {
             let end = if sample.end > sample.start { sample.end } else { sample.max_seek };
@@ -108,12 +122,30 @@ pub enum Cmd {
     PlayPause,
     Next,
     Prev,
+    Jump { forward: bool, track_gen: u64 },
+    Chapter { forward: bool, track_gen: u64 },
+    #[cfg(feature = "media")]
+    DetectAudiobook(Arc<AtomicBool>),
     Seek { fraction: f32, track_gen: u64 },
 }
 
 pub struct Handle {
     pub state: Arc<Mutex<MediaState>>,
     pub tx: Sender<Cmd>,
+    #[cfg(feature = "media")]
+    detecting_audiobook: Arc<AtomicBool>,
+}
+
+impl Handle {
+    pub fn detect_audiobook(&self, _source: &str) {
+        #[cfg(feature = "media")]
+        if crate::audiobookshelf::browser_exe(_source).is_some()
+            && !self.detecting_audiobook.swap(true, Ordering::AcqRel)
+            && self.tx.send(Cmd::DetectAudiobook(self.detecting_audiobook.clone())).is_err()
+        {
+            self.detecting_audiobook.store(false, Ordering::Release);
+        }
+    }
 }
 
 pub fn start(hwnd: isize) -> Handle {
@@ -124,7 +156,11 @@ pub fn start(hwnd: isize) -> Handle {
         .name("media".into())
         .spawn(move || imp::run(hwnd, st, rx))
         .ok();
-    Handle { state, tx }
+    Handle {
+        state, tx,
+        #[cfg(feature = "media")]
+        detecting_audiobook: Arc::new(AtomicBool::new(false)),
+    }
 }
 
 // ===================================================================== real
@@ -191,6 +227,9 @@ mod imp {
         // Commands from the UI. Blocks (zero CPU) until the user clicks something.
         while let Ok(cmd) = rx.recv() {
             let Ok(s) = mgr.GetCurrentSession() else {
+                if let Cmd::DetectAudiobook(pending) = cmd {
+                    pending.store(false, Ordering::Release);
+                }
                 continue;
             };
             match cmd {
@@ -209,11 +248,48 @@ mod imp {
                     }
                     recheck_after_skip(&ctx);
                 }
+                Cmd::Jump { forward, track_gen } => {
+                    let allowed = {
+                        let st = ctx.st.lock().unwrap();
+                        matches_track(&st, &s, track_gen)
+                            && st.audiobook.is_some()
+                            && if forward { st.can_next } else { st.can_prev }
+                    };
+                    if allowed {
+                        // Audiobook players can map native Next / Previous to their own jump lengths.
+                        let action = if forward { s.TrySkipNextAsync() } else { s.TrySkipPreviousAsync() };
+                        if action.and_then(|o| o.join()).unwrap_or(false) {
+                            verify_later(&ctx);
+                        }
+                    }
+                }
+                Cmd::Chapter { forward, track_gen } => {
+                    let book = {
+                        let st = ctx.st.lock().unwrap();
+                        if matches_track(&st, &s, track_gen) && st.audiobook.is_some() {
+                            Some((st.source_app_id.clone(), st.title.clone()))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((source, title)) = book {
+                        if crate::audiobookshelf::find_player(&source, &title)
+                            .is_some_and(|player| player.change_chapter(forward))
+                        {
+                            recheck_after_skip(&ctx);
+                        } else {
+                            refresh_audiobook(&ctx);
+                        }
+                    }
+                }
+                Cmd::DetectAudiobook(pending) => {
+                    refresh_audiobook(&ctx);
+                    pending.store(false, Ordering::Release);
+                }
                 Cmd::Seek { fraction, track_gen } => {
                     let target = {
                         let st = ctx.st.lock().unwrap();
-                        let source = s.SourceAppUserModelId().ok().map(|id| friendly_app(&id.to_string()));
-                        (st.track_gen == track_gen && source.as_deref() == Some(&st.app))
+                        matches_track(&st, &s, track_gen)
                             .then(|| st.seek_position(fraction).map(|pos| (pos, st.start_ticks)))
                             .flatten()
                     };
@@ -241,6 +317,26 @@ mod imp {
         }
     }
 
+    fn refresh_audiobook(ctx: &Ctx) {
+        let (source, title, track_gen) = {
+            let st = ctx.st.lock().unwrap();
+            (st.source_app_id.clone(), st.title.clone(), st.track_gen)
+        };
+        let controls = crate::audiobookshelf::find_player(&source, &title)
+            .map(|player| player.controls());
+        let mut st = ctx.st.lock().unwrap();
+        if st.track_gen == track_gen && st.audiobook != controls {
+            st.audiobook = controls;
+            drop(st);
+            notify(ctx);
+        }
+    }
+
+    fn matches_track(st: &MediaState, session: &Session, track_gen: u64) -> bool {
+        st.track_gen == track_gen
+            && session.SourceAppUserModelId().is_ok_and(|id| id == st.source_app_id.as_str())
+    }
+
     /// Read the title and artist again and do a full refresh if they differ from what
     /// we show. Right after a track change Windows can still hand out the OLD
     /// properties, and the event that carries the new ones may come seconds later.
@@ -265,6 +361,7 @@ mod imp {
     /// After Previous / Next, keep asking for the new title for a few seconds until it
     /// changes, instead of waiting for the player to announce it.
     fn recheck_after_skip(ctx: &Arc<Ctx>) {
+        verify_later(ctx);
         let before = ctx.st.lock().unwrap().title.clone();
         let c = ctx.clone();
         std::thread::spawn(move || {
@@ -369,6 +466,7 @@ mod imp {
                 && st.album == album && st.source_app_id == source_app_id;
             if !was_same {
                 st.track_gen += 1;
+                st.audiobook = None;
                 st.reported_timeline = None;
                 st.pos_ticks = 0;
                 st.pos_stamp = 0;
@@ -626,6 +724,21 @@ mod tests {
         assert_eq!(state.seconds_at(0.0), Some(5.0));
         assert_eq!(state.seconds_at(0.5), Some(50.0));
         assert_eq!(state.seconds_at(1.0), Some(95.0));
+    }
+
+    #[test]
+    fn recognises_jumps_in_both_directions_without_a_title_change() {
+        let previous = st(true);
+        let second = TICKS_PER_SECOND as i64;
+        let now = previous.pos_stamp + 3 * second;
+        let mut next = previous.clone();
+        next.pos_stamp = now;
+        next.pos_ticks = 33 * second;
+        assert!(!next.jumped_from(&previous, now));
+        next.pos_ticks += 10 * second;
+        assert!(next.jumped_from(&previous, now));
+        next.pos_ticks -= 20 * second;
+        assert!(next.jumped_from(&previous, now));
     }
 
     #[test]

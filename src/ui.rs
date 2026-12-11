@@ -599,6 +599,8 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let tw = 430.0;
     let title = if m.title.is_empty() { "未知标题" } else { &m.title };
     let sub = match loading {
+        Some(s) if s.snap.audiobook.is_some() && s.next => "正在切换下一项…",
+        Some(s) if s.snap.audiobook.is_some() => "正在切换上一项…",
         Some(s) if s.next => "正在加载下一首…",
         Some(_) => "正在加载上一首…",
         None if m.artist.is_empty() => &m.album,
@@ -609,7 +611,7 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     g.text(sub, Rect::new(tx, 69.0, tw, 21.0), &f.body,
         (if loading.is_some() { a.accent } else { T2 }).fade(ca), Align::Left);
 
-    let (pos, dur) = if loading.is_some() { (0.0, 0.0) } else { m.progress(sys::filetime_now()) };
+    let (pos, dur) = m.progress(sys::filetime_now());
     let shown = a.seek_frac.and_then(|frac| m.seconds_at(frac)).unwrap_or(pos);
     let frac = if dur > 0.0 { (shown / dur) as f32 } else { 0.0 };
     let bar = Rect::new(69.0, 117.0, 462.0, 23.0);
@@ -624,18 +626,36 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
 
     let (cx, cy) = (EXP_W / 2.0, 170.0);
-    let prev = Rect::new(cx - 82.0, cy - 19.0, 38.0, 38.0);
+    let outer = if m.audiobook.is_some() { 89.0 } else { 63.0 };
+    let prev = Rect::new(cx - outer - 19.0, cy - 19.0, 38.0, 38.0);
     let play = Rect::new(cx - 25.0, cy - 25.0, 50.0, 50.0);
-    let next = Rect::new(cx + 44.0, cy - 19.0, 38.0, 38.0);
+    let next = Rect::new(cx + outer - 19.0, cy - 19.0, 38.0, 38.0);
     for (r, act, glyph, available) in [
-        (prev, Act::Prev, '\u{E892}', m.can_prev),
-        (next, Act::Next, '\u{E893}', m.can_next),
+        (prev, Act::Prev, '\u{E892}', m.audiobook.map_or(m.can_prev, |b| b.previous)),
+        (next, Act::Next, '\u{E893}', m.audiobook.map_or(m.can_next, |b| b.next)),
     ] {
-        hits.push(Hit { r, act });
-        if hot(a, act) {
-            g.fill_rrect(r, 14.0, HOVER.fade(ca));
+        if available || m.audiobook.is_none() {
+            hits.push(Hit { r, act });
+            if hot(a, act) {
+                g.fill_rrect(r, 14.0, HOVER.fade(ca));
+            }
         }
         g.icon(glyph, r, &f.icon18, (if available { T1 } else { T3 }).fade(ca));
+    }
+    if m.audiobook.is_some() {
+        for (dx, act, glyph, available) in [
+            (-50.0, Act::JumpBackward, '\u{E7A7}', m.can_prev),
+            (50.0, Act::JumpForward, '\u{E7A6}', m.can_next),
+        ] {
+            let r = Rect::new(cx + dx - 18.0, cy - 17.0, 36.0, 34.0);
+            if available {
+                hits.push(Hit { r, act });
+                if hot(a, act) {
+                    g.fill_rrect(r, 13.0, HOVER.fade(ca));
+                }
+            }
+            g.icon(glyph, r, &f.icon18, (if available { T1 } else { T3 }).fade(ca));
+        }
     }
     hits.push(Hit { r: play, act: Act::PlayPause });
     g.fill_circle(play.cx(), play.cy(), 24.0, a.accent.fade(ca));
