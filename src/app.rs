@@ -16,6 +16,7 @@ use windows::Win32::System::Diagnostics::Debug::{Beep, MessageBeep};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::desktop_layout;
 use crate::gfx::*;
 use crate::hotkey::Hotkey;
 use crate::media::{self, Cmd, MediaState};
@@ -171,11 +172,12 @@ pub enum ControlCard {
     Network,
     Power,
     Settings,
+    Desktop,
 }
 
-pub const CONTROL_CARDS: [ControlCard; 6] = [
+pub const CONTROL_CARDS: [ControlCard; 7] = [
     ControlCard::Screenshot, ControlCard::Display, ControlCard::Sound, ControlCard::Network,
-    ControlCard::Power, ControlCard::Settings,
+    ControlCard::Desktop, ControlCard::Power, ControlCard::Settings,
 ];
 pub const CONTROL_COLUMNS: usize = 3;
 pub const CONTROL_ROWS: usize = 3;
@@ -292,6 +294,7 @@ pub enum Act {
     ControlCard(ControlCard),
     ControlGrip(ControlCard),
     ControlScroll,
+    DesktopUndo,
 }
 
 #[derive(Clone, Copy)]
@@ -563,6 +566,9 @@ pub struct App {
     pub status_scroll: usize,
     pub control_options: bool,
     pub control_scroll: usize,
+    pub desktop_feedback: String,
+    desktop_undo: Vec<desktop_layout::Undo>,
+    desktop_job: Option<Receiver<desktop_layout::Finished>>,
     pub status_options: bool,
     status_options_scroll: usize,
     status_load: Option<Receiver<Vec<sys::DiskSpace>>>,
@@ -755,6 +761,9 @@ impl App {
             status_scroll: 0,
             control_options: false,
             control_scroll: 0,
+            desktop_feedback: String::new(),
+            desktop_undo: Vec::new(),
+            desktop_job: None,
             status_options: false,
             status_options_scroll: 0,
             status_load: None,
@@ -2263,6 +2272,53 @@ impl App {
         Some((card, self.control_card_at(self.cursor_x, self.cursor_y)))
     }
 
+    pub(crate) fn can_undo_desktop(&self) -> bool {
+        self.desktop_job.is_none() && !self.desktop_undo.is_empty()
+            && desktop_layout::Display::at_window(self.hwnd).is_some_and(|display| {
+                self.desktop_undo.iter().any(|undo| undo.display == display)
+            })
+    }
+
+    fn run_desktop_layout(&mut self, restore: bool) {
+        if self.desktop_job.is_some() { return; }
+        let Some(display) = desktop_layout::Display::at_window(self.hwnd) else {
+            self.desktop_feedback = "无法识别当前显示器".into();
+            return;
+        };
+        let undo = if restore {
+            let Some(undo) = self.desktop_undo.iter().find(|undo| undo.display == display) else { return };
+            Some(undo.clone())
+        } else {
+            None
+        };
+        match desktop_layout::start(self.hwnd, display, undo) {
+            Ok(job) => {
+                self.desktop_job = Some(job);
+                self.desktop_feedback = if restore { "正在撤销整理…" } else { "正在整理当前屏幕…" }.into();
+            }
+            Err(_) => self.desktop_feedback = "无法启动桌面整理".into(),
+        }
+    }
+
+    pub(crate) fn on_desktop_layout(&mut self) {
+        let Some(job) = self.desktop_job.take() else { return };
+        self.desktop_feedback = match job.try_recv() {
+            Ok(desktop_layout::Finished::Arranged(count, undo)) => {
+                self.desktop_undo.retain(|saved| !saved.display.same_device(&undo.display));
+                self.desktop_undo.push(undo);
+                format!("已整理 {count} 个图标")
+            }
+            Ok(desktop_layout::Finished::Unchanged) => "当前屏幕图标已在目标位置".into(),
+            Ok(desktop_layout::Finished::Restored(display)) => {
+                self.desktop_undo.retain(|saved| saved.display != display);
+                "已恢复整理前的位置".into()
+            }
+            Ok(desktop_layout::Finished::Failed(message)) => message.into(),
+            Err(_) => "无法读取桌面整理结果".into(),
+        };
+        if self.expanded && self.page == Page::Controls { self.render(); }
+    }
+
     fn first_visible_page(&self) -> Page {
         self.visible_pages().next().unwrap_or(Page::Media)
     }
@@ -2687,6 +2743,7 @@ impl App {
                 store::save_config(&self.cfg);
             }
             Act::ControlCard(ControlCard::Screenshot) => self.do_act(Act::Quick(2), x),
+            Act::ControlCard(ControlCard::Desktop) => self.run_desktop_layout(false),
             Act::ControlCard(card) => {
                 let index = match card {
                     ControlCard::Display => 0,
@@ -2698,6 +2755,7 @@ impl App {
                 };
                 self.do_act(Act::OpenSettings(index), x);
             }
+            Act::DesktopUndo => self.run_desktop_layout(true),
             Act::StatusCard(id) => {
                 self.cfg.hidden_status_cards ^= 1 << id;
                 store::save_config(&self.cfg);
@@ -4997,26 +5055,26 @@ mod preview {
             app.render();
         };
         click(&mut app, Act::ControlSettings);
-        let grip = app.rect_of(Act::ControlGrip(ControlCard::Sound)).unwrap();
+        let grip = app.rect_of(Act::ControlGrip(ControlCard::Desktop)).unwrap();
         let first = app.rect_of(Act::ControlCard(ControlCard::Screenshot)).unwrap();
         app.on_lbutton_down(grip.cx() as i32, grip.cy() as i32);
         app.on_mouse_move(first.cx() as i32, first.cy() as i32);
         app.on_lbutton_up(first.cx() as i32, first.cy() as i32);
-        assert_eq!(store::load_config().control_order[0], ControlCard::Sound);
+        assert_eq!(store::load_config().control_order[0], ControlCard::Desktop);
         click(&mut app, Act::ControlCard(ControlCard::Power));
         click(&mut app, Act::ControlSettings);
         assert!(app.rect_of(Act::ControlCard(ControlCard::Power)).is_none());
         assert!(!ControlCard::Power.visible(store::load_config().hidden_control_cards));
 
         // Substitute future cards to exercise scrolling before the catalog grows.
-        app.cfg.control_order.extend([ControlCard::Network, ControlCard::Screenshot, ControlCard::Display, ControlCard::Settings, ControlCard::Screenshot]);
+        app.cfg.control_order.extend([ControlCard::Network, ControlCard::Screenshot, ControlCard::Display, ControlCard::Settings]);
         app.render();
         assert!(app.rect_of(Act::ControlScroll).is_some());
         let fixed = app.rect_of(Act::ControlSettings).unwrap();
         app.on_wheel(-120, 240, 160);
         assert_eq!(app.control_scroll, 1);
         assert_eq!(app.rect_of(Act::ControlSettings).unwrap().y, fixed.y);
-        assert!(app.rect_of(Act::ControlCard(ControlCard::Sound)).is_none());
+        assert!(app.rect_of(Act::ControlCard(ControlCard::Desktop)).is_none());
     }
 
     #[test]

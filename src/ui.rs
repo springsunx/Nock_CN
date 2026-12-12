@@ -727,8 +727,13 @@ fn page_controls(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     if hot(a, Act::ControlSettings) { g.fill_rrect(edit, 9.0, HOVER.fade(ca)); }
     g.text(if a.control_options { "完成" } else { "自定义卡片" }, edit, &f.small, a.accent.fade(ca), Align::Center);
 
-    if a.control_options {
-        g.text("点击切换显示，拖动右侧把手排序", Rect::new(24.0, 3.0, 348.0, 27.0), &f.tiny, T2.fade(ca), Align::Left);
+    let feedback = if a.control_options { "点击切换显示，拖动右侧把手排序" } else { &a.desktop_feedback };
+    g.text(feedback, Rect::new(24.0, 3.0, 348.0, 27.0), &f.tiny, T2.fade(ca), Align::Left);
+    if !a.control_options && a.can_undo_desktop() {
+        let undo = Rect::new(382.0, 3.0, 56.0, 27.0);
+        hits.push(Hit { r: undo, act: Act::DesktopUndo });
+        g.fill_rrect(undo, 9.0, (if hot(a, Act::DesktopUndo) { HOVER } else { SURF }).fade(ca));
+        g.text("撤销", undo, &f.small, a.accent.fade(ca), Align::Center);
     }
 
     let marker = a.control_sort_marker();
@@ -747,6 +752,7 @@ fn page_controls(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             ControlCard::Network => ('\u{E774}', "网络", "Wi-Fi、以太网、VPN"),
             ControlCard::Power => ('\u{E83F}', "电源和电池", "睡眠、节电模式"),
             ControlCard::Settings => ('\u{E713}', "全部设置", "打开 Windows 设置"),
+            ControlCard::Desktop => ('\u{E80A}', "整理桌面图标", "只整理当前屏幕"),
         };
         let shown = card.visible(a.cfg.hidden_control_cards);
         let detail = if a.control_options { if shown { "✓ 已显示" } else { "已隐藏" } } else { detail };

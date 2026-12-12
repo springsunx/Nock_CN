@@ -16,6 +16,8 @@ mod audiobookshelf;
 #[cfg(windows)]
 mod bar;
 #[cfg(windows)]
+mod desktop_layout;
+#[cfg(windows)]
 mod buddy;
 #[cfg(windows)]
 mod hotkey;
