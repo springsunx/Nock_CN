@@ -16,7 +16,7 @@ fn windows_icon() {
     use winresource::VersionInfo;
 
     // The Cargo package version identifies the upstream base for update checks.
-    const NOCK_CN_VERSION: (u16, u16, u16) = (6, 2, 3);
+    const NOCK_CN_VERSION: (u16, u16, u16) = (6, 2, 4);
     let (major, minor, patch) = NOCK_CN_VERSION;
     let version = format!("{major}.{minor}.{patch}");
     let version_info = (u64::from(major) << 48) | (u64::from(minor) << 32) | (u64::from(patch) << 16);
