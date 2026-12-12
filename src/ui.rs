@@ -445,9 +445,9 @@ pub fn tab_label(page: Page) -> &'static str {
 }
 
 /// Visible tabs and their hit rectangles, in display order.
-pub fn tab_rects(hidden_tabs: u16) -> Vec<(Page, Rect)> {
+pub fn tab_rects(cfg: &crate::store::Config) -> Vec<(Page, Rect)> {
     // Each tab uses full-width Chinese characters with 8 px of padding on either side.
-    let widths: Vec<_> = PAGES.into_iter().filter(|p| p.visible(hidden_tabs))
+    let widths: Vec<_> = cfg.tab_order.iter().copied().filter(|p| p.visible(cfg.hidden_tabs))
         .map(|p| (p, tab_label(p).chars().count() as f32 * 12.0 + 16.0)).collect();
     let total: f32 = widths.iter().map(|(_, w)| w).sum();
     let (left, right) = (46.0, EXP_W - 72.0);
@@ -488,7 +488,7 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 
     // the active-tab highlight slides from tab to tab; each label takes the accent
     // colour in proportion to how much of the highlight is behind it
-    let rects = tab_rects(a.cfg.hidden_tabs);
+    let rects = tab_rects(&a.cfg);
     let pill = Rect::new(a.tab_x, 8.0, a.tab_w, 28.0);
     if a.page.visible(a.cfg.hidden_tabs) {
         g.fill_rrect(pill, 14.0, a.accent.fade(0.20 * ca));

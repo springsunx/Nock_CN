@@ -8,7 +8,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::app::{App, Page, PAGES};
+use crate::app::{App, Page};
+#[cfg(test)]
+use crate::app::PAGES;
 use crate::gfx::{Align, Color, Gfx, Rect};
 use crate::{store, sys, ui};
 
@@ -182,6 +184,7 @@ enum Action {
     Toggle(Switch),
     Pick(Choice),
     Tab(Page),
+    MoveTab(Page, bool),
     Run(Command),
     Close,
 }
@@ -396,7 +399,7 @@ impl Options {
         }
         let view = self.view();
         g.text(heading, Rect::new(view.x, 68.0, view.w, 30.0), &f.title, TEXT, Align::Left);
-        let length = if self.category == Category::Tabs { self.tabs_height(view, cfg.hidden_tabs) }
+        let length = if self.category == Category::Tabs { self.tabs_height(view, cfg) }
             else { self.category.groups().iter().map(|group| group_height(group)).sum() };
         self.scroll_max = (length - view.h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.scroll_max);
@@ -499,10 +502,10 @@ impl Options {
         }
     }
 
-    fn preview_rows(&self, view: Rect, hidden: u16, mut draw: impl FnMut(Page, Rect)) -> f32 {
+    fn preview_rows(&self, view: Rect, cfg: &store::Config, mut draw: impl FnMut(Page, Rect)) -> f32 {
         let mut x = 8.0;
         let mut y = 6.0;
-        for page in PAGES.into_iter().filter(|page| page.visible(hidden)) {
+        for page in cfg.tab_order.iter().copied().filter(|page| page.visible(cfg.hidden_tabs)) {
             let width = ui::tab_label(page).chars().count() as f32 * 12.0 + 13.0;
             if x + width > view.w - 5.0 && x > 8.0 {
                 x = 8.0;
@@ -514,17 +517,17 @@ impl Options {
         y + 30.0
     }
 
-    fn tabs_height(&self, view: Rect, hidden: u16) -> f32 {
-        self.preview_rows(view, hidden, |_, _| {}) + 11.0 + 5.0 * 44.0 + 28.0
+    fn tabs_height(&self, view: Rect, cfg: &store::Config) -> f32 {
+        self.preview_rows(view, cfg, |_, _| {}) + 11.0 + cfg.tab_order.len().div_ceil(2) as f32 * 44.0 + 28.0
     }
 
     fn draw_tabs(&self, view: Rect, y: f32, cfg: &store::Config, accent: Color, hits: &mut Vec<Hit>) {
         let g = &self.gfx;
         let f = &g.fonts;
-        let preview_height = self.preview_rows(view, cfg.hidden_tabs, |_, _| {});
+        let preview_height = self.preview_rows(view, cfg, |_, _| {});
         g.fill_rrect(Rect::new(view.x, y, view.w, preview_height), 11.0, GROUP);
         let mut first = true;
-        self.preview_rows(view, cfg.hidden_tabs, |page, mut r| {
+        self.preview_rows(view, cfg, |page, mut r| {
             r.x += view.x;
             r.y += y;
             if first { g.fill_rrect(r, 11.0, accent.fade(0.21)); }
@@ -532,10 +535,11 @@ impl Options {
             first = false;
         });
         let y = y + preview_height + 11.0;
-        let only_one = PAGES.iter().filter(|page| page.visible(cfg.hidden_tabs)).count() == 1;
-        g.fill_rrect(Rect::new(view.x, y, view.w, 5.0 * 44.0), 12.0, GROUP);
+        let only_one = cfg.tab_order.iter().filter(|page| page.visible(cfg.hidden_tabs)).count() == 1;
+        let rows_h = cfg.tab_order.len().div_ceil(2) as f32 * 44.0;
+        g.fill_rrect(Rect::new(view.x, y, view.w, rows_h), 12.0, GROUP);
         let half = view.w / 2.0;
-        for (i, page) in PAGES.into_iter().enumerate() {
+        for (i, &page) in cfg.tab_order.iter().enumerate() {
             let r = Rect::new(view.x + 10.0 + (i % 2) as f32 * half, y + (i / 2) as f32 * 44.0, half - 20.0, 44.0);
             if i >= 2 { g.fill_rrect(Rect::new(r.x, r.y, r.w, 1.0), 0.0, LINE); }
             let visible = page.visible(cfg.hidden_tabs);
@@ -543,9 +547,17 @@ impl Options {
                 self.draw_hit(Action::Tab(page), r, hits, true, accent, false);
             }
             paint_switch(g, r, if visible && only_one { accent.fade(0.6) } else { accent }, visible);
-            g.text(ui::tab_label(page), Rect::new(r.x, r.y, r.w - 41.0, r.h), &f.small, TEXT, Align::Left);
+            g.text(ui::tab_label(page), Rect::new(r.x, r.y, r.w - 98.0, r.h), &f.small, TEXT, Align::Left);
+            for (down, enabled, label, x) in [
+                (false, i > 0, "↑", r.x + r.w - 96.0),
+                (true, i + 1 < cfg.tab_order.len(), "↓", r.x + r.w - 70.0),
+            ] {
+                let arrow = Rect::new(x, r.y + 8.0, 24.0, 28.0);
+                if enabled { self.draw_hit(Action::MoveTab(page, down), arrow, hits, true, accent, false); }
+                g.text(label, arrow, &f.small, if enabled { TEXT } else { MUTED.fade(0.38) }, Align::Center);
+            }
         }
-        g.text("至少保留一个标签页。", Rect::new(view.x, y + 226.0, view.w, 20.0), &f.tiny, MUTED, Align::Left);
+        g.text("用 ↑ ↓ 调整顺序，至少保留一个标签。", Rect::new(view.x, y + rows_h + 6.0, view.w, 20.0), &f.tiny, MUTED, Align::Left);
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
@@ -685,6 +697,7 @@ fn activate(app: &mut App, hit: Hit) {
             return;
         }
         Action::Tab(page) => app.toggle_tab(page),
+        Action::MoveTab(page, down) => app.move_tab(page, down),
         Action::Toggle(switch) => switch.toggle(app),
         Action::Pick(choice) => {
             if let Some(value) = select_value(app, choice, hit.rect) {
@@ -851,6 +864,10 @@ mod tests {
         assert_eq!(store::load_config().auto_hide, !prev);
 
         click(&mut app, Action::Category(Category::Tabs));
+        click(&mut app, Action::MoveTab(Page::Controls, false));
+        assert_eq!(app.cfg.tab_order[..2], [Page::Controls, Page::Media]);
+        assert_eq!(store::load_config().tab_order, app.cfg.tab_order);
+        assert_eq!(ui::tab_rects(&app.cfg)[0].0, Page::Controls);
         for page in PAGES.into_iter().filter(|&page| page != Page::Media) {
             click(&mut app, Action::Tab(page));
         }

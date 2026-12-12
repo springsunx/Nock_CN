@@ -149,7 +149,7 @@ pub enum Page {
     Todo,
 }
 
-// Page discriminants are persisted in hidden_tabs. PAGES controls the display order.
+// Page discriminants are persisted. PAGES is the default display order.
 pub const PAGES: [Page; 10] = [
     Page::Media,
     Page::Controls,
@@ -621,7 +621,7 @@ impl App {
         let max_h = ((TALL_EXP_H + MARGIN) * scale).ceil() as i32 + 2;
         let gfx = Gfx::new(max_w, max_h, scale)?;
         let cfg = store::load_config();
-        let page = PAGES.into_iter().find(|p| p.visible(cfg.hidden_tabs)).unwrap_or(Page::Media);
+        let page = cfg.tab_order.iter().copied().find(|p| p.visible(cfg.hidden_tabs)).unwrap_or(Page::Media);
         let mut a = App {
             ime: crate::ime::ImeCaret::default(),
             options: None,
@@ -2224,9 +2224,9 @@ impl App {
         }
     }
 
-    fn visible_pages(&self) -> impl Iterator<Item = Page> {
+    fn visible_pages(&self) -> impl Iterator<Item = Page> + '_ {
         let hidden = self.cfg.hidden_tabs;
-        PAGES.into_iter().filter(move |p| p.visible(hidden))
+        self.cfg.tab_order.iter().copied().filter(move |p| p.visible(hidden))
     }
 
     pub(crate) fn control_cards(&self) -> impl Iterator<Item = ControlCard> + '_ {
@@ -2277,6 +2277,16 @@ impl App {
         if !self.page.visible(hidden) {
             self.select_page(self.first_visible_page());
         }
+        self.snap_tab();
+        self.render();
+    }
+
+    pub fn move_tab(&mut self, page: Page, down: bool) {
+        let Some(from) = self.cfg.tab_order.iter().position(|&entry| entry == page) else { return };
+        let to = if down { from + 1 } else { from.saturating_sub(1) };
+        if from == to || to >= self.cfg.tab_order.len() { return; }
+        move_entry(&mut self.cfg.tab_order, from, to);
+        store::save_config(&self.cfg);
         self.snap_tab();
         self.render();
     }
@@ -3275,7 +3285,7 @@ impl App {
     }
 
     fn current_tab_rect(&self) -> Option<Rect> {
-        crate::ui::tab_rects(self.cfg.hidden_tabs).into_iter()
+        crate::ui::tab_rects(&self.cfg).into_iter()
             .find_map(|(page, rect)| (page == self.page).then_some(rect))
     }
 

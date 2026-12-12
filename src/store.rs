@@ -95,6 +95,8 @@ pub struct Config {
     #[cfg(windows)]
     pub hidden_tabs: u16,
     #[cfg(windows)]
+    pub tab_order: Vec<crate::app::Page>,
+    #[cfg(windows)]
     pub control_order: Vec<crate::app::ControlCard>,
     #[cfg(windows)]
     pub hidden_control_cards: u64,
@@ -206,6 +208,8 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         hidden_tabs: 0,
         #[cfg(windows)]
+        tab_order: crate::app::PAGES.to_vec(),
+        #[cfg(windows)]
         control_order: crate::app::CONTROL_CARDS.to_vec(),
         #[cfg(windows)]
         hidden_control_cards: 0,
@@ -273,6 +277,8 @@ pub fn load_config() -> Config {
                     let mask = v.trim().parse::<u16>().unwrap_or(0) & WINDOWS_TAB_MASK;
                     cfg.hidden_tabs = if mask == WINDOWS_TAB_MASK { 0 } else { mask };
                 }
+                #[cfg(windows)]
+                "tab_order" => cfg.tab_order = parse_order(v, &crate::app::PAGES, |page| page as u8),
                 #[cfg(windows)]
                 "control_order" => cfg.control_order = parse_order(v, &crate::app::CONTROL_CARDS, |card| card as u8),
                 #[cfg(windows)]
@@ -368,7 +374,8 @@ pub fn save_config(c: &Config) {
     );
     #[cfg(windows)]
     let text = text + &format!(
-        "control_order={}\nhidden_control_cards={}\n",
+        "tab_order={}\ncontrol_order={}\nhidden_control_cards={}\n",
+        format_order(c.tab_order.iter().map(|&page| page as u8)),
         format_order(c.control_order.iter().map(|&card| card as u8)),
         c.hidden_control_cards,
     );
