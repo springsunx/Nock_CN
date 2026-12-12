@@ -95,6 +95,10 @@ pub struct Config {
     #[cfg(windows)]
     pub hidden_tabs: u16,
     #[cfg(windows)]
+    pub control_order: Vec<crate::app::ControlCard>,
+    #[cfg(windows)]
+    pub hidden_control_cards: u64,
+    #[cfg(windows)]
     pub shelf_double_click: bool,
     #[cfg(windows)]
     pub shelf_browse_folders: bool,
@@ -202,6 +206,10 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         hidden_tabs: 0,
         #[cfg(windows)]
+        control_order: crate::app::CONTROL_CARDS.to_vec(),
+        #[cfg(windows)]
+        hidden_control_cards: 0,
+        #[cfg(windows)]
         shelf_double_click: false,
         #[cfg(windows)]
         shelf_browse_folders: true,
@@ -265,6 +273,10 @@ pub fn load_config() -> Config {
                     let mask = v.trim().parse::<u16>().unwrap_or(0) & WINDOWS_TAB_MASK;
                     cfg.hidden_tabs = if mask == WINDOWS_TAB_MASK { 0 } else { mask };
                 }
+                #[cfg(windows)]
+                "control_order" => cfg.control_order = parse_order(v, &crate::app::CONTROL_CARDS, |card| card as u8),
+                #[cfg(windows)]
+                "hidden_control_cards" => cfg.hidden_control_cards = v.trim().parse().unwrap_or_default(),
                 "smart_hide" => cfg.smart_hide = on,
                 "auto_close" => cfg.auto_close = on,
                 "smart" => cfg.smart = on,
@@ -354,11 +366,33 @@ pub fn save_config(c: &Config) {
         b(c.shelf_browse_folders),
         c.hidden_status_cards,
     );
+    #[cfg(windows)]
+    let text = text + &format!(
+        "control_order={}\nhidden_control_cards={}\n",
+        format_order(c.control_order.iter().map(|&card| card as u8)),
+        c.hidden_control_cards,
+    );
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
 
 #[cfg(windows)]
 pub const WINDOWS_TAB_MASK: u16 = (1 << crate::app::PAGES.len()) - 1;
+
+#[cfg(windows)]
+fn parse_order<T: Copy + Eq>(raw: &str, defaults: &[T], id: impl Fn(T) -> u8) -> Vec<T> {
+    let mut order = Vec::with_capacity(defaults.len());
+    let saved = raw.split(',').filter_map(|part| part.trim().parse::<u8>().ok())
+        .filter_map(|key| defaults.iter().copied().find(|&entry| id(entry) == key));
+    for entry in saved.chain(defaults.iter().copied()) {
+        if !order.contains(&entry) { order.push(entry); }
+    }
+    order
+}
+
+#[cfg(windows)]
+fn format_order(order: impl Iterator<Item = u8>) -> String {
+    order.map(|id| id.to_string()).collect::<Vec<_>>().join(",")
+}
 
 // -------------------------------------------------------------------- apps
 

@@ -16,6 +16,7 @@ const HOVER: Color = Color::white(0.17);
 
 /// How far the page area sits below the top of the open panel (the tab row is above it).
 pub const CONTENT_Y: f32 = 40.0;
+pub const CONTROL_VIEW: Rect = Rect::new(24.0, 35.0, 552.0, 158.0);
 pub const SHELF_GRID: Rect = Rect::new(14.0, CONTENT_Y + 77.0, EXP_W - 28.0, 190.0);
 const PANEL_BG: Color = Color(0.098, 0.094, 0.082, 1.0);
 const PANEL_SURFACE: Color = Color(0.137, 0.133, 0.118, 1.0);
@@ -720,18 +721,55 @@ fn tile(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, act: Act, glyph: char, t
 }
 
 fn page_controls(a: &App, ca: f32, hits: &mut Vec<Hit>) {
-    // Wi-Fi, Bluetooth, sound and brightness live in the top bar and Windows' own
-    // quick settings, so this page is shortcuts to the screenshot tool and the
-    // Settings pages people actually go looking for.
-    let (w, h, gap) = (270.0, 54.0, 12.0);
-    let (x0, y0) = (24.0, 6.0);
-    let at = |col: f32, row: f32| Rect::new(x0 + col * (w + gap), y0 + row * (h + 8.0), w, h);
-    tile(a, ca, hits, at(0.0, 0.0), Act::Quick(2), '\u{E722}', "截图", "截取屏幕区域", false);
-    tile(a, ca, hits, at(1.0, 0.0), Act::OpenSettings(0), '\u{E7F4}', "显示", "分辨率、缩放、夜间模式", false);
-    tile(a, ca, hits, at(0.0, 1.0), Act::OpenSettings(1), '\u{E767}', "声音", "输出、设备、音量合成器", false);
-    tile(a, ca, hits, at(1.0, 1.0), Act::OpenSettings(2), '\u{E774}', "网络", "Wi-Fi、以太网、VPN", false);
-    tile(a, ca, hits, at(0.0, 2.0), Act::OpenSettings(3), '\u{E83F}', "电源和电池", "睡眠、电源计划、节电模式", false);
-    tile(a, ca, hits, at(1.0, 2.0), Act::OpenSettings(4), '\u{E713}', "全部设置", "打开 Windows 设置", false);
+    let (g, f) = (&a.gfx, &a.gfx.fonts);
+    let edit = Rect::new(450.0, 3.0, 126.0, 27.0);
+    hits.push(Hit { r: edit, act: Act::ControlSettings });
+    if hot(a, Act::ControlSettings) { g.fill_rrect(edit, 9.0, HOVER.fade(ca)); }
+    g.text(if a.control_options { "完成" } else { "自定义卡片" }, edit, &f.small, a.accent.fade(ca), Align::Center);
+
+    if a.control_options {
+        g.text("点击切换显示，拖动右侧把手排序", Rect::new(24.0, 3.0, 348.0, 27.0), &f.tiny, T2.fade(ca), Align::Left);
+    }
+
+    let marker = a.control_sort_marker();
+    let mut cards = a.control_cards().skip(a.control_scroll * CONTROL_COLUMNS)
+        .take(CONTROL_ROWS * CONTROL_COLUMNS).peekable();
+    if cards.peek().is_none() {
+        g.text("当前没有显示的控制卡片", CONTROL_VIEW, &f.small, T2.fade(ca), Align::Center);
+    }
+    for (i, card) in cards.enumerate() {
+        let r = Rect::new(CONTROL_VIEW.x + (i % CONTROL_COLUMNS) as f32 * 188.0,
+            CONTROL_VIEW.y + (i / CONTROL_COLUMNS) as f32 * 55.0, 176.0, 48.0);
+        let (glyph, title, detail) = match card {
+            ControlCard::Screenshot => ('\u{E722}', "截图", "截取屏幕区域"),
+            ControlCard::Display => ('\u{E7F4}', "显示", "分辨率、缩放"),
+            ControlCard::Sound => ('\u{E767}', "声音", "输出、音量合成器"),
+            ControlCard::Network => ('\u{E774}', "网络", "Wi-Fi、以太网、VPN"),
+            ControlCard::Power => ('\u{E83F}', "电源和电池", "睡眠、节电模式"),
+            ControlCard::Settings => ('\u{E713}', "全部设置", "打开 Windows 设置"),
+        };
+        let shown = card.visible(a.cfg.hidden_control_cards);
+        let detail = if a.control_options { if shown { "✓ 已显示" } else { "已隐藏" } } else { detail };
+        let opacity = if a.control_options && !shown { ca * 0.60 } else { ca };
+        tile(a, opacity, hits, r, Act::ControlCard(card), glyph, title, detail, false);
+        if a.control_options {
+            let grip = Rect::new(r.x + r.w - 33.0, r.y + 6.0, 28.0, 36.0);
+            hits.push(Hit { r: grip, act: Act::ControlGrip(card) });
+            let dragged = marker.is_some_and(|(source, _)| source == card);
+            let target = marker.is_some_and(|(source, target)| source != card && target == Some(card));
+            if dragged || target { g.stroke_rrect(r, 18.0, a.accent.fade(ca), if target { 2.0 } else { 1.0 }); }
+            if dragged || hot(a, Act::ControlGrip(card)) { g.fill_rrect(grip, 8.0, HOVER.fade(ca)); }
+            for offset in [-4.0, 0.0, 4.0] {
+                for column in [-2.0, 2.0] {
+                    g.fill_circle(grip.cx() + column, grip.cy() + offset, 1.2, T2.fade(ca));
+                }
+            }
+        }
+    }
+    let track = Rect::new(581.0, CONTROL_VIEW.y, 11.0, CONTROL_VIEW.h);
+    if let Some(thumb) = a.controls_thumb(track) {
+        draw_scrollbar(a, ca, hits, Act::ControlScroll, track, thumb);
+    }
 }
 
 // ----------------------------------------------------------------- power ----

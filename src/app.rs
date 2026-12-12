@@ -131,6 +131,7 @@ const T_DOTS: usize = 22;
 const T_BPEEK: usize = 23;
 const T_PANEL_TIP: usize = 24;
 const T_LAUNCH_HOTKEY: usize = 25;
+const T_CONTROL_SORT: usize = 26;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
@@ -161,6 +162,35 @@ pub const PAGES: [Page; 10] = [
     Page::Game,
     Page::Power,
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ControlCard {
+    Screenshot,
+    Display,
+    Sound,
+    Network,
+    Power,
+    Settings,
+}
+
+pub const CONTROL_CARDS: [ControlCard; 6] = [
+    ControlCard::Screenshot, ControlCard::Display, ControlCard::Sound, ControlCard::Network,
+    ControlCard::Power, ControlCard::Settings,
+];
+pub const CONTROL_COLUMNS: usize = 3;
+pub const CONTROL_ROWS: usize = 3;
+
+impl ControlCard {
+    pub fn visible(self, hidden: u64) -> bool { hidden & (1 << self as u8) == 0 }
+}
+
+fn move_entry<T>(items: &mut [T], from: usize, to: usize) {
+    if from < to {
+        items[from..=to].rotate_left(1);
+    } else if from > to {
+        items[to..=from].rotate_right(1);
+    }
+}
 
 impl Page {
     pub fn visible(self, hidden_tabs: u16) -> bool {
@@ -258,6 +288,10 @@ pub enum Act {
     StatusScroll,
     StatusOpenDisk(u8),
     StatusOpenTaskManager(u8),
+    ControlSettings,
+    ControlCard(ControlCard),
+    ControlGrip(ControlCard),
+    ControlScroll,
 }
 
 #[derive(Clone, Copy)]
@@ -272,6 +306,7 @@ enum ScrollPane {
     AppPicker,
     Shelf,
     Status,
+    Controls,
 }
 
 #[derive(Clone, Copy)]
@@ -279,6 +314,7 @@ enum Drag {
     Seek { rect: Rect, track_gen: u64 },
     MediaVolume { rect: Rect, player: bool },
     Scroll { track: Rect, thumb_height: f32, grab: f32, pane: ScrollPane },
+    ControlSort(ControlCard),
 }
 
 #[derive(Clone, Copy)]
@@ -525,6 +561,8 @@ pub struct App {
     pub stat_hist: Vec<f32>,
     pub status_disks: Vec<sys::DiskSpace>,
     pub status_scroll: usize,
+    pub control_options: bool,
+    pub control_scroll: usize,
     pub status_options: bool,
     status_options_scroll: usize,
     status_load: Option<Receiver<Vec<sys::DiskSpace>>>,
@@ -715,6 +753,8 @@ impl App {
             stat_hist: Vec::new(),
             status_disks: Vec::new(),
             status_scroll: 0,
+            control_options: false,
+            control_scroll: 0,
             status_options: false,
             status_options_scroll: 0,
             status_load: None,
@@ -1257,6 +1297,16 @@ impl App {
                 }
             }
             T_PEEK => self.on_peek_tick(),
+            T_CONTROL_SORT => {
+                if matches!(self.drag, Some(Drag::ControlSort(_))) {
+                    let view = crate::ui::CONTROL_VIEW;
+                    let y = self.cursor_y - crate::ui::CONTENT_Y;
+                    let next = if y < view.y + 14.0 { self.control_scroll.saturating_sub(1) }
+                        else if y > view.y + view.h - 14.0 { self.control_scroll + 1 }
+                        else { self.control_scroll };
+                    if self.scroll_controls_to(next) { self.render(); }
+                }
+            }
             T_GAME => self.on_game_tick(),
             T_WATER => self.water_reminder(),
             T_EYES => self.eye_reminder(),
@@ -1962,6 +2012,7 @@ impl App {
 
     pub fn on_capture_lost(&mut self) {
         let slider = self.drag.is_some();
+        self.kill_timer(T_CONTROL_SORT);
         let restore_focus = std::mem::take(&mut self.drag_temporary_focus);
         if matches!(self.drag, Some(Drag::MediaVolume { player: true, .. })) {
             self.native_volume = self.player_volume.volume();
@@ -2029,6 +2080,17 @@ impl App {
                     }
                 }
             }
+            Drag::ControlSort(card) => {
+                self.kill_timer(T_CONTROL_SORT);
+                if let Some(target) = self.control_card_at(x, y) {
+                    let from = self.cfg.control_order.iter().position(|&entry| entry == card);
+                    let to = self.cfg.control_order.iter().position(|&entry| entry == target);
+                    if let Some((from, to)) = from.zip(to).filter(|(from, to)| from != to) {
+                        move_entry(&mut self.cfg.control_order, from, to);
+                        store::save_config(&self.cfg);
+                    }
+                }
+            }
             Drag::MediaVolume { .. } | Drag::Scroll { .. } => {}
         }
         unsafe { let _ = ReleaseCapture(); }
@@ -2054,6 +2116,7 @@ impl App {
                     ScrollPane::AppPicker => self.max_app_picker_row(),
                     ScrollPane::Shelf => self.max_shelf_row(),
                     ScrollPane::Status => crate::ui::status_max_scroll(self),
+                    ScrollPane::Controls => self.max_control_row(),
                 };
                 let row = (fraction * max as f32).round() as usize;
                 match pane {
@@ -2061,9 +2124,10 @@ impl App {
                     ScrollPane::AppPicker => self.scroll_app_picker_to(row),
                     ScrollPane::Shelf => self.scroll_shelf_to(row),
                     ScrollPane::Status => self.scroll_status_to(row),
+                    ScrollPane::Controls => self.scroll_controls_to(row),
                 };
             }
-            None => {}
+            Some(Drag::ControlSort(_)) | None => {}
         }
     }
 
@@ -2107,7 +2171,7 @@ impl App {
                     self.render();
                 }
             }
-        } else if y < crate::ui::CONTENT_Y {
+        } else if y < crate::ui::CONTENT_Y && !matches!(self.drag, Some(Drag::ControlSort(_))) {
             // over the tab row: switch pages
             let pages: Vec<_> = self.visible_pages().collect();
             if let Some(i) = pages.iter().position(|p| *p == self.page) {
@@ -2116,6 +2180,11 @@ impl App {
             } else {
                 self.select_page(self.first_visible_page());
             }
+        } else if self.page == Page::Controls {
+            let rows = (delta.unsigned_abs() as usize / 120).max(1);
+            let next = if delta < 0 { self.control_scroll.saturating_add(rows) }
+                else { self.control_scroll.saturating_sub(rows) };
+            if self.scroll_controls_to(next) { self.render(); }
         } else if self.page == Page::Apps && self.picking {
             let row = if delta < 0 { self.app_scroll.saturating_add(1) } else { self.app_scroll.saturating_sub(1) };
             if delta != 0 && self.scroll_app_picker_to(row) {
@@ -2160,6 +2229,40 @@ impl App {
         PAGES.into_iter().filter(move |p| p.visible(hidden))
     }
 
+    pub(crate) fn control_cards(&self) -> impl Iterator<Item = ControlCard> + '_ {
+        self.cfg.control_order.iter().copied().filter(|card| {
+            self.control_options || card.visible(self.cfg.hidden_control_cards)
+        })
+    }
+
+    pub(crate) fn max_control_row(&self) -> usize {
+        self.control_cards().count().div_ceil(CONTROL_COLUMNS).saturating_sub(CONTROL_ROWS)
+    }
+
+    fn scroll_controls_to(&mut self, row: usize) -> bool {
+        let next = row.min(self.max_control_row());
+        if self.control_scroll == next { return false; }
+        self.control_scroll = next;
+        self.hot = None;
+        true
+    }
+
+    pub(crate) fn controls_thumb(&self, track: Rect) -> Option<Rect> {
+        crate::ui::scroll_thumb(track, CONTROL_ROWS, self.max_control_row(), self.control_scroll)
+    }
+
+    fn control_card_at(&self, x: f32, y: f32) -> Option<ControlCard> {
+        match self.hit_at(x, y) {
+            Some(Act::ControlCard(card) | Act::ControlGrip(card)) => Some(card),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn control_sort_marker(&self) -> Option<(ControlCard, Option<ControlCard>)> {
+        let Some(Drag::ControlSort(card)) = self.drag else { return None };
+        Some((card, self.control_card_at(self.cursor_x, self.cursor_y)))
+    }
+
     fn first_visible_page(&self) -> Page {
         self.visible_pages().next().unwrap_or(Page::Media)
     }
@@ -2189,6 +2292,10 @@ impl App {
         self.drag_temporary_focus = false;
         self.cancel_pointer_drag();
         self.status_options = false;
+        if self.control_options {
+            self.control_options = false;
+            self.control_scroll = self.control_scroll.min(self.max_control_row());
+        }
         self.prev_page = self.page;
         self.page = p;
         self.page_t = if self.expanded { 0.0 } else { 1.0 };
@@ -2466,7 +2573,7 @@ impl App {
                     self.entering = Some(self.app_filter.encode_utf16().collect());
                 }
             }
-            Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll => {
+            Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll | Act::ControlScroll => {
                 if let Some(track) = self.rect_of(act) {
                     let (pane, thumb) = match act {
                         Act::AppGridScroll => (ScrollPane::Apps, self.apps_thumb(track)),
@@ -2475,6 +2582,7 @@ impl App {
                             crate::ui::scroll_thumb(track, PICK_ROWS, self.max_app_picker_row(), self.app_scroll),
                         ),
                         Act::StatusScroll => (ScrollPane::Status, crate::ui::status_thumb(self, track)),
+                        Act::ControlScroll => (ScrollPane::Controls, self.controls_thumb(track)),
                         _ => (ScrollPane::Shelf, self.shelf_thumb(track)),
                     };
                     if let Some(thumb) = thumb {
@@ -2555,6 +2663,30 @@ impl App {
                 self.status_options = !self.status_options;
                 self.status_options_scroll = 0;
                 self.scroll_status_to(self.status_scroll_position());
+            }
+            Act::ControlSettings => {
+                self.control_options = !self.control_options;
+                self.control_scroll = 0;
+            }
+            Act::ControlGrip(card) => {
+                self.start_drag(Drag::ControlSort(card), x);
+                self.set_timer(T_CONTROL_SORT, 300);
+            }
+            Act::ControlCard(card) if self.control_options => {
+                self.cfg.hidden_control_cards ^= 1u64 << card as u8;
+                store::save_config(&self.cfg);
+            }
+            Act::ControlCard(ControlCard::Screenshot) => self.do_act(Act::Quick(2), x),
+            Act::ControlCard(card) => {
+                let index = match card {
+                    ControlCard::Display => 0,
+                    ControlCard::Sound => 1,
+                    ControlCard::Network => 2,
+                    ControlCard::Power => 3,
+                    ControlCard::Settings => 4,
+                    _ => unreachable!(),
+                };
+                self.do_act(Act::OpenSettings(index), x);
             }
             Act::StatusCard(id) => {
                 self.cfg.hidden_status_cards ^= 1 << id;
@@ -4828,6 +4960,53 @@ mod preview {
         assert!(a.expanded && !a.hidden);
         a.set_expanded(false);
         assert!(a.panel_prev_fg.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a Windows drawing surface and isolated NOCK_TEST_APPDATA"]
+    fn control_cards_use_equal_tiles_and_persist_pointer_reordering() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+        app.page = Page::Controls;
+        app.prev_page = Page::Controls;
+        app.expanded = true;
+        app.sw = Spring::new(EXP_W);
+        app.sh = Spring::new(EXP_H);
+        app.render();
+        let cards: Vec<_> = app.hits.iter().filter(|hit| matches!(hit.act, Act::ControlCard(_))).collect();
+        assert_eq!(cards.len(), CONTROL_CARDS.len());
+        assert!(cards.iter().all(|hit| hit.r.w == 176.0 && hit.r.h == 48.0));
+        assert_eq!(cards[2].r.y, cards[0].r.y);
+        assert!(cards[3].r.y > cards[2].r.y);
+        let click = |app: &mut App, action| {
+            let r = app.rect_of(action).unwrap();
+            app.on_lbutton_down(r.cx() as i32, r.cy() as i32);
+            app.on_lbutton_up(r.cx() as i32, r.cy() as i32);
+            app.render();
+        };
+        click(&mut app, Act::ControlSettings);
+        let grip = app.rect_of(Act::ControlGrip(ControlCard::Sound)).unwrap();
+        let first = app.rect_of(Act::ControlCard(ControlCard::Screenshot)).unwrap();
+        app.on_lbutton_down(grip.cx() as i32, grip.cy() as i32);
+        app.on_mouse_move(first.cx() as i32, first.cy() as i32);
+        app.on_lbutton_up(first.cx() as i32, first.cy() as i32);
+        assert_eq!(store::load_config().control_order[0], ControlCard::Sound);
+        click(&mut app, Act::ControlCard(ControlCard::Power));
+        click(&mut app, Act::ControlSettings);
+        assert!(app.rect_of(Act::ControlCard(ControlCard::Power)).is_none());
+        assert!(!ControlCard::Power.visible(store::load_config().hidden_control_cards));
+
+        // Substitute future cards to exercise scrolling before the catalog grows.
+        app.cfg.control_order.extend([ControlCard::Network, ControlCard::Screenshot, ControlCard::Display, ControlCard::Settings, ControlCard::Screenshot]);
+        app.render();
+        assert!(app.rect_of(Act::ControlScroll).is_some());
+        let fixed = app.rect_of(Act::ControlSettings).unwrap();
+        app.on_wheel(-120, 240, 160);
+        assert_eq!(app.control_scroll, 1);
+        assert_eq!(app.rect_of(Act::ControlSettings).unwrap().y, fixed.y);
+        assert!(app.rect_of(Act::ControlCard(ControlCard::Sound)).is_none());
     }
 
     #[test]
