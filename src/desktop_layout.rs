@@ -1,5 +1,6 @@
 //! Plan arrangements in screen coordinates and commit them through Explorer.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::os::windows::fs::MetadataExt;
@@ -12,16 +13,66 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, IServiceProvider};
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetWindowThreadProcessId, IsChild, PostMessageW, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER, OBJID_CLIENT, WINEVENT_OUTOFCONTEXT, WM_APP,
+};
 
 pub(crate) const WM_FINISHED: u32 = WM_APP + 18;
+pub(crate) const WM_REFRESH: u32 = WM_APP + 19;
 const UNAVAILABLE: &str = "无法读取 Windows 桌面视图";
 const CHANGED: &str = "桌面或显示器已变化，请重试";
 const AUTO_ARRANGE: &str = "请先关闭桌面「查看 → 自动排列图标」";
+const SAVE_FAILED: &str = "Explorer 未能保存桌面布局";
 type LayoutResult<T> = Result<T, &'static str>;
 type Positions = BTreeMap<String, POINT>;
+
+thread_local! {
+    static WATCHED_VIEW: Cell<Option<(HWND, HWND)>> = const { Cell::new(None) };
+}
+
+pub(crate) struct RefreshWatch {
+    view: isize,
+    hook: HWINEVENTHOOK,
+}
+
+impl RefreshWatch {
+    pub(crate) fn new(view: isize, notify: HWND) -> Option<Self> {
+        let window = HWND(view as *mut _);
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut process)); }
+        if process == 0 { return None; }
+        let hook = unsafe {
+            SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER, None, Some(view_event), process, 0, WINEVENT_OUTOFCONTEXT)
+        };
+        if hook.is_invalid() { return None; }
+        WATCHED_VIEW.with(|state| state.set(Some((window, notify))));
+        Some(Self { view, hook })
+    }
+
+    pub(crate) fn view(&self) -> isize { self.view }
+}
+
+impl Drop for RefreshWatch {
+    fn drop(&mut self) {
+        WATCHED_VIEW.with(|state| state.set(None));
+        unsafe { let _ = UnhookWinEvent(self.hook); }
+    }
+}
+
+unsafe extern "system" fn view_event(_: HWINEVENTHOOK, event: u32, source: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object != OBJID_CLIENT.0 || !matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY | EVENT_OBJECT_REORDER) {
+        return;
+    }
+    if let Some((view, notify)) = WATCHED_VIEW.with(Cell::get) {
+        if source == view || unsafe { IsChild(view, source) }.as_bool() {
+            unsafe { let _ = PostMessageW(Some(notify), WM_REFRESH, WPARAM(0), LPARAM(0)); }
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Display {
@@ -59,6 +110,7 @@ impl Display {
 #[derive(Clone)]
 pub(crate) struct Undo {
     pub(crate) display: Display,
+    pub(crate) view: isize,
     before: Positions,
     after: Positions,
     origin: POINT,
@@ -67,26 +119,82 @@ pub(crate) struct Undo {
 
 impl Undo {
     fn target(&self, display: &Display, current: &Snapshot, positions: &Positions) -> LayoutResult<Positions> {
-        if &self.display != display || self.origin != current.origin || self.spacing != current.spacing || &self.after != positions {
+        if &self.display != display || self.origin != current.origin || self.spacing != current.spacing
+            || (&self.after != positions && &self.before != positions)
+        {
             return Err("桌面布局已变化，无法安全撤销");
         }
         Ok(self.before.clone())
+    }
+
+    fn repair(&self, current: &Snapshot, desired: &mut Positions) -> bool {
+        if self.origin != current.origin || self.spacing != current.spacing { return false; }
+        let mut changes = BTreeMap::new();
+        for (id, target) in &self.after {
+            let Some(original) = self.before.get(id).filter(|&point| point != target) else { continue };
+            match desired.get(id) {
+                Some(position) if position == target => {}
+                Some(position) if position == original => { changes.insert(id, *target); }
+                // A deleted icon or a new position could reflect a manual edit.
+                _ => return false,
+            }
+        }
+        for (id, target) in &changes {
+            let size = current.spacing;
+            if desired.iter().any(|(other, position)| {
+                let position = changes.get(other).unwrap_or(position);
+                other != *id && (position.x - target.x).abs() < size.x && (position.y - target.y).abs() < size.y
+            }) {
+                return false;
+            }
+        }
+        let changed = !changes.is_empty();
+        for (id, target) in changes { desired.insert(id.clone(), target); }
+        changed
     }
 }
 
 pub(crate) enum Finished {
     Arranged(usize, Undo),
     Unchanged,
-    Restored(Display),
+    Restored(Undo),
+    RefreshChecked,
     Failed(&'static str),
 }
 
 pub(crate) fn start(hwnd: HWND, display: Display, undo: Option<Undo>) -> std::io::Result<Receiver<Finished>> {
+    spawn(hwnd, move || run(&display, undo))
+}
+
+pub(crate) fn check_refresh(hwnd: HWND, layouts: Vec<Undo>) -> std::io::Result<Receiver<Finished>> {
+    spawn(hwnd, move || {
+        let desktop = Desktop::open()?;
+        let initial = desktop.read(false)?;
+        if initial.flags & FWF_AUTOARRANGE.0 as u32 != 0 { return Ok(Finished::RefreshChecked); }
+        let before = initial.positions();
+        let mut desired = before.clone();
+        let mut displays = Vec::new();
+        let view = desktop.view_id();
+        for layout in &layouts {
+            if layout.view == view && layout.display.unchanged()
+                && layout.repair(&initial, &mut desired)
+            {
+                displays.push(&layout.display);
+            }
+        }
+        if desired != before {
+            commit_positions(&desktop, &initial, &before, &desired, || displays.iter().all(|display| display.unchanged()))?;
+        }
+        Ok(Finished::RefreshChecked)
+    })
+}
+
+fn spawn(hwnd: HWND, job: impl FnOnce() -> LayoutResult<Finished> + Send + 'static) -> std::io::Result<Receiver<Finished>> {
     let hwnd = hwnd.0 as isize;
     let (send, receive) = mpsc::channel();
     std::thread::Builder::new().name("desktop-layout".into()).spawn(move || {
         let finished = if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok() {
-            let result = run(&display, undo).unwrap_or_else(Finished::Failed);
+            let result = job().unwrap_or_else(Finished::Failed);
             unsafe { CoUninitialize(); }
             result
         } else {
@@ -145,12 +253,16 @@ impl Snapshot {
 }
 
 struct Desktop {
+    view: IShellView,
     folder: IFolderView2,
     root: Pidl,
     list: HWND,
 }
 
 impl Desktop {
+    fn view_id(&self) -> isize {
+        unsafe { self.view.GetWindow() }.map_or(0, |view| view.0 as isize)
+    }
     fn open() -> LayoutResult<Self> {
         unsafe {
             let shell: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).map_err(|_| UNAVAILABLE)?;
@@ -159,11 +271,18 @@ impl Desktop {
             let provider = dispatch.cast::<IServiceProvider>().map_err(|_| UNAVAILABLE)?;
             let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser).map_err(|_| UNAVAILABLE)?;
             let view = browser.QueryActiveShellView().map_err(|_| UNAVAILABLE)?;
-            let view_window = view.GetWindow().map_err(|_| UNAVAILABLE)?;
-            let list = FindWindowExW(Some(view_window), None, windows::core::w!("SysListView32"), PCWSTR::null()).unwrap_or(view_window);
-            let folder = view.cast::<IFolderView2>().map_err(|_| UNAVAILABLE)?;
             let root = Pidl::new(SHGetSpecialFolderLocation(None, CSIDL_DESKTOP as i32).map_err(|_| UNAVAILABLE)?)?;
-            Ok(Self { folder, root, list })
+            Self::from_view(view, root)
+        }
+    }
+
+    fn from_view(view: IShellView, root: Pidl) -> LayoutResult<Self> {
+        unsafe {
+            let view_window = view.GetWindow().map_err(|_| UNAVAILABLE)?;
+            let list = FindWindowExW(Some(view_window), None, windows::core::w!("SysListView32"), PCWSTR::null())
+                .unwrap_or(view_window);
+            let folder = view.cast::<IFolderView2>().map_err(|_| UNAVAILABLE)?;
+            Ok(Self { view, folder, root, list })
         }
     }
 
@@ -214,6 +333,12 @@ impl Desktop {
         }
         Ok(())
     }
+
+    fn save(&self) -> LayoutResult<()> {
+        // SelectAndPositionItems updates the active view. Ask Explorer to
+        // commit the verified coordinates before a refresh reloads the view.
+        unsafe { self.view.SaveViewState() }.map_err(|_| SAVE_FAILED)
+    }
 }
 
 fn name(pidl: &Pidl, format: SIGDN) -> Option<String> {
@@ -247,21 +372,43 @@ fn run(display: &Display, undo: Option<Undo>) -> LayoutResult<Finished> {
         None => plan(display, &initial)?,
     };
     let changed = before.iter().filter(|(id, position)| desired.get(*id) != Some(*position)).count();
-    if changed == 0 { return Ok(Finished::Unchanged); }
-    let checked = desktop.read(false)?;
-    if !display.unchanged() || !same_view(&initial, &checked) || checked.positions() != before { return Err(CHANGED); }
-    let written = desktop.write(&checked, &desired).is_ok();
-    if written && verified(&desktop, &initial, &desired) && display.unchanged() {
-        return Ok(if undo.is_some() { Finished::Restored(display.clone()) } else {
-            Finished::Arranged(changed, Undo { display: display.clone(), before, after: desired, origin: initial.origin, spacing: initial.spacing })
-        });
+    commit_positions(&desktop, &initial, &before, &desired, || display.unchanged())?;
+    if let Some(mut saved) = undo {
+        std::mem::swap(&mut saved.before, &mut saved.after);
+        saved.view = desktop.view_id();
+        return Ok(Finished::Restored(saved));
     }
-    let restored = display.unchanged() && desktop.read(false).is_ok_and(|after| {
-        same_view(&initial, &after) && after.positions().keys().eq(before.keys())
-            && desktop.write(&after, &before).is_ok()
-            && verified(&desktop, &initial, &before)
+    if changed == 0 { return Ok(Finished::Unchanged); }
+    Ok(Finished::Arranged(changed, Undo {
+        display: display.clone(), view: desktop.view_id(), before, after: desired,
+        origin: initial.origin, spacing: initial.spacing,
+    }))
+}
+
+fn commit_positions(
+    desktop: &Desktop, initial: &Snapshot, before: &Positions, desired: &Positions,
+    unchanged: impl Fn() -> bool,
+) -> LayoutResult<()> {
+    let checked = desktop.read(false)?;
+    if !unchanged() || !same_view(initial, &checked) || checked.positions() != *before { return Err(CHANGED); }
+    if before == desired { return desktop.save(); }
+    let placed = desktop.write(&checked, desired).is_ok() && verified(desktop, initial, desired) && unchanged();
+    if placed && desktop.save().is_ok() { return Ok(()); }
+
+    let restored = unchanged() && desktop.read(false).is_ok_and(|after| {
+        same_view(initial, &after) && after.positions().keys().eq(before.keys())
+            && desktop.write(&after, before).is_ok()
+            && verified(desktop, initial, before)
     });
-    Err(if restored { "图标未按预期落位，已恢复原位" } else { "图标整理未完成，原位恢复未能确认" })
+    // If Explorer failed while saving, it may already have written part of the
+    // view state. Re-save the original coordinates after rolling them back.
+    let saved_original = restored && desktop.save().is_ok();
+    Err(match (placed, restored, saved_original) {
+        (_, false, _) => "图标整理未完成，原位恢复未能确认",
+        (_, true, false) => "已恢复当前图标位置，Explorer 未能保存",
+        (true, true, true) => "Explorer 未能保存新布局，已恢复原位",
+        (false, true, true) => "图标未按预期落位，已恢复原位",
+    })
 }
 
 fn same_view(a: &Snapshot, b: &Snapshot) -> bool {
@@ -396,6 +543,102 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an interactive Windows session and a dedicated NOCK_TEST_SHELL_FOLDER"]
+    fn saved_shell_positions_survive_refresh_and_undo() {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let folder = std::fs::canonicalize(std::env::var_os("NOCK_TEST_SHELL_FOLDER").unwrap()).unwrap();
+        assert!(folder.read_dir().unwrap().next().is_none(), "use an empty folder reserved for the test");
+        std::fs::write(folder.join("sample.txt"), "").unwrap();
+        unsafe {
+            OleInitialize(None).unwrap();
+            let host = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP,
+                -32000, -32000, 640, 480, None, None, None, None).unwrap();
+            let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
+            let bounds = RECT { left: 0, top: 0, right: 640, bottom: 480 };
+            let settings = FOLDERSETTINGS { ViewMode: FVM_ICON.0 as u32, fFlags: FWF_DESKTOP.0 as u32 };
+            let browser: IExplorerBrowser = CoCreateInstance(&ExplorerBrowser, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER).unwrap();
+            browser.Initialize(host, &bounds, Some(&settings)).unwrap();
+            browser.SetPropertyBag(w!("NockRefreshRegression")).unwrap();
+            let mut root = std::ptr::null_mut();
+            let path = folder.to_string_lossy();
+            let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+            SHParseDisplayName(&HSTRING::from(path), None, &mut root, 0, None).unwrap();
+            let root = Pidl::new(root).unwrap();
+            browser.BrowseToIDList(root.0, SBSP_ABSOLUTE).unwrap();
+
+            let mut msg = MSG::default();
+            let saw_refresh = Cell::new(false);
+            let pump = |msg: &mut MSG| {
+                while PeekMessageW(msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_REFRESH && msg.hwnd == host { saw_refresh.set(true); }
+                    DispatchMessageW(msg);
+                }
+            };
+            let view = (0..80).find_map(|_| {
+                pump(&mut msg);
+                let view = browser.GetCurrentView::<IShellView>().ok();
+                if view.is_none() { std::thread::sleep(Duration::from_millis(15)); }
+                view
+            }).expect("Explorer did not open the test folder");
+            let desktop = Desktop::from_view(view, root).unwrap();
+            let mask = (FWF_AUTOARRANGE.0 | FWF_SNAPTOGRID.0) as u32;
+            desktop.folder.SetCurrentFolderFlags(mask, 0).unwrap();
+            let original = (0..160).find_map(|_| {
+                pump(&mut msg);
+                let current = desktop.read(false).ok().filter(|view| view.icons.len() == 1);
+                if current.is_none() { std::thread::sleep(Duration::from_millis(15)); }
+                current
+            }).unwrap_or_else(|| panic!(
+                "Explorer did not enumerate the test icon: count={:?}, flags={:?}, mode={:?}, spacing={:?}, view={:?}",
+                desktop.folder.ItemCount(SVGIO_ALLVIEW), desktop.folder.GetCurrentFolderFlags(),
+                desktop.folder.GetCurrentViewMode(), {
+                    let mut spacing = POINT::default();
+                    desktop.folder.GetSpacing(&mut spacing).map(|_| spacing)
+                },
+                desktop.read(false).map(|snapshot| snapshot.icons.len()),
+            ));
+            let before = original.positions();
+            let mut arranged = before.clone();
+            *arranged.values_mut().next().unwrap() = point(300, 185);
+            assert_ne!(before, arranged);
+            let view = desktop.view_id();
+            let watch = RefreshWatch::new(view, host).unwrap();
+            let (display, _) = fixture(300, 2, Vec::new());
+            for (old, target) in [(&before, &arranged), (&arranged, &before)] {
+                let current = desktop.read(false).unwrap();
+                commit_positions(&desktop, &current, &current.positions(), target, || true).unwrap();
+                pump(&mut msg);
+                saw_refresh.set(false);
+                desktop.view.Refresh().unwrap();
+                for _ in 0..8 {
+                    pump(&mut msg);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(saw_refresh.get(), "Desktop view did not send any refresh notification");
+                let refreshed = desktop.read(false).unwrap();
+                let baseline = refreshed.positions();
+                let mut repaired = baseline.clone();
+                let layout = Undo {
+                    display: display.clone(), view, before: old.clone(), after: target.clone(),
+                    origin: original.origin, spacing: original.spacing,
+                };
+                if layout.repair(&refreshed, &mut repaired) {
+                    commit_positions(&desktop, &refreshed, &baseline, &repaired, || true).unwrap();
+                }
+                assert!(verified(&desktop, &original, target), "The arranged positions did not survive refresh");
+            }
+            drop(watch);
+            drop(desktop);
+            browser.Destroy().unwrap();
+            drop(browser);
+            DestroyWindow(host).unwrap();
+            OleUninitialize();
+        }
+    }
+
+    #[test]
     fn aligns_groups_at_opposite_edges_and_leaves_the_other_monitor_alone() {
         let (display, snapshot) = fixture(600, 3, vec![
             sample("App10", Kind::Shortcut, point(322, 90)),
@@ -453,10 +696,42 @@ mod tests {
         let original = snapshot.positions();
         let arranged = plan(&display, &snapshot).unwrap();
         for icon in &mut snapshot.icons { icon.position = arranged[&icon.id]; }
-        let undo = Undo { display: display.clone(), before: original.clone(), after: arranged, origin: snapshot.origin, spacing: snapshot.spacing };
+        let undo = Undo { display: display.clone(), view: 0, before: original.clone(), after: arranged, origin: snapshot.origin, spacing: snapshot.spacing };
         assert_eq!(undo.target(&display, &snapshot, &snapshot.positions()).unwrap(), original);
         snapshot.icons[0].position.y += 100;
         assert!(undo.target(&display, &snapshot, &snapshot.positions()).is_err());
+    }
+
+    #[test]
+    fn refresh_replays_known_reversions_without_overwriting_other_changes() {
+        let (display, snapshot) = fixture(400, 3, vec![
+            sample("A", Kind::Shortcut, point(200, 0)),
+            sample("B", Kind::Folder, point(0, 100)),
+            sample("另一屏", Kind::System, point(450, 0)),
+        ]);
+        let before = snapshot.positions();
+        let after = plan(&display, &snapshot).unwrap();
+        let layout = Undo {
+            display, view: 0, before: before.clone(), after: after.clone(),
+            origin: snapshot.origin, spacing: snapshot.spacing,
+        };
+        let mut partial = before.clone();
+        partial.insert("B".into(), after["B"]);
+        partial.insert("另一屏".into(), point(475, 40));
+        assert!(layout.repair(&snapshot, &mut partial));
+        assert_eq!(partial["A"], after["A"]);
+        assert_eq!(partial["另一屏"], point(475, 40));
+        assert!(!layout.repair(&snapshot, &mut partial));
+
+        let mut edited = before.clone();
+        edited.insert("A".into(), point(220, 160));
+        let mut blocked = before.clone();
+        blocked.insert("新图标".into(), after["A"]);
+        for mut current in [edited, blocked] {
+            let unmodified = current.clone();
+            assert!(!layout.repair(&snapshot, &mut current));
+            assert_eq!(current, unmodified);
+        }
     }
 
     #[test]

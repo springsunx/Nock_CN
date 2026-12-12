@@ -133,6 +133,7 @@ const T_BPEEK: usize = 23;
 const T_PANEL_TIP: usize = 24;
 const T_LAUNCH_HOTKEY: usize = 25;
 const T_CONTROL_SORT: usize = 26;
+const T_DESKTOP_REFRESH: usize = 27;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
@@ -568,6 +569,8 @@ pub struct App {
     pub control_scroll: usize,
     pub desktop_feedback: String,
     desktop_undo: Vec<desktop_layout::Undo>,
+    desktop_layouts: Vec<desktop_layout::Undo>,
+    desktop_watch: Option<desktop_layout::RefreshWatch>,
     desktop_job: Option<Receiver<desktop_layout::Finished>>,
     pub status_options: bool,
     status_options_scroll: usize,
@@ -763,6 +766,8 @@ impl App {
             control_scroll: 0,
             desktop_feedback: String::new(),
             desktop_undo: Vec::new(),
+            desktop_layouts: Vec::new(),
+            desktop_watch: None,
             desktop_job: None,
             status_options: false,
             status_options_scroll: 0,
@@ -1314,6 +1319,14 @@ impl App {
                         else if y > view.y + view.h - 14.0 { self.control_scroll + 1 }
                         else { self.control_scroll };
                     if self.scroll_controls_to(next) { self.render(); }
+                }
+            }
+            T_DESKTOP_REFRESH => {
+                if self.desktop_job.is_none() {
+                    self.kill_timer(T_DESKTOP_REFRESH);
+                    if !self.desktop_layouts.is_empty() {
+                        self.desktop_job = desktop_layout::check_refresh(self.hwnd, self.desktop_layouts.clone()).ok();
+                    }
                 }
             }
             T_GAME => self.on_game_tick(),
@@ -2305,18 +2318,39 @@ impl App {
         self.desktop_feedback = match job.try_recv() {
             Ok(desktop_layout::Finished::Arranged(count, undo)) => {
                 self.desktop_undo.retain(|saved| !saved.display.same_device(&undo.display));
+                self.remember_desktop_layout(undo.clone());
                 self.desktop_undo.push(undo);
                 format!("已整理 {count} 个图标")
             }
             Ok(desktop_layout::Finished::Unchanged) => "当前屏幕图标已在目标位置".into(),
-            Ok(desktop_layout::Finished::Restored(display)) => {
-                self.desktop_undo.retain(|saved| saved.display != display);
+            Ok(desktop_layout::Finished::Restored(layout)) => {
+                self.desktop_undo.retain(|saved| saved.display != layout.display);
+                self.remember_desktop_layout(layout);
                 "已恢复整理前的位置".into()
+            }
+            Ok(desktop_layout::Finished::RefreshChecked) => {
+                if self.expanded && self.page == Page::Controls { self.render(); }
+                return;
             }
             Ok(desktop_layout::Finished::Failed(message)) => message.into(),
             Err(_) => "无法读取桌面整理结果".into(),
         };
         if self.expanded && self.page == Page::Controls { self.render(); }
+    }
+
+    fn remember_desktop_layout(&mut self, layout: desktop_layout::Undo) {
+        self.desktop_layouts.retain(|saved| saved.view == layout.view && !saved.display.same_device(&layout.display));
+        if self.desktop_watch.as_ref().is_none_or(|watch| watch.view() != layout.view) {
+            self.desktop_watch = None;
+            self.desktop_watch = desktop_layout::RefreshWatch::new(layout.view, self.hwnd);
+        }
+        self.desktop_layouts.push(layout);
+    }
+
+    pub(crate) fn on_desktop_view_refresh(&self) {
+        if self.desktop_watch.is_some() {
+            self.set_timer(T_DESKTOP_REFRESH, 220);
+        }
     }
 
     fn first_visible_page(&self) -> Page {
