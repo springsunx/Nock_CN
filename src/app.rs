@@ -25,6 +25,7 @@ use crate::player_volume;
 use crate::store::{self, AppEntry, Config, Todo};
 use crate::sys;
 use crate::text_input;
+mod panels;
 
 // ------------------------------------------------------------------ layout
 
@@ -175,11 +176,14 @@ pub enum ControlCard {
     Power,
     Settings,
     Desktop,
+    Installed,
+    Recycle,
 }
 
-pub const CONTROL_CARDS: [ControlCard; 7] = [
+pub const CONTROL_CARDS: [ControlCard; 9] = [
     ControlCard::Screenshot, ControlCard::Display, ControlCard::Sound, ControlCard::Network,
     ControlCard::Desktop, ControlCard::Power, ControlCard::Settings,
+    ControlCard::Installed, ControlCard::Recycle,
 ];
 pub const CONTROL_COLUMNS: usize = 3;
 pub const CONTROL_ROWS: usize = 3;
@@ -526,6 +530,7 @@ pub struct App {
     timer_left_ms: i64,
     timer_start: Option<Instant>,
     pub todos: Vec<Todo>,
+    pub recycle_available: Option<bool>,
     pub traffic: crate::extras::Traffic,
     pub entering: Option<Vec<u16>>,
     /// the text being typed is a timer length in minutes, not a task
@@ -735,6 +740,7 @@ impl App {
             timer_left_ms: 25 * 60 * 1000,
             timer_start: None,
             todos: store::load_todos(),
+            recycle_available: None,
             traffic: Default::default(),
             entering: None,
             entry_timer: false,
@@ -1172,6 +1178,7 @@ impl App {
         let want: u32 = if self.expanded && !self.hidden {
             match self.page {
                 Page::Game if self.hub.is_playing() => 16,
+                Page::Controls if ControlCard::Recycle.visible(self.cfg.hidden_control_cards) => 2000,
                 Page::Apps if self.picking && (self.app_list.is_none() || self.app_loading) => 33,
                 _ => 0,
             }
@@ -2806,6 +2813,10 @@ impl App {
             }
             Act::ControlSettings => {
                 self.control_options = !self.control_options;
+                if !self.control_options && ControlCard::Recycle.visible(self.cfg.hidden_control_cards) {
+                    self.refresh_recycle();
+                }
+                self.sync_timers();
                 self.control_scroll = 0;
             }
             Act::ControlGrip(card) => {
@@ -2817,6 +2828,8 @@ impl App {
                 store::save_config(&self.cfg);
             }
             Act::ControlCard(ControlCard::Screenshot) => self.do_act(Act::Quick(2), x),
+            Act::ControlCard(ControlCard::Installed) => sys::open("ms-settings:appsfeatures", ""),
+            Act::ControlCard(ControlCard::Recycle) => self.recycle(),
             Act::ControlCard(ControlCard::Desktop) => self.run_desktop_layout(false),
             Act::ControlCard(card) => {
                 let index = match card {
@@ -2903,8 +2916,10 @@ impl App {
                 }
                 play_sfx(out.sfx);
             }
-            Page::Stats => {
-                self.refresh_status();
+            Page::Controls if !self.modal_open && !self.control_options => {
+                let before = self.recycle_available;
+                self.refresh_recycle();
+                if before == self.recycle_available { return; }
             }
             _ => {}
         }
@@ -4358,6 +4373,9 @@ impl App {
     }
 
     fn refresh_controls(&mut self) {
+        if ControlCard::Recycle.visible(self.cfg.hidden_control_cards) {
+            self.refresh_recycle();
+        }
         let _ = self.radio.tx.send(Req::Refresh);
         self.read_volume();
         if !self.bri_asked {
@@ -5182,12 +5200,20 @@ mod preview {
         app.expanded = true;
         app.sw = Spring::new(EXP_W);
         app.sh = Spring::new(EXP_H);
+        app.recycle_available = Some(true);
         app.render();
         let cards: Vec<_> = app.hits.iter().filter(|hit| matches!(hit.act, Act::ControlCard(_))).collect();
         assert_eq!(cards.len(), CONTROL_CARDS.len());
         assert!(cards.iter().all(|hit| hit.r.w == 176.0 && hit.r.h == 48.0));
         assert_eq!(cards[2].r.y, cards[0].r.y);
         assert!(cards[3].r.y > cards[2].r.y);
+        let recycle = Act::ControlCard(ControlCard::Recycle);
+        assert!(app.rect_of(recycle).is_some());
+        for state in [Some(false), None] {
+            app.recycle_available = state;
+            app.render();
+            assert!(app.rect_of(recycle).is_none());
+        }
         let click = |app: &mut App, action| {
             let r = app.rect_of(action).unwrap();
             app.on_lbutton_down(r.cx() as i32, r.cy() as i32);
@@ -5195,6 +5221,8 @@ mod preview {
             app.render();
         };
         click(&mut app, Act::ControlSettings);
+        assert!(app.rect_of(recycle).is_some());
+        assert!(app.rect_of(Act::ControlGrip(ControlCard::Recycle)).is_some());
         let grip = app.rect_of(Act::ControlGrip(ControlCard::Desktop)).unwrap();
         let first = app.rect_of(Act::ControlCard(ControlCard::Screenshot)).unwrap();
         app.on_lbutton_down(grip.cx() as i32, grip.cy() as i32);

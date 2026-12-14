@@ -706,8 +706,10 @@ fn draw_media_volume(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 fn tile(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, act: Act, glyph: char, title: &str, sub: &str, on: bool) {
     let g = &a.gfx;
     let f = &g.fonts;
-    hits.push(Hit { r, act });
-    let hovered = hot(a, act);
+    let disabled = act == Act::ControlCard(ControlCard::Recycle)
+        && !a.control_options && a.recycle_available != Some(true);
+    if !disabled { hits.push(Hit { r, act }); }
+    let hovered = !disabled && hot(a, act);
     let bg = if on { a.accent } else if hovered { HOVER } else { SURF };
     g.fill_rrect(r, 18.0, bg.fade(ca));
     if on && hovered {
@@ -715,9 +717,11 @@ fn tile(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, act: Act, glyph: char, t
     }
     let ic = Rect::new(r.x + 12.0, r.y + (r.h - 34.0) / 2.0, 34.0, 34.0);
     let tint = match glyph { '\u{E722}' => Color(0.98, 0.45, 0.55, 1.0), '\u{E7F4}' => C_MEM, '\u{E767}' => C_UP, '\u{E774}' => C_CPU, '\u{E83F}' => C_BAT, _ => T1 };
+    let tint = if disabled { T3 } else { tint };
     g.fill_circle(ic.cx(), ic.cy(), 17.0, (if on { Color(0.0, 0.0, 0.0, 0.14) } else { tint.fade(0.16) }).fade(ca));
     g.icon(glyph, ic, &f.icon14, (if on { BLACK } else { tint }).fade(ca));
-    let (tc, sc) = if on { (BLACK, Color(0.0, 0.0, 0.0, 0.65)) } else { (T1, T3) };
+    let (tc, sc) = if disabled { (T3, T3) }
+        else if on { (BLACK, Color(0.0, 0.0, 0.0, 0.65)) } else { (T1, T3) };
     // title and state line stacked, centred beside the icon
     let ty = r.y + (r.h - 44.0) / 2.0;
     g.text(title, Rect::new(r.x + 56.0, ty, r.w - 64.0, 22.0), &f.body, tc.fade(ca), Align::Left);
@@ -756,6 +760,12 @@ fn page_controls(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             ControlCard::Network => ('\u{E774}', "网络", "Wi-Fi、以太网、VPN"),
             ControlCard::Power => ('\u{E83F}', "电源和电池", "睡眠、节电模式"),
             ControlCard::Settings => ('\u{E713}', "全部设置", "打开 Windows 设置"),
+            ControlCard::Installed => ('\u{E71D}', "安装的应用", "管理或卸载应用"),
+            ControlCard::Recycle => ('\u{E74D}', "清空回收站", match a.recycle_available {
+                Some(true) => "清空前由系统确认",
+                Some(false) => "回收站为空",
+                None => "暂不可用",
+            }),
             ControlCard::Desktop => ('\u{E80A}', "整理桌面图标", "只整理当前屏幕"),
         };
         let shown = card.visible(a.cfg.hidden_control_cards);
