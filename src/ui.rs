@@ -1756,19 +1756,39 @@ fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 
     let entering = a.page == Page::Todo && a.entering.is_some();
     panel_footer(g, ca);
-    if !entering && a.todos.len() < MAX_TODO {
+    if !entering {
+        let fold=Rect::new(PANEL_X,PANEL_FOOTER_Y,140.,30.);
+        let label=if a.show_done {"▾ 已完成"}else{"▸ 已完成"};
+        hits.push(Hit{r:fold,act:Act::TodoExpand});
+        g.text(&format!("{label} ({done})"),fold,&f.small,a.accent.fade(ca),Align::Left);
+        if a.todo_undo.is_some(){
+            let undo=Rect::new(169.,PANEL_FOOTER_Y,86.,30.);
+            hits.push(Hit{r:undo,act:Act::TodoUndo});
+            g.text("撤销删除",undo,&f.small,a.accent.fade(ca),Align::Center);
+        }
+        let schedule=Rect::new(365.0,PANEL_FOOTER_Y,107.0,30.0);
+        hits.push(Hit{r:schedule,act:Act::TodoSchedule});
+        if hot(a,Act::TodoSchedule){g.fill_rrect(schedule,12.0,HOVER.fade(ca));}
+        g.icon('\u{E823}',Rect::new(schedule.x+6.,schedule.y,22.,30.),&f.icon14,a.accent.fade(ca));
+        g.text("定时待办",Rect::new(schedule.x+28.,schedule.y,76.,30.),&f.small,T1.fade(ca),Align::Left);
         let add = Rect::new(479.0, PANEL_FOOTER_Y, 102.0, 30.0);
         hits.push(Hit { r: add, act: Act::TodoAdd });
         if hot(a, Act::TodoAdd) { g.fill_rrect(add, 12.0, HOVER.fade(ca)); }
         g.icon('\u{E710}', Rect::new(add.x + 6.0, add.y, 22.0, add.h), &f.icon14, a.accent.fade(ca));
         g.text("添加待办", Rect::new(add.x + 28.0, add.y, add.w - 30.0, add.h), &f.small, T1.fade(ca), Align::Left);
     }
-    if a.todos.is_empty() && !entering {
+    if a.todo_items().next().is_none() && !entering {
         g.text("暂无待办事项", Rect::new(PANEL_X, 132.0, PANEL_W, 34.0), &f.body, T2.fade(ca), Align::Center);
     }
 
-    for (i, t) in a.todos.iter().enumerate() {
-        let row = Rect::new(PANEL_X, 52.0 + i as f32 * 43.0, PANEL_W, 37.0);
+    let track=Rect::new(583.,52.,11.,215.);
+    if let Some(thumb)=scroll_thumb(track,TODO_ROWS,a.todo_max(),a.todo_row){
+        draw_scrollbar(a,ca,hits,Act::TodoScroll,track,thumb);
+    }
+    for (slot,(i,t)) in a.todo_items().skip(a.todo_row).take(TODO_ROWS-usize::from(entering)).enumerate() {
+        let row = Rect::new(PANEL_X, 52.0 + slot as f32 * 43.0, PANEL_W, 37.0);
+        let edit=Act::TodoEdit(i);
+        if !entering { hits.push(Hit{r:row,act:edit}); }
         let cb = Rect::new(row.x + 4.0, row.y, 32.0, row.h);
         let del = Rect::new(row.x + row.w - 34.0, row.y, 30.0, row.h);
         let fb = Rect::new(del.x - 34.0, row.y, 30.0, row.h);
@@ -1780,11 +1800,16 @@ fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         if !t.done {
             hits.push(Hit { r: fb, act: focus });
         }
-        let k = hot_k(a, toggle).max(hot_k(a, remove)).max(hot_k(a, focus));
+        let k = hot_k(a, toggle).max(hot_k(a, remove)).max(hot_k(a, focus)).max(hot_k(a,edit));
         g.fill_rrect(row, 10.0, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
         let (glyph, color) = if t.done { ('\u{E73A}', C_BAT) } else { ('\u{E739}', T2) };
         g.icon(glyph, cb, &f.icon14, color.fade(ca));
-        g.text(&t.text, Rect::new(row.x + 40.0, row.y, row.w - 115.0, row.h),
+        if a.reorder_target(edit){g.stroke_rrect(row,10.,a.accent.fade(ca),1.5);}
+        let label=t.schedule.label();
+        let badge=if !label.is_empty(){label.as_str()}else if hot(a,edit){"编辑 · 提醒"}else{""};
+        let width=if badge.is_empty(){0.}else{g.text_width(badge,&f.tiny)+14.};
+        g.text(badge,Rect::new(fb.x-width,row.y,width,row.h),&f.tiny,(if t.schedule.notified {C_PINK}else{a.accent}).fade(ca),Align::Center);
+        g.text(&t.text, Rect::new(row.x + 40.0, row.y, row.w - 115.0-width, row.h),
             &f.body, (if t.done { T2 } else { T1 }).fade(ca), Align::Left);
         if !t.done {
             g.icon('\u{E768}', fb, &f.icon14, (if hot(a, focus) { a.accent } else { T2 }).fade(ca));
@@ -1792,7 +1817,7 @@ fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.icon('\u{E711}', del, &f.icon14, (if hot(a, remove) { T1 } else { T3 }).fade(ca));
     }
     if let (Some(buf), true) = (&a.entering, entering) {
-        let y = 52.0 + a.todos.len().min(MAX_TODO - 1) as f32 * 43.0;
+        let y = 52.0 + a.todo_items().count().saturating_sub(a.todo_row).min(TODO_ROWS - 1) as f32 * 43.0;
         let r = Rect::new(PANEL_X, y, PANEL_W, 37.0);
         hits.push(Hit { r, act: Act::TextEntry });
         g.fill_rrect(r, 10.0, PANEL_FIELD.fade(ca));

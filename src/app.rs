@@ -39,7 +39,7 @@ pub const COL_IDLE_W: f32 = COL_DATE_W + 122.0 + AUTO_HIDE_SPACE;
 pub const COL_MEDIA_W: f32 = 296.0 + AUTO_HIDE_SPACE;
 pub const COL_TIMER_W: f32 = 132.0 + AUTO_HIDE_SPACE;
 pub const MARGIN: f32 = 24.0; // room for spring overshoot
-pub const MAX_TODO: usize = 5;
+pub const TODO_ROWS: usize = 5;
 
 /// Rows the app picker shows at once.
 pub const PICK_ROWS: usize = 7;
@@ -278,6 +278,11 @@ pub enum Act {
     TodoToggle(usize),
     TodoDel(usize),
     TodoAdd,
+    TodoEdit(usize),
+    TodoExpand,
+    TodoSchedule,
+    TodoUndo,
+    TodoScroll,
     /// Shelf tab: press on the n-th file (click opens it, dragging takes it out) / remove it / remove all
     ShelfItem(usize),
     ShelfDel(usize),
@@ -311,6 +316,7 @@ pub struct Hit {
 
 #[derive(Clone, Copy)]
 enum ScrollPane {
+    Todos,
     Apps,
     AppPicker,
     Shelf,
@@ -324,6 +330,7 @@ enum Drag {
     MediaVolume { rect: Rect, player: bool },
     Scroll { track: Rect, thumb_height: f32, grab: f32, pane: ScrollPane },
     ControlSort(ControlCard),
+    Reorder { source: Act, x: f32, y: f32, moved: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -530,6 +537,9 @@ pub struct App {
     timer_left_ms: i64,
     timer_start: Option<Instant>,
     pub todos: Vec<Todo>,
+    pub todo_row: usize,
+    pub show_done: bool,
+    pub todo_undo: Option<(usize, Todo)>,
     pub recycle_available: Option<bool>,
     pub traffic: crate::extras::Traffic,
     pub entering: Option<Vec<u16>>,
@@ -740,6 +750,9 @@ impl App {
             timer_left_ms: 25 * 60 * 1000,
             timer_start: None,
             todos: store::load_todos(),
+            todo_row: 0,
+            show_done: false,
+            todo_undo: None,
             recycle_available: None,
             traffic: Default::default(),
             entering: None,
@@ -1332,6 +1345,9 @@ impl App {
             }
             T_PEEK => self.on_peek_tick(),
             T_CONTROL_SORT => {
+                if matches!(self.drag,Some(Drag::Reorder{moved:true,..})) {
+                    self.scroll_reorder();
+                }
                 if matches!(self.drag, Some(Drag::ControlSort(_))) {
                     let view = crate::ui::CONTROL_VIEW;
                     let y = self.cursor_y - crate::ui::CONTENT_Y;
@@ -1399,6 +1415,7 @@ impl App {
             T_MIN => {
                 self.arm_minute_timer();
                 self.smart_tick();
+                self.check_tasks();
                 if self.bar_visible() {
                     self.refresh_bar_data();
                     self.render_bar();
@@ -1505,16 +1522,21 @@ impl App {
         self.sync_timers();
     }
 
-    /// Hide the notch completely (Ctrl+Alt+H / tray) or bring it back.
-    /// Ctrl+Alt+T: open the notch straight into the to-do box. Enter saves, Esc
+    fn reveal_for_shortcut(&mut self) {
+        self.tucked = false;
+        if self.fs_peekable || self.cfg.auto_hide || self.smart_hit {
+            self.peek = true;
+            self.set_timer(T_PEEK, 450);
+        }
+        self.on_foreground();
+    }
+
+    /// Open the notch straight into the to-do box. Enter saves, Esc
     /// cancels, and the notch closes again if the hotkey was what opened it.
     pub fn quick_capture(&mut self) {
-        if self.todos.len() >= MAX_TODO {
-            self.buddy_say("待办列表已满", 3000);
-            return;
-        }
-        self.tucked = false;
+        if self.modal_open { return; }
         let was_open = self.expanded;
+        if !was_open || self.hidden { self.reveal_for_shortcut(); }
         self.set_expanded(true);
         self.select_page(Page::Todo);
         self.start_entry();
@@ -1819,15 +1841,12 @@ impl App {
     }
 
     pub fn toggle_pinned_open(&mut self) {
-        if self.tucked {
-            self.tucked = false;
-            self.on_foreground();
-        }
         if self.expanded {
             self.pinned = false;
             self.set_expanded(false);
         } else {
             self.pinned = true;
+            self.reveal_for_shortcut();
             self.set_expanded(true);
         }
     }
@@ -1968,6 +1987,7 @@ impl App {
 
     fn panel_tip_text(&self) -> Option<&'static str> {
         match self.hot {
+            Some(Act::TodoEdit(_)) => Some("点击编辑或设置提醒 · 拖动排序"),
             Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
             Some(Act::Options) if self.expanded => Some("选项"),
             Some(act) if self.expanded && self.page == Page::Media => match act {
@@ -2043,7 +2063,11 @@ impl App {
             self.scroll_status_to(self.status_scroll);
         }
         if let Some(act) = action {
-            if let Act::ShelfItem(i) = act {
+            if matches!(act,Act::TodoEdit(_)) {
+                if self.entry_search { self.finish_entry(true,false); }
+                self.drag=Some(Drag::Reorder{source:act,x,y,moved:false});
+                unsafe { SetCapture(self.hwnd); }
+            } else if let Act::ShelfItem(i) = act {
                 let (ctrl, shift) = shelf_modifiers();
                 self.select_shelf_item(i, ctrl, shift);
                 if self.shelf_selection.contains(&i) {
@@ -2148,6 +2172,15 @@ impl App {
                     }
                 }
             }
+            Drag::Reorder{source,moved,..} => {
+                self.kill_timer(T_CONTROL_SORT);
+                let target=self.hit_at(x,y);
+                unsafe { let _=ReleaseCapture(); }
+                if moved {self.reorder(source,target);}
+                else if target==Some(source) {self.do_act(source,x);}
+                self.render();
+                return;
+            }
             Drag::ControlSort(card) => {
                 self.kill_timer(T_CONTROL_SORT);
                 if let Some(target) = self.control_card_at(x, y) {
@@ -2180,6 +2213,7 @@ impl App {
             Some(Drag::Scroll { track, thumb_height, grab, pane }) => {
                 let fraction = ((y - track.y - grab) / (track.h - thumb_height)).clamp(0.0, 1.0);
                 let max = match pane {
+                    ScrollPane::Todos => self.todo_max(),
                     ScrollPane::Apps => self.max_app_grid_row(),
                     ScrollPane::AppPicker => self.max_app_picker_row(),
                     ScrollPane::Shelf => self.max_shelf_row(),
@@ -2188,12 +2222,20 @@ impl App {
                 };
                 let row = (fraction * max as f32).round() as usize;
                 match pane {
+                    ScrollPane::Todos => { self.todo_row=row; true },
                     ScrollPane::Apps => self.scroll_apps_to(row),
                     ScrollPane::AppPicker => self.scroll_app_picker_to(row),
                     ScrollPane::Shelf => self.scroll_shelf_to(row),
                     ScrollPane::Status => self.scroll_status_to(row),
                     ScrollPane::Controls => self.scroll_controls_to(row),
                 };
+            }
+            Some(Drag::Reorder{source,x:sx,y:sy,moved}) => {
+                if !moved && (x-sx).hypot(y-sy)>6.0 {
+                    self.drag=Some(Drag::Reorder{source,x:sx,y:sy,moved:true});
+                    self.set_timer(T_CONTROL_SORT,320);
+                }
+                self.hot=self.hit_at(x,y);
             }
             Some(Drag::ControlSort(_)) | None => {}
         }
@@ -2248,6 +2290,9 @@ impl App {
             } else {
                 self.select_page(self.first_visible_page());
             }
+        } else if self.page == Page::Todo {
+            self.todo_row=if delta<0 {(self.todo_row+1).min(self.todo_max())}else{self.todo_row.saturating_sub(1)};
+            self.render();
         } else if self.page == Page::Controls {
             let rows = (delta.unsigned_abs() as usize / 120).max(1);
             let next = if delta < 0 { self.control_scroll.saturating_add(rows) }
@@ -2646,12 +2691,14 @@ impl App {
                 if let Some(t) = self.todos.get_mut(i) {
                     t.done = !t.done;
                     if t.done {
+                        t.schedule.completed(crate::cal::now().0);
                         self.done_today += 1;
                     } else {
                         self.done_today = self.done_today.saturating_sub(1);
                     }
                     store::save_todos(&self.todos);
                     store::save_focus_today(self.focus_today, self.done_today);
+                    self.todo_row=self.todo_row.min(self.todo_max());
                 }
             }
             Act::TodoFocus(i) => {
@@ -2670,7 +2717,8 @@ impl App {
             }
             Act::TodoDel(i) => {
                 if i < self.todos.len() {
-                    self.todos.remove(i);
+                    self.todo_undo=Some((i,self.todos.remove(i)));
+                    self.todo_row=self.todo_row.min(self.todo_max());
                     self.timer_todo = match self.timer_todo {
                         Some(active) if active == i => None,
                         Some(active) if active > i => Some(active - 1),
@@ -2680,6 +2728,13 @@ impl App {
                 }
             }
             Act::TodoAdd => self.start_entry(),
+            Act::TodoEdit(i) => self.edit_task(Some(i)),
+            Act::TodoSchedule => self.edit_task(None),
+            Act::TodoExpand => {
+                self.show_done=!self.show_done;
+                self.todo_row=if self.show_done {self.todos.iter().filter(|t|!t.done).count().min(self.todo_max())}else{0};
+            }
+            Act::TodoUndo => self.undo_task(),
             Act::AppAdd => {
                 self.picking = true;
                 self.app_filter.clear();
@@ -2720,9 +2775,10 @@ impl App {
                     self.entering = Some(self.app_filter.encode_utf16().collect());
                 }
             }
-            Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll | Act::ControlScroll => {
+            Act::TodoScroll | Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll | Act::ControlScroll => {
                 if let Some(track) = self.rect_of(act) {
                     let (pane, thumb) = match act {
+                        Act::TodoScroll => (ScrollPane::Todos, crate::ui::scroll_thumb(track,TODO_ROWS,self.todo_max(),self.todo_row)),
                         Act::AppGridScroll => (ScrollPane::Apps, self.apps_thumb(track)),
                         Act::AppPickerScroll => (
                             ScrollPane::AppPicker,
@@ -3129,12 +3185,13 @@ impl App {
             }
         } else if commit && !search && !hotkey {
             let s = String::from_utf16_lossy(&buf).trim().to_string();
-            if !s.is_empty() && self.todos.len() < MAX_TODO {
+            if !s.is_empty() {
                 self.todos.push(Todo {
                     schedule: Default::default(),
                     done: false,
                     text: s,
                 });
+                self.todo_row = self.todos.iter().filter(|t| !t.done).count().saturating_sub(TODO_ROWS);
                 store::save_todos(&self.todos);
             }
         }

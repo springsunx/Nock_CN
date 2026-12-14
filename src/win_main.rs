@@ -215,6 +215,7 @@ fn main() -> Result<()> {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             a.arm_minute_timer();
+            a.check_tasks();
         }
 
         let mut msg = MSG::default();
@@ -316,6 +317,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => a.on_timer(wp.0),
         WM_MOUSEMOVE => a.on_mouse_move(lo(lp), hi(lp)),
         WM_MOUSELEAVE => a.on_mouse_leave(),
+        WM_RBUTTONUP if a.context_menu(lo(lp),hi(lp)) => {}
         WM_LBUTTONDOWN => a.on_lbutton_down(lo(lp), hi(lp)),
         WM_LBUTTONUP => a.on_lbutton_up(lo(lp), hi(lp)),
         WM_LBUTTONDBLCLK => a.on_lbutton_double_click(lo(lp), hi(lp)),
