@@ -429,7 +429,7 @@ pub struct App {
     pub tab_w: f32,
     /// hover fade per control: (control, 0..1), so highlights ease in and out
     pub hover: Vec<(Act, f32)>,
-    /// CPU / memory bars as drawn (they glide to the real value)
+    /// Smoothly animated CPU and memory usage bars.
     pub bar_cpu: f32,
     pub bar_mem: f32,
     anim_ms: u32,
@@ -526,6 +526,7 @@ pub struct App {
     timer_left_ms: i64,
     timer_start: Option<Instant>,
     pub todos: Vec<Todo>,
+    pub traffic: crate::extras::Traffic,
     pub entering: Option<Vec<u16>>,
     /// the text being typed is a timer length in minutes, not a task
     pub entry_timer: bool,
@@ -561,7 +562,7 @@ pub struct App {
     pub power_confirm: Option<(u8, Instant)>,
     /// live numbers for the Stats page
     pub stat_cpu: u32,
-    pub stat_mem: u32,
+    pub stat_mem: Option<sys::MemoryUsage>,
     stat_prev: (u64, u64),
     pub stat_hist: Vec<f32>,
     pub status_disks: Vec<sys::DiskSpace>,
@@ -734,6 +735,7 @@ impl App {
             timer_left_ms: 25 * 60 * 1000,
             timer_start: None,
             todos: store::load_todos(),
+            traffic: Default::default(),
             entering: None,
             entry_timer: false,
             capture_open: false,
@@ -758,7 +760,7 @@ impl App {
             spin_t: 0.0,
             power_confirm: None,
             stat_cpu: 0,
-            stat_mem: 0,
+            stat_mem: None,
             stat_prev: (0, 0),
             stat_hist: Vec::new(),
             status_disks: Vec::new(),
@@ -1136,17 +1138,29 @@ impl App {
         }
     }
 
-    /// Start/stop the 1 Hz timer that is only needed for a moving progress bar,
-    /// the volume read-out and a running focus timer.
+    fn needs_second_ui_tick(&self) -> bool {
+        !self.hidden && (
+            (self.expanded && (self.mstate.playing || matches!(self.page, Page::Media | Page::Stats)))
+            || self.timer_running()
+            || (self.cfg.show_seconds && ((!self.expanded && self.idle_pill())
+                || (self.bar_visible() && self.cfg.clock_style == 0)))
+        )
+    }
+
+    /// Share one 1 Hz timer across the UI and the network card.
     pub fn sync_timers(&mut self) {
         let source = (!self.hidden && self.expanded && self.page == Page::Media)
             .then_some(self.mstate.source_app_id.as_str());
         if self.player_volume.watch(source) {
             self.native_volume = None;
         }
-        let need = !self.hidden
-            && ((self.expanded && (self.mstate.playing || self.page == Page::Media))
-                || self.timer_running());
+        let network = self.status_card_visible(30);
+        if network {
+            self.traffic.ensure_started();
+        } else {
+            self.traffic = Default::default();
+        }
+        let need = network || self.needs_second_ui_tick();
         if need && !self.sec_on {
             self.set_timer(T_SEC, 1000);
             self.sec_on = true;
@@ -1158,7 +1172,6 @@ impl App {
         let want: u32 = if self.expanded && !self.hidden {
             match self.page {
                 Page::Game if self.hub.is_playing() => 16,
-                Page::Stats => 1000,
                 Page::Apps if self.picking && (self.app_list.is_none() || self.app_loading) => 33,
                 _ => 0,
             }
@@ -1355,6 +1368,15 @@ impl App {
             T_PANEL_TIP => self.on_panel_tip_timer(),
             crate::pop::T_LINKMSG => self.on_linkmsg_timer(),
             T_SEC => {
+                if self.status_card_visible(30) {
+                    self.traffic.sample();
+                }
+                // Sampling alone must not redraw the notch or update an inactive panel.
+                if !self.needs_second_ui_tick() { return; }
+                if self.expanded && self.page == Page::Stats {
+                    self.refresh_status();
+                }
+                if self.cfg.show_seconds && self.cfg.clock_style==0 && self.bar_visible(){self.render_bar();}
                 if self.timer_running() && self.timer_remaining_ms() <= 0 {
                     self.timer_done();
                 }
@@ -1457,6 +1479,7 @@ impl App {
             } else if self.page == Page::Media {
                 self.read_media_volume();
             } else if self.page == Page::Stats {
+                self.stat_mem = sys::memory_usage();
                 self.refresh_disks();
             }
         } else {
@@ -1758,7 +1781,7 @@ impl App {
         let (di, dt) = (idle.wrapping_sub(self.cpu_prev.0), total.wrapping_sub(self.cpu_prev.1));
         self.cpu_prev = (idle, total);
         let cpu = if dt == 0 { 0 } else { (100 - (di.min(dt) * 100 / dt)) as u32 };
-        let now = Some((cpu, sys::mem_percent()));
+        let now = Some((cpu, sys::memory_usage().map_or(0, |m| m.percent)));
         if now != self.stats {
             let first = self.stats.is_none();
             self.stats = now;
@@ -2420,6 +2443,7 @@ impl App {
         } else if p == Page::Media {
             self.read_media_volume();
         } else if p == Page::Stats {
+            self.stat_mem = sys::memory_usage();
             self.refresh_disks();
         } else if p == Page::Shelf {
             self.load_shelf_icons();
@@ -2808,6 +2832,9 @@ impl App {
             Act::DesktopUndo => self.run_desktop_layout(true),
             Act::StatusCard(id) => {
                 self.cfg.hidden_status_cards ^= 1 << id;
+                if id == 30 {
+                    self.sync_timers();
+                }
                 store::save_config(&self.cfg);
             }
             Act::StatusOpenDisk(drive) => {
@@ -2845,6 +2872,22 @@ impl App {
         }
     }
 
+    fn refresh_status(&mut self) {
+        self.refresh_disks();
+        let (idle, total) = sys::cpu_times();
+        if self.stat_prev != (0, 0) {
+            let (di, dt) = (idle.wrapping_sub(self.stat_prev.0), total.wrapping_sub(self.stat_prev.1));
+            self.stat_cpu = if dt == 0 { 0 } else { (100 - (di.min(dt) * 100 / dt)) as u32 };
+        }
+        self.stat_prev = (idle, total);
+        self.stat_mem = sys::memory_usage();
+        self.stat_hist.push(self.stat_cpu as f32 / 100.0);
+        if self.stat_hist.len() > 40 {
+            self.stat_hist.remove(0);
+        }
+        self.retarget(); // the bars glide to the new values
+    }
+
     fn on_game_tick(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.game_last).as_secs_f32().min(0.05);
@@ -2861,19 +2904,7 @@ impl App {
                 play_sfx(out.sfx);
             }
             Page::Stats => {
-                self.refresh_disks();
-                let (idle, total) = sys::cpu_times();
-                if self.stat_prev != (0, 0) {
-                    let (di, dt) = (idle.wrapping_sub(self.stat_prev.0), total.wrapping_sub(self.stat_prev.1));
-                    self.stat_cpu = if dt == 0 { 0 } else { (100 - (di.min(dt) * 100 / dt)) as u32 };
-                }
-                self.stat_prev = (idle, total);
-                self.stat_mem = sys::mem_percent();
-                self.stat_hist.push(self.stat_cpu as f32 / 100.0);
-                if self.stat_hist.len() > 40 {
-                    self.stat_hist.remove(0);
-                }
-                self.retarget(); // the bars glide to the new values
+                self.refresh_status();
             }
             _ => {}
         }
@@ -3419,7 +3450,8 @@ impl App {
         }
         if self.page == Page::Stats {
             let k = (dt * 8.0).min(1.0);
-            for (shown, real) in [(&mut self.bar_cpu, self.stat_cpu), (&mut self.bar_mem, self.stat_mem)] {
+            let mem = self.stat_mem.map_or(0, |m| m.percent);
+            for (shown, real) in [(&mut self.bar_cpu, self.stat_cpu), (&mut self.bar_mem, mem)] {
                 let want = real as f32 / 100.0;
                 *shown += (want - *shown) * k;
                 if (want - *shown).abs() > 0.003 {
@@ -4693,29 +4725,86 @@ mod preview {
         panic!("Windows did not deliver the test global hotkey");
     }
 
+    struct TestWindow(HWND);
+    impl TestWindow {
+        fn new() -> Self {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("STATIC"), w!(""), WS_POPUP, 40, 50, 640, 400,
+                    None, None, None, None,
+                ).unwrap()
+            };
+            Self(hwnd)
+        }
+    }
+    impl Drop for TestWindow {
+        fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+    }
+
+    #[test]
+    #[ignore = "requires Windows network counters and isolated NOCK_TEST_APPDATA"]
+    fn network_sampling_follows_card_not_panel() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let window = TestWindow::new();
+        let mut a = App::new(window.0, 1.0).unwrap();
+        a.cfg.show_seconds = false;
+        a.expanded = false;
+        a.sync_timers();
+        assert!(a.sec_on && !a.needs_second_ui_tick());
+        let wait_for_sample = |a: &mut App| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(4);
+            let mut msg = MSG::default();
+            while Instant::now() < deadline {
+                if unsafe { PeekMessageW(&mut msg, Some(window.0), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool()
+                    && msg.wParam.0 == T_SEC
+                {
+                    a.on_timer(T_SEC);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no network timer tick");
+        };
+        wait_for_sample(&mut a);
+        let rate = a.traffic.rate.expect("sampled while collapsed");
+        assert!(a.stat_hist.is_empty());
+        a.expanded = true;
+        a.select_page(Page::Stats);
+        assert_eq!(a.traffic.rate, Some(rate));
+        a.select_page(Page::Todo);
+        a.expanded = false;
+        a.hidden = true;
+        a.sync_timers();
+        assert_eq!(a.traffic.rate, Some(rate));
+        a.traffic.rate = None;
+        wait_for_sample(&mut a);
+        let latest = a.traffic.rate.expect("refreshed while hidden");
+        a.hidden = false;
+        a.expanded = true;
+        a.select_page(Page::Stats);
+        assert_eq!(a.traffic.rate, Some(latest));
+        a.do_act(Act::StatusCard(30), 0.0);
+        a.on_timer(T_SEC);
+        assert!(a.traffic.rate.is_none());
+        assert_eq!(a.stat_hist.len(), 1);
+        a.expanded = false;
+        a.sync_timers();
+        assert!(!a.sec_on);
+        a.do_act(Act::StatusCard(30), 0.0);
+        assert!(a.sec_on && a.traffic.rate.is_none());
+        wait_for_sample(&mut a);
+        assert!(a.traffic.rate.is_some());
+    }
+
     #[test]
     #[ignore = "requires a Windows drawing surface and isolated NOCK_TEST_APPDATA"]
     fn paste_and_context_targets_cover_all_windows_editors() {
         let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
         assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
-
-        struct TestWindow(HWND);
-        impl TestWindow {
-            fn new() -> Self {
-                let hwnd = unsafe {
-                    CreateWindowExW(
-                        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                        w!("STATIC"), w!(""), WS_POPUP, 40, 50, 640, 400,
-                        None, None, None, None,
-                    ).unwrap()
-                };
-                Self(hwnd)
-            }
-        }
-        impl Drop for TestWindow {
-            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
-        }
 
         let window = TestWindow::new();
         let popup = TestWindow::new();
@@ -5149,6 +5238,29 @@ mod preview {
         }
         let first = a.rect_of(Act::StatusOpenDisk(2)).unwrap();
         assert_eq!(a.hit_at(first.cx(), first.cy()), Some(Act::StatusOpenDisk(2)));
+        let memory = sys::memory_usage().unwrap();
+        assert!(memory.total > 0 && memory.used <= memory.total && memory.percent <= 100);
+        a.stat_mem = Some(memory);
+        let default_cards = a.cfg.hidden_status_cards;
+        let scroll = crate::ui::status_max_scroll(&a);
+        a.cfg.hidden_status_cards = 0;
+        a.render();
+        let second_row = a.rect_of(Act::StatusOpenDisk(2)).unwrap();
+        assert!(second_row.y > first.y && crate::ui::status_max_scroll(&a) > scroll);
+        let mem = a.rect_of(Act::StatusOpenTaskManager(1)).unwrap();
+        for (x, y) in [(mem.cx(), mem.cy()), (mem.x + mem.w - 19.0, mem.y + 15.0)] {
+            assert_eq!(a.hit_at(x, y), Some(Act::StatusOpenTaskManager(1)));
+        }
+        a.scroll_status_to(usize::MAX);
+        a.render();
+        assert!(a.rect_of(Act::StatusOpenDisk(11)).is_some());
+        a.scroll_status_to(0);
+        a.cfg.hidden_status_cards = (1 << 30) | 15;
+        a.render();
+        assert!(a.rect_of(Act::StatusOpenDisk(2)).unwrap().y < first.y);
+        assert!(a.rect_of(Act::StatusOpenTaskManager(1)).is_none());
+        a.cfg.hidden_status_cards = default_cards;
+        a.render();
         assert!(a.rect_of(Act::StatusOpenDisk(10)).is_none());
         a.on_wheel(-120, 0, 160);
         assert!(a.status_scroll > 0);
@@ -5429,9 +5541,18 @@ mod preview {
             a.page = page;
             a.sh = Spring::new(page.expanded_height());
             a.snap_tab();
-            (a.stat_cpu, a.stat_mem, a.bar_cpu, a.bar_mem) = (23, 61, 0.23, 0.61);
+            (a.stat_cpu, a.bar_cpu, a.bar_mem) = (23, 0.23, 0.63);
+            a.stat_mem = Some(sys::MemoryUsage { percent: 63, used: 21_690_000_000, total: 34_250_000_000 });
+            a.traffic.rate = Some((86 * 1024, 6 * 1024));
             render(&a, &name);
         }
+        let hidden = a.cfg.hidden_status_cards;
+        a.cfg.hidden_status_cards = 0;
+        a.page = Page::Stats;
+        a.sh = Spring::new(TALL_EXP_H);
+        a.snap_tab();
+        render(&a, "stats_all");
+        a.cfg.hidden_status_cards = hidden;
         // Next pressed: the old track stays up with a spinner while the player loads
         a.page = Page::Media;
         a.sh = Spring::new(EXP_H);
@@ -5553,8 +5674,9 @@ mod preview {
         ];
         a.pins = vec!["C:\\Projects\\notes.txt".into()];
         a.stat_cpu = 23;
-        a.stat_mem = 61;
-        (a.bar_cpu, a.bar_mem) = (0.23, 0.61);
+        a.stat_mem = sys::memory_usage();
+        a.bar_mem = a.stat_mem.map_or(0.0, |m| m.percent as f32 / 100.0);
+        a.bar_cpu = 0.23;
         a.stat_hist = (0..40).map(|i| 0.15 + 0.12 * ((i as f32) * 0.5).sin().abs() + (i as f32 % 7.0) * 0.02).collect();
         a.radios.wifi = Some(true);
         a.radios.bluetooth = Some(false);
@@ -5730,8 +5852,9 @@ mod preview {
         a.mstate.can_prev = true;
         a.mstate.can_next = true;
         a.stat_cpu = 23;
-        a.stat_mem = 61;
-        (a.bar_cpu, a.bar_mem) = (0.23, 0.61);
+        a.stat_mem = sys::memory_usage();
+        a.bar_mem = a.stat_mem.map_or(0.0, |m| m.percent as f32 / 100.0);
+        a.bar_cpu = 0.23;
         a.stat_hist = (0..40).map(|i| 0.15 + 0.12 * ((i as f32) * 0.5).sin().abs() + (i as f32 % 7.0) * 0.02).collect();
         a.stats = None;
 

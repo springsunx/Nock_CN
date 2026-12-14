@@ -285,7 +285,7 @@ pub fn load_config() -> Config {
                 #[cfg(windows)]
                 "hidden_status_cards" => {
                     if let Ok(mask) = v.trim().parse::<u32>() {
-                        cfg.hidden_status_cards = mask & ((1 << 30) - 1);
+                        cfg.hidden_status_cards = mask & 0x7fff_ffff;
                     }
                 }
                 #[cfg(windows)]

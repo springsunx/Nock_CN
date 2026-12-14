@@ -1767,14 +1767,23 @@ pub fn cpu_times() -> (u64, u64) {
     (q(idle), q(kernel) + q(user))
 }
 
-/// Percent of physical memory in use.
-pub fn mem_percent() -> u32 {
+#[derive(Clone, Copy)]
+pub struct MemoryUsage {
+    pub percent: u32,
+    pub used: u64,
+    pub total: u64,
+}
+
+/// Read the percentage and byte counts from the same Windows sample.
+pub fn memory_usage() -> Option<MemoryUsage> {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    unsafe {
-        let _ = GlobalMemoryStatusEx(&mut m);
-    }
-    m.dwMemoryLoad
+    unsafe { GlobalMemoryStatusEx(&mut m).ok()?; }
+    Some(MemoryUsage {
+        percent: m.dwMemoryLoad,
+        used: m.ullTotalPhys.saturating_sub(m.ullAvailPhys),
+        total: m.ullTotalPhys,
+    })
 }
 
 thread_local! {

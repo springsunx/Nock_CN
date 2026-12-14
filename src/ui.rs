@@ -833,21 +833,22 @@ const C_FOC: Color = Color(1.0, 0.58, 0.42, 1.0);
 const STATUS_VIEW: Rect = Rect::new(PANEL_X, PANEL_BODY_Y, PANEL_W, PANEL_BODY_END - PANEL_BODY_Y);
 const STATUS_MENU: Rect = Rect::new(315.0, PANEL_BODY_Y, 266.0, PANEL_BODY_END - PANEL_BODY_Y);
 const STATUS_NAMES: [&str; 4] = ["CPU", "内存", "电源", "运行时长"];
+const SYSTEM_CARDS: [u8; 5] = [0, 1, 30, 2, 3];
 const STATUS_SYSTEM_H: f32 = 69.0;
 const STATUS_DISK_ROW: f32 = 60.0;
 
 fn status_counts(a: &App) -> (usize, usize) {
-    ((0..4).filter(|&id| a.status_card_visible(id)).count(),
+    (SYSTEM_CARDS.into_iter().filter(|&id| a.status_card_visible(id)).count(),
         a.status_disks.iter().filter(|disk| a.status_card_visible(disk.drive + 4)).count())
 }
 
 fn status_content_height(a: &App, options: bool) -> f32 {
     if options {
-        return 74.0 + if a.status_disks.is_empty() { 0.0 }
+        return 99.0 + if a.status_disks.is_empty() { 0.0 }
             else { 20.0 + a.status_disks.len().div_ceil(2) as f32 * 25.0 };
     }
     let (system, disks) = status_counts(a);
-    let system_height = if system == 0 { 0.0 } else { STATUS_SYSTEM_H + 7.0 };
+    let system_height = system.div_ceil(4) as f32 * (STATUS_SYSTEM_H + 7.0);
     if disks == 0 { system_height } else { system_height + 21.0 + disks.div_ceil(2) as f32 * STATUS_DISK_ROW }
 }
 
@@ -899,17 +900,21 @@ fn page_stats(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             g.text("当前没有显示的卡片", Rect::new(0.0, 56.0, w, 30.0), &f.small, T2.fade(ca), Align::Center);
         }
         let mut y = 0.0;
-        if system != 0 {
-            let width = (w - (system - 1) as f32 * 8.0) / system as f32;
-            for (slot, id) in (0..4).filter(|&id| a.status_card_visible(id)).enumerate() {
-                let r = Rect::new(slot as f32 * (width + 8.0), 0.0, width, STATUS_SYSTEM_H);
-                let act = Act::StatusOpenTaskManager(id);
-                if id < 2 && !a.status_options {
-                    status_card_hit(r, offset, act, hits);
-                }
-                draw_status_system(a, id, r, ca, id < 2 && !a.status_options && hot(a, act));
+        // Up to four cards fit on one row. Split five into rows of three and two.
+        let columns = if system > 4 { 3 } else { system };
+        let visible = SYSTEM_CARDS.into_iter().filter(|&id| a.status_card_visible(id));
+        for (slot, id) in visible.enumerate() {
+            let col = slot % columns;
+            let count = columns.min(system - (slot - col));
+            let width = (w + 8.0) / count as f32 - 8.0;
+            let r = Rect::new(col as f32 * (width + 8.0), y, width, STATUS_SYSTEM_H);
+            let act = Act::StatusOpenTaskManager(id);
+            let clickable = id < 2 && !a.status_options;
+            if clickable {
+                status_card_hit(r, offset, act, hits);
             }
-            y = STATUS_SYSTEM_H + 7.0;
+            draw_status_system(a, id, r, ca, clickable && hot(a, act));
+            if col + 1 == count { y += STATUS_SYSTEM_H + 7.0; }
         }
         if disks != 0 {
             g.text("磁盘空间", Rect::new(3.0, y, 130.0, 18.0), &f.small, T1.fade(ca), Align::Left);
@@ -963,12 +968,36 @@ fn status_card_hit(card: Rect, offset: f32, act: Act, hits: &mut Vec<Hit>) {
     }
 }
 
+fn draw_status_network(a: &App, r: Rect, ca: f32) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let (value, detail) = a.traffic.rate.map(|(d, u)| {
+        (format!("↓ {}", crate::extras::speed(d)), format!("↑ {}", crate::extras::speed(u)))
+    }).unwrap_or_else(|| ("↓ —".into(), "↑ —".into()));
+    let x = r.x + 8.0;
+    let y = r.y + 7.0;
+    g.icon('\u{E968}', Rect::new(x, y, 14.0, 20.0), &f.icon14, C_BAT.fade(ca));
+    g.text("网络", Rect::new(x + 18.0, y, 26.0, 20.0), &f.tiny, T1.fade(ca), Align::Left);
+    g.text(&detail, Rect::new(x + 43.0, y, r.w - 59.0, 20.0), &f.tiny, T2.fade(ca), Align::Right);
+    let font = if g.text_width(&value, &f.title) <= r.w - 20.0 { &f.title } else { &f.menu };
+    g.text(&value, Rect::new(r.x + 10.0, r.y + 29.0, r.w - 20.0, 28.0), font, T1.fade(ca), Align::Left);
+}
+
 fn draw_status_system(a: &App, id: u8, r: Rect, ca: f32, hover: bool) {
     let g = &a.gfx;
     let f = &g.fonts;
+    let fill = if hover { PANEL_FIELD } else { PANEL_SURFACE };
+    g.fill_rrect(r, 13.0, fill.fade(ca));
+    if id == 30 {
+        draw_status_network(a, r, ca);
+        return;
+    }
     let (value, note, level, color, glyph) = match id {
         0 => (format!("{}%", a.stat_cpu), "当前使用率", Some(a.bar_cpu), C_CPU, '\u{E9D9}'),
-        1 => (format!("{}%", a.stat_mem), "当前使用率", Some(a.bar_mem), C_MEM, '\u{E964}'),
+        1 => {
+            let usage = a.stat_mem.map_or_else(|| "—".into(), |m| format!("{}%", m.percent));
+            (usage, "当前使用率", a.stat_mem.map(|_| a.bar_mem), C_MEM, '\u{E964}')
+        }
         2 => match sys::battery_info() {
             Some(b) => {
                 let state = if b.charging { "正在充电" } else if b.plugged { "已接通电源" } else { "使用电池" };
@@ -984,8 +1013,6 @@ fn draw_status_system(a: &App, id: u8, r: Rect, ca: f32, hover: bool) {
             (value, "自启动以来", None, C_UP, '\u{E916}')
         }
     };
-    let fill = if hover { PANEL_FIELD } else { PANEL_SURFACE };
-    g.fill_rrect(r, 13.0, fill.fade(ca));
     let rect = Rect::new(r.x + 10.0, r.y + 5.0, r.w - 20.0, 20.0);
     g.icon(glyph, Rect::new(rect.x - 2.0, rect.y, 18.0, rect.h), &f.icon14, color.fade(ca));
     g.text(STATUS_NAMES[id as usize], Rect::new(rect.x + 18.0, rect.y, rect.w - 18.0, rect.h),
@@ -996,6 +1023,19 @@ fn draw_status_system(a: &App, id: u8, r: Rect, ca: f32, hover: bool) {
     }
     g.text(&value, Rect::new(rect.x, r.y + 24.0, rect.w, 23.0),
         if id < 2 { &f.title } else { &f.small }, T1.fade(ca), Align::Left);
+    if let (1, Some(mem)) = (id, a.stat_mem) {
+        let gb = 1_073_741_824.0;
+        let capacity = format!("{:.1} / {:.1} GB", mem.used as f64 / gb, mem.total as f64 / gb);
+        let font = if r.w >= 170.0 { &f.small } else { &f.tiny };
+        let offset = g.text_width(&value, &f.title) + 6.0;
+        let width = g.text_width(&capacity, font).ceil() + 1.0;
+        // Leave the percentage and bar in place, even at 100% in a four-card row.
+        let scale = ((rect.w - offset) / width).clamp(0.0, 1.0);
+        let label = Rect::new(rect.x + offset, r.y + 24.0, width, 23.0);
+        g.scaled(label.x, label.cy(), scale, 1.0, || {
+            g.text(&capacity, label, font, T2.fade(ca), Align::Left);
+        });
+    }
     if let Some(level) = level {
         status_bar(g, Rect::new(rect.x, r.y + 46.0, rect.w, 4.0), level, color, ca);
     }
@@ -1023,11 +1063,12 @@ fn draw_status_options(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         for (i, label) in STATUS_NAMES.into_iter().enumerate() {
             draw_status_option(a, inner, y0 + 17.0, i, i as u8, label, ca, hits);
         }
+        draw_status_option(a, inner, y0 + 17.0, 4, 30, "网络速度", ca, hits);
         if !a.status_disks.is_empty() {
-            g.text("磁盘", Rect::new(inner.x + 4.0, y0 + 67.0, 100.0, 17.0), &f.tiny, T3.fade(ca), Align::Left);
+            g.text("磁盘", Rect::new(inner.x + 4.0, y0 + 92.0, 100.0, 17.0), &f.tiny, T3.fade(ca), Align::Left);
             for (i, disk) in a.status_disks.iter().enumerate() {
                 let label = format!("{}: 盘", char::from(b'A' + disk.drive));
-                draw_status_option(a, inner, y0 + 84.0, i, disk.drive + 4, &label, ca, hits);
+                draw_status_option(a, inner, y0 + 109.0, i, disk.drive + 4, &label, ca, hits);
             }
         }
     });

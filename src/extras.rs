@@ -4,10 +4,13 @@ use crate::{
     store::{AppEntry, Todo},
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
+    time::Instant,
 };
 use windows::Win32::{
     Foundation::*,
+    NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
     UI::Shell::*,
 };
 
@@ -266,9 +269,90 @@ pub fn extension(path: &str) -> String {
     Path::new(path).extension().unwrap_or_default().to_string_lossy().to_lowercase()
 }
 
+#[derive(Default)]
+pub struct Traffic {
+    last: Option<(Instant, HashMap<u32, (u64, u64)>)>,
+    pub rate: Option<(u64, u64)>,
+}
+impl Traffic {
+    /// Take a baseline only once, even when the UI resynchronizes its timers.
+    pub fn ensure_started(&mut self) {
+        if self.last.is_none() {
+            self.sample();
+        }
+    }
+
+    pub fn sample(&mut self) {
+        let mut counters = HashMap::new();
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            if GetIfTable2(&mut ptr) != ERROR_SUCCESS || ptr.is_null() {
+                *self = Self::default();
+                return;
+            }
+            let rows = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*ptr).Table).cast::<MIB_IF_ROW2>(),
+                (*ptr).NumEntries as usize,
+            );
+            for r in rows {
+                // HardwareInterface excludes loopback and avoids counting VPN traffic twice.
+                if r.OperStatus == IfOperStatusUp && r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 {
+                    counters.insert(r.InterfaceIndex, (r.InOctets, r.OutOctets));
+                }
+            }
+            FreeMibTable(ptr.cast());
+        }
+        self.update(Instant::now(), counters);
+    }
+    fn update(&mut self, now: Instant, counters: HashMap<u32, (u64, u64)>) {
+        // Enabling the card just before the shared timer fires can yield a short tick.
+        if self.last.as_ref().is_some_and(|(last, _)| now.duration_since(*last).as_millis() < 100) {
+            return;
+        }
+        self.rate = self.last.as_ref().and_then(|(last, prev)| {
+            let dt = now.duration_since(*last).as_secs_f64();
+            if dt > 5.0 {
+                return None;
+            }
+            let (mut down, mut up) = (0, 0);
+            for (id, (rx, tx)) in &counters {
+                if let Some((x, y)) = prev.get(id) {
+                    down += rx.saturating_sub(*x);
+                    up += tx.saturating_sub(*y);
+                }
+            }
+            Some(((down as f64 / dt) as u64, (up as f64 / dt) as u64))
+        });
+        self.last = Some((now, counters));
+    }
+}
+pub fn speed(b: u64) -> String {
+    let mut value = b as f64;
+    let mut units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"].into_iter();
+    let mut unit = units.next().unwrap();
+    for next in units {
+        if value < 1024.0 { break; }
+        value /= 1024.0;
+        unit = next;
+    }
+    if value >= 100.0 || value.fract() == 0.0 {
+        format!("{value:.0} {unit}")
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_network_units() {
+        assert_eq!(speed(0), "0 B/s");
+        assert_eq!(speed(86 * 1024), "86 KB/s");
+        assert_eq!(speed(1536 * 1024), "1.5 MB/s");
+        assert_eq!(speed(1 << 30), "1 GB/s");
+    }
+
     #[test]
     fn schedule_rolls_over_and_never_repeats_one_shot() {
         let friday = Schedule::parse("2026-12-11 08:30", 2, 0).unwrap();
@@ -298,5 +382,32 @@ mod tests {
         assert_eq!(daily.datetime(), "2028-03-01 18:00");
         assert!(daily.tick(&mut done, daily.due));
         assert!(!done);
+    }
+    #[test]
+    fn traffic_ignores_early_ticks_and_restarts_after_sleep() {
+        let mut traffic = Traffic::default();
+        let start = Instant::now();
+        let mut tick = |ms, bytes| {
+            traffic.update(start + std::time::Duration::from_millis(ms), [(1, (bytes, 0))].into());
+            traffic.rate
+        };
+        assert_eq!(tick(0, 100), None);
+        assert_eq!(tick(1000, 400), Some((300, 0)));
+        assert_eq!(tick(1030, 450), Some((300, 0)));
+        assert_eq!(tick(2000, 900), Some((500, 0)));
+        assert_eq!(tick(9000, 3000), None);
+        assert_eq!(tick(10000, 4000), Some((1000, 0)));
+    }
+
+    #[test]
+    fn rates_ignore_new_or_reset_interfaces() {
+        let mut traffic = Traffic::default();
+        let t = Instant::now();
+        traffic.update(t, [(1, (100, 400))].into());
+        traffic.update(t + std::time::Duration::from_secs(2), [(1, (160, 200)), (2, (200, 600))].into());
+        assert_eq!(traffic.rate, Some((30, 0)));
+        assert!(is_web("http://192.0.2.1:8080/"));
+        assert!(!is_web("http://example.org/ --flag"));
+        assert!(!is_web("file:///C:/Windows"));
     }
 }
