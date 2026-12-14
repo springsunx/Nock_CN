@@ -2288,7 +2288,7 @@ impl App {
     pub(crate) fn can_undo_desktop(&self) -> bool {
         self.desktop_job.is_none() && !self.desktop_undo.is_empty()
             && desktop_layout::Display::at_window(self.hwnd).is_some_and(|display| {
-                self.desktop_undo.iter().any(|undo| undo.display == display)
+                self.desktop_undo.iter().any(|undo| undo.display.same_except_top(&display))
             })
     }
 
@@ -2299,7 +2299,7 @@ impl App {
             return;
         };
         let undo = if restore {
-            let Some(undo) = self.desktop_undo.iter().find(|undo| undo.display == display) else { return };
+            let Some(undo) = self.desktop_undo.iter().find(|undo| undo.display.same_except_top(&display)) else { return };
             Some(undo.clone())
         } else {
             None
@@ -2320,11 +2320,11 @@ impl App {
                 self.desktop_undo.retain(|saved| !saved.display.same_device(&undo.display));
                 self.remember_desktop_layout(undo.clone());
                 self.desktop_undo.push(undo);
-                format!("已整理 {count} 个图标")
+                if count == 0 { "已切换为手动排列".into() } else { format!("已整理 {count} 个图标") }
             }
             Ok(desktop_layout::Finished::Unchanged) => "当前屏幕图标已在目标位置".into(),
             Ok(desktop_layout::Finished::Restored(layout)) => {
-                self.desktop_undo.retain(|saved| saved.display != layout.display);
+                self.desktop_undo.retain(|saved| !saved.display.same_device(&layout.display));
                 self.remember_desktop_layout(layout);
                 "已恢复整理前的位置".into()
             }

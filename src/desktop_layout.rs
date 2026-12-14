@@ -98,12 +98,22 @@ impl Display {
         })
     }
 
-    fn unchanged(&self) -> bool {
+    pub(crate) fn same_except_top(&self, other: &Self) -> bool {
+        self.same_device(other) && self.bounds == other.bounds
+            && self.work.left == other.work.left && self.work.right == other.work.right
+            && self.work.bottom == other.work.bottom
+    }
+
+    fn current(&self) -> Option<Self> {
         let center = POINT {
             x: self.bounds.left + (self.bounds.right - self.bounds.left) / 2,
             y: self.bounds.top + (self.bounds.bottom - self.bounds.top) / 2,
         };
-        Self::read(unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) }).as_ref() == Some(self)
+        Self::read(unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) })
+    }
+
+    fn unchanged(&self) -> bool {
+        self.current().as_ref() == Some(self)
     }
 }
 
@@ -111,6 +121,7 @@ impl Display {
 pub(crate) struct Undo {
     pub(crate) display: Display,
     pub(crate) view: isize,
+    sort_before: Vec<SORTCOLUMN>,
     before: Positions,
     after: Positions,
     origin: POINT,
@@ -118,8 +129,39 @@ pub(crate) struct Undo {
 }
 
 impl Undo {
+    // The appbar can change both the top margin and Explorer's row height.
+    // Only project known grid cells when the monitor and other edges match.
+    fn align_to(&mut self, display: &Display, current: &Snapshot) -> bool {
+        if self.origin != current.origin || !self.display.same_except_top(display) { return false; }
+        if self.display == *display { return self.spacing == current.spacing; }
+        if current.flags & FWF_SNAPTOGRID.0 as u32 == 0 || self.spacing.x != current.spacing.x {
+            return false;
+        }
+        let rows = |work: RECT, gap: i32, points: &Positions| {
+            let values = points.values().map(|p| current.screen(*p))
+                .filter(|p| contains(display.bounds, *p)).map(|p| p.y);
+            axis_start(work.top, gap, values)
+        };
+        let old_step = self.spacing.y;
+        let new_step = current.spacing.y;
+        let old_start = rows(self.display.work, old_step, &self.after);
+        let new_start = rows(display.work, new_step, &current.positions());
+        for local in self.before.values_mut().chain(self.after.values_mut()) {
+            let p = current.screen(*local);
+            if !contains(display.bounds, p) { continue; }
+            let delta = p.y - old_start;
+            if delta < 0 || delta % old_step != 0 { return false; }
+            let y = new_start + delta / old_step * new_step;
+            if y + new_step > display.work.bottom { return false; }
+            local.y = y - current.origin.y;
+        }
+        self.spacing = current.spacing;
+        self.display = display.clone();
+        true
+    }
+
     fn target(&self, display: &Display, current: &Snapshot, positions: &Positions) -> LayoutResult<Positions> {
-        if &self.display != display || self.origin != current.origin || self.spacing != current.spacing
+        if !current.sort.is_empty() || &self.display != display || self.origin != current.origin || self.spacing != current.spacing
             || (&self.after != positions && &self.before != positions)
         {
             return Err("桌面布局已变化，无法安全撤销");
@@ -128,7 +170,7 @@ impl Undo {
     }
 
     fn repair(&self, current: &Snapshot, desired: &mut Positions) -> bool {
-        if self.origin != current.origin || self.spacing != current.spacing { return false; }
+        if !current.sort.is_empty() || self.origin != current.origin || self.spacing != current.spacing { return false; }
         let mut changes = BTreeMap::new();
         for (id, target) in &self.after {
             let Some(original) = self.before.get(id).filter(|&point| point != target) else { continue };
@@ -175,15 +217,14 @@ pub(crate) fn check_refresh(hwnd: HWND, layouts: Vec<Undo>) -> std::io::Result<R
         let mut desired = before.clone();
         let mut displays = Vec::new();
         let view = desktop.view_id();
-        for layout in &layouts {
-            if layout.view == view && layout.display.unchanged()
-                && layout.repair(&initial, &mut desired)
-            {
-                displays.push(&layout.display);
+        for mut layout in layouts {
+            let Some(display) = layout.display.current() else { continue };
+            if layout.view == view && layout.align_to(&display, &initial) && layout.repair(&initial, &mut desired) {
+                displays.push(display);
             }
         }
         if desired != before {
-            commit_positions(&desktop, &initial, &before, &desired, || displays.iter().all(|display| display.unchanged()))?;
+            commit_positions(&desktop, &initial, &before, &desired, &[], || displays.iter().all(|display| display.unchanged()))?;
         }
         Ok(Finished::RefreshChecked)
     })
@@ -236,6 +277,7 @@ struct Snapshot {
     origin: POINT,
     spacing: POINT,
     flags: u32,
+    sort: Vec<SORTCOLUMN>,
 }
 
 impl Snapshot {
@@ -295,7 +337,7 @@ impl Desktop {
             let mut origin = POINT::default();
             if !ClientToScreen(self.list, &mut origin).as_bool() { return Err(UNAVAILABLE); }
             let count = self.folder.ItemCount(SVGIO_ALLVIEW).map_err(|_| UNAVAILABLE)?;
-            let mut snapshot = Snapshot { icons: Vec::new(), children: Vec::new(), origin, spacing, flags };
+            let mut snapshot = Snapshot { icons: Vec::new(), children: Vec::new(), origin, spacing, flags, sort: self.sort_columns()? };
             let mut ids = HashSet::new();
             for index in 0..count {
                 let child = Pidl::new(self.folder.Item(index).map_err(|_| CHANGED)?)?;
@@ -314,6 +356,15 @@ impl Desktop {
                 snapshot.icons.push(Icon { id, name: label, kind, position });
                 snapshot.children.push(child);
             }
+            // Explorer can return GetSpacing in the desktop window's DPI but
+            // GetItemPosition in the session's coordinate system (e.g. RDP).
+            if flags & FWF_SNAPTOGRID.0 as u32 != 0 {
+                use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+                let (view, session) = (GetDpiForWindow(self.list), GetDpiForSystem());
+                if view != session && view != 0 && session != 0 {
+                    snapshot.spacing = grid_spacing(spacing, view, session, &snapshot.icons);
+                }
+            }
             Ok(snapshot)
         }
     }
@@ -331,6 +382,24 @@ impl Desktop {
             unsafe { self.folder.SelectAndPositionItems(children.len() as u32, children.as_ptr(), Some(positions.as_ptr()), SVSI_POSITIONITEM.0 as u32) }
                 .map_err(|_| "Explorer 未能应用图标位置")?;
         }
+        Ok(())
+    }
+
+    fn sort_columns(&self) -> LayoutResult<Vec<SORTCOLUMN>> {
+        unsafe {
+            let count = self.folder.GetSortColumnCount().map_err(|_| UNAVAILABLE)?;
+            if !(0..=64).contains(&count) { return Err(UNAVAILABLE); }
+            let mut columns = vec![SORTCOLUMN::default(); count as usize];
+            if count > 0 { self.folder.GetSortColumns(&mut columns).map_err(|_| CHANGED)?; }
+            Ok(columns)
+        }
+    }
+
+    fn set_sort(&self, columns: &[SORTCOLUMN]) -> LayoutResult<()> {
+        // Auto-arrange can be off while Explorer still re-sorts on refresh.
+        // An empty sort list leaves the desktop in manual order.
+        unsafe { self.folder.SetSortColumns(columns) }.map_err(|_| "Explorer 未能切换桌面排序")?;
+        if self.sort_columns()? != columns { return Err(CHANGED); }
         Ok(())
     }
 
@@ -362,43 +431,67 @@ fn icon_kind(pidl: &Pidl) -> LayoutResult<Kind> {
     })
 }
 
-fn run(display: &Display, undo: Option<Undo>) -> LayoutResult<Finished> {
+fn run(display: &Display, mut undo: Option<Undo>) -> LayoutResult<Finished> {
     let desktop = Desktop::open()?;
     let initial = desktop.read(undo.is_none())?;
     if initial.flags & FWF_AUTOARRANGE.0 as u32 != 0 { return Err(AUTO_ARRANGE); }
     let before = initial.positions();
-    let desired = match &undo {
-        Some(saved) => saved.target(display, &initial, &before)?,
+    let desired = match &mut undo {
+        Some(saved) => {
+            if !saved.align_to(display, &initial) { return Err(CHANGED); }
+            saved.target(display, &initial, &before)?
+        }
         None => plan(display, &initial)?,
     };
     let changed = before.iter().filter(|(id, position)| desired.get(*id) != Some(*position)).count();
-    commit_positions(&desktop, &initial, &before, &desired, || display.unchanged())?;
+    if undo.is_none() && !initial.icons.iter().any(|icon| contains(display.bounds, initial.screen(icon.position))) {
+        return Ok(Finished::Unchanged);
+    }
+    let target_sort = undo.as_ref().map_or(&[][..], |saved| saved.sort_before.as_slice());
+    commit_positions(&desktop, &initial, &before, &desired, target_sort, || display.unchanged())?;
     if let Some(mut saved) = undo {
         std::mem::swap(&mut saved.before, &mut saved.after);
         saved.view = desktop.view_id();
         return Ok(Finished::Restored(saved));
     }
-    if changed == 0 { return Ok(Finished::Unchanged); }
+    if changed == 0 && initial.sort.is_empty() { return Ok(Finished::Unchanged); }
     Ok(Finished::Arranged(changed, Undo {
-        display: display.clone(), view: desktop.view_id(), before, after: desired,
+        display: display.clone(), view: desktop.view_id(), sort_before: initial.sort, before, after: desired,
         origin: initial.origin, spacing: initial.spacing,
     }))
 }
 
 fn commit_positions(
     desktop: &Desktop, initial: &Snapshot, before: &Positions, desired: &Positions,
-    unchanged: impl Fn() -> bool,
+    target_sort: &[SORTCOLUMN], unchanged: impl Fn() -> bool,
 ) -> LayoutResult<()> {
     let checked = desktop.read(false)?;
     if !unchanged() || !same_view(initial, &checked) || checked.positions() != *before { return Err(CHANGED); }
-    if before == desired { return desktop.save(); }
-    let placed = desktop.write(&checked, desired).is_ok() && verified(desktop, initial, desired) && unchanged();
+    let sort_changed = initial.sort != target_sort;
+    if before == desired && !sort_changed { return desktop.save(); }
+
+    // Sorting can re-enumerate the view. Reacquire its child PIDLs and
+    // positions, including any displaced icons outside the selected display.
+    let apply = |start: &Snapshot, target: &Positions, sort: &[SORTCOLUMN]| {
+        let refreshed;
+        let snapshot = if start.sort != sort {
+            desktop.set_sort(sort)?;
+            refreshed = desktop.read(false)?;
+            &refreshed
+        } else {
+            start
+        };
+        if !unchanged() || !same_geometry(initial, snapshot) || snapshot.sort != sort
+            || !snapshot.positions().keys().eq(target.keys()) { return Err(CHANGED); }
+        desktop.write(snapshot, target)?;
+        if verified(desktop, snapshot, target) && unchanged() { Ok(()) } else { Err(CHANGED) }
+    };
+    let placed = apply(&checked, desired, target_sort).is_ok();
     if placed && desktop.save().is_ok() { return Ok(()); }
 
     let restored = unchanged() && desktop.read(false).is_ok_and(|after| {
-        same_view(initial, &after) && after.positions().keys().eq(before.keys())
-            && desktop.write(&after, before).is_ok()
-            && verified(desktop, initial, before)
+        same_geometry(initial, &after) && (after.sort == target_sort || after.sort == initial.sort)
+            && apply(&after, before, &initial.sort).is_ok()
     });
     // If Explorer failed while saving, it may already have written part of the
     // view state. Re-save the original coordinates after rolling them back.
@@ -412,15 +505,22 @@ fn commit_positions(
 }
 
 fn same_view(a: &Snapshot, b: &Snapshot) -> bool {
+    same_geometry(a, b) && a.sort == b.sort
+}
+
+fn same_geometry(a: &Snapshot, b: &Snapshot) -> bool {
     a.origin == b.origin && a.spacing == b.spacing && a.flags == b.flags
 }
 
 fn verified(desktop: &Desktop, original: &Snapshot, desired: &Positions) -> bool {
-    for wait in [0, 45, 90] {
+    // Immediately after SelectAndPositionItems the view can still report
+    // the requested points, before its asynchronous grid snap takes effect.
+    let mut matched = false;
+    for wait in [0, 240, 120] {
         if wait != 0 { std::thread::sleep(Duration::from_millis(wait)); }
-        if desktop.read(false).is_ok_and(|after| same_view(original, &after) && after.positions() == *desired) {
-            return true;
-        }
+        let correct = desktop.read(false).is_ok_and(|after| same_view(original, &after) && after.positions() == *desired);
+        if matched && correct { return true; }
+        matched = correct;
     }
     false
 }
@@ -433,6 +533,23 @@ fn compare_names(a: &Icon, b: &Icon) -> Ordering {
     let a_name: Vec<u16> = a.name.encode_utf16().chain(Some(0)).collect();
     let b_name: Vec<u16> = b.name.encode_utf16().chain(Some(0)).collect();
     unsafe { StrCmpLogicalW(PCWSTR(a_name.as_ptr()), PCWSTR(b_name.as_ptr())) }.cmp(&0).then_with(|| a.id.cmp(&b.id))
+}
+
+// Only change units when the icons themselves corroborate the DPI ratio.
+fn grid_spacing(raw: POINT, view: u32, session: u32, icons: &[Icon]) -> POINT {
+    let scaled = |v: i32| ((v as f64 * session as f64 / view as f64).round() as i32).max(1);
+    let candidate = POINT { x: scaled(raw.x), y: scaled(raw.y) };
+    let support = |gap: POINT| {
+        let mut counts = BTreeMap::new();
+        for icon in icons {
+            let p = icon.position;
+            let phase = (p.x.rem_euclid(gap.x), p.y.rem_euclid(gap.y));
+            *counts.entry(phase).or_insert(0usize) += 1;
+        }
+        counts.into_values().max().unwrap_or(0)
+    };
+    let matched = support(candidate);
+    if matched > icons.len() / 2 && matched > support(raw) { candidate } else { raw }
 }
 
 fn axis_start(edge: i32, gap: i32, values: impl Iterator<Item = i32>) -> i32 {
@@ -528,6 +645,85 @@ fn separate_groups<'a>(files: &[(&str, Vec<&'a Icon>)], columns: &[Vec<POINT>]) 
 mod tests {
     use super::*;
 
+    #[test]
+    fn user_selected_sort_supersedes_manual_layout() {
+        let (display, mut current) = fixture(500, 2, vec![
+            sample("B", Kind::Shortcut, point(0, 0)),
+            sample("A", Kind::Shortcut, point(0, 100)),
+        ]);
+        let before = current.positions();
+        let after = plan(&display, &current).unwrap();
+        assert_ne!(before, after);
+        let saved = Undo {
+            display: display.clone(), view: 1, sort_before: vec![SORTCOLUMN::default()],
+            before: before.clone(), after: after.clone(), origin: current.origin, spacing: current.spacing,
+        };
+        let mut desired = before.clone();
+        assert!(saved.repair(&current, &mut desired));
+        assert_eq!(desired, after);
+        assert_eq!(saved.target(&display, &current, &after).unwrap(), before);
+
+        current.sort.push(SORTCOLUMN::default());
+        let mut desired = before.clone();
+        assert!(!saved.repair(&current, &mut desired));
+        assert_eq!(desired, before);
+        assert!(saved.target(&display, &current, &after).is_err());
+    }
+
+    #[test]
+    fn grid_spacing_follows_the_positions_when_view_dpi_differs() {
+        for (reported, logical, top) in [(125, 100, 2), (122, 98, 32)] {
+            let icons: Vec<_> = (0..10).map(|i| {
+                sample("icon", Kind::System, point(14 + 76 * (i % 2), top + i * logical))
+            }).collect();
+            assert_eq!(grid_spacing(point(95, reported), 120, 96, &icons), point(76, logical));
+            assert_eq!(grid_spacing(point(76, logical), 120, 96, &icons), point(76, logical));
+            assert_eq!(grid_spacing(point(95, reported), 120, 96, &icons[..1]), point(95, reported));
+        }
+    }
+
+    #[test]
+    fn top_bar_switch_preserves_cells_for_refresh_and_undo() {
+        let (mut display, mut snapshot) = fixture(1920, 11, vec![
+            sample("shortcut", Kind::Shortcut, point(14, 2)),
+            sample("folder", Kind::Folder, point(14, 902)),
+            sample("other", Kind::System, point(2000, 102)),
+        ]);
+        display.work.bottom = 1032;
+        snapshot.spacing = point(76, 100);
+        snapshot.flags = FWF_SNAPTOGRID.0 as u32;
+        let before = snapshot.positions();
+        let after = plan(&display, &snapshot).unwrap();
+        let mut layout = Undo {
+            display: display.clone(), view: 1, sort_before: Vec::new(), before: before.clone(), after: after.clone(),
+            origin: snapshot.origin, spacing: snapshot.spacing,
+        };
+        let mut bar = display.clone();
+        bar.work.top = 30;
+        snapshot.spacing.y = 98;
+        snapshot.icons[0].position.y = 32;
+        snapshot.icons[1].position.y = 914;
+        assert!(layout.align_to(&bar, &snapshot));
+        let mut reverted = snapshot.positions();
+        assert_eq!(layout.before, reverted);
+        assert!(layout.repair(&snapshot, &mut reverted));
+        assert_eq!(reverted, plan(&bar, &snapshot).unwrap());
+        assert_eq!(reverted["other"], before["other"]);
+        assert_eq!(layout.target(&bar, &snapshot, &reverted).unwrap(), snapshot.positions());
+        let mut manual = reverted.clone();
+        manual.insert("folder".into(), point(470, 130));
+        assert!(!layout.repair(&snapshot, &mut manual));
+        assert!(layout.target(&bar, &snapshot, &manual).is_err());
+        snapshot.spacing.y = 100;
+        snapshot.icons[0].position.y = 2;
+        snapshot.icons[1].position.y = 902;
+        assert!(layout.align_to(&display, &snapshot));
+        assert_eq!(layout.before, before);
+        assert_eq!(layout.after, after);
+        bar.work.left += 1;
+        assert!(!layout.align_to(&bar, &snapshot));
+    }
+
     fn point(x: i32, y: i32) -> POINT { POINT { x, y } }
 
     fn sample(label: &str, kind: Kind, position: POINT) -> Icon {
@@ -538,7 +734,7 @@ mod tests {
         let bounds = RECT { left: -width, top: 0, right: 0, bottom: (rows + 1) * 100 };
         let work = RECT { bottom: rows * 100, ..bounds };
         let display = Display { device: [0; 32], bounds, work };
-        let snapshot = Snapshot { icons, children: Vec::new(), origin: point(-width, 0), spacing: point(100, 100), flags: 0 };
+        let snapshot = Snapshot { icons, children: Vec::new(), origin: point(-width, 0), spacing: point(100, 100), flags: 0, sort: Vec::new() };
         (display, snapshot)
     }
 
@@ -608,7 +804,8 @@ mod tests {
             let (display, _) = fixture(300, 2, Vec::new());
             for (old, target) in [(&before, &arranged), (&arranged, &before)] {
                 let current = desktop.read(false).unwrap();
-                commit_positions(&desktop, &current, &current.positions(), target, || true).unwrap();
+                commit_positions(&desktop, &current, &current.positions(), target, &[], || true).unwrap();
+                assert!(desktop.sort_columns().unwrap().is_empty());
                 pump(&mut msg);
                 saw_refresh.set(false);
                 desktop.view.Refresh().unwrap();
@@ -621,13 +818,13 @@ mod tests {
                 let baseline = refreshed.positions();
                 let mut repaired = baseline.clone();
                 let layout = Undo {
-                    display: display.clone(), view, before: old.clone(), after: target.clone(),
+                    display: display.clone(), view, sort_before: Vec::new(), before: old.clone(), after: target.clone(),
                     origin: original.origin, spacing: original.spacing,
                 };
                 if layout.repair(&refreshed, &mut repaired) {
-                    commit_positions(&desktop, &refreshed, &baseline, &repaired, || true).unwrap();
+                    commit_positions(&desktop, &refreshed, &baseline, &repaired, &refreshed.sort, || true).unwrap();
                 }
-                assert!(verified(&desktop, &original, target), "The arranged positions did not survive refresh");
+                assert!(verified(&desktop, &refreshed, target), "The arranged positions did not survive refresh");
             }
             drop(watch);
             drop(desktop);
@@ -696,7 +893,7 @@ mod tests {
         let original = snapshot.positions();
         let arranged = plan(&display, &snapshot).unwrap();
         for icon in &mut snapshot.icons { icon.position = arranged[&icon.id]; }
-        let undo = Undo { display: display.clone(), view: 0, before: original.clone(), after: arranged, origin: snapshot.origin, spacing: snapshot.spacing };
+        let undo = Undo { display: display.clone(), view: 0, sort_before: Vec::new(), before: original.clone(), after: arranged, origin: snapshot.origin, spacing: snapshot.spacing };
         assert_eq!(undo.target(&display, &snapshot, &snapshot.positions()).unwrap(), original);
         snapshot.icons[0].position.y += 100;
         assert!(undo.target(&display, &snapshot, &snapshot.positions()).is_err());
@@ -712,7 +909,7 @@ mod tests {
         let before = snapshot.positions();
         let after = plan(&display, &snapshot).unwrap();
         let layout = Undo {
-            display, view: 0, before: before.clone(), after: after.clone(),
+            display, view: 0, sort_before: Vec::new(), before: before.clone(), after: after.clone(),
             origin: snapshot.origin, spacing: snapshot.spacing,
         };
         let mut partial = before.clone();
