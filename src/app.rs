@@ -490,7 +490,7 @@ pub struct App {
     pub shelf_selection: Vec<usize>,
     shelf_anchor: Option<usize>,
     panel_prev_fg: Option<HWND>,
-    shelf_picking: bool,
+    modal_open: bool,
     /// our own drag-out is running (no auto-close meanwhile)
     shelf_out: bool,
     pub clip_filter: String,
@@ -711,7 +711,7 @@ impl App {
             shelf_selection: Vec::new(),
             shelf_anchor: None,
             panel_prev_fg: None,
-            shelf_picking: false,
+            modal_open: false,
             shelf_out: false,
             clip_filter: String::new(),
             entry_search: false,
@@ -1430,7 +1430,7 @@ impl App {
     fn can_auto_close(&self) -> bool {
         self.expanded && self.cfg.auto_close && !self.pinned && self.entering.is_none()
             && self.drag.is_none() && self.shelf_press.is_none() && self.shelf_box.is_none()
-            && !self.shelf_picking
+            && !self.modal_open
             && !self.shelf_out && !self.shelf_hover && !self.apps_drop_hover
     }
 
@@ -1867,7 +1867,7 @@ impl App {
         if hot != self.hot {
             self.cancel_panel_tip();
             self.hot = hot;
-            if self.panel_tip_text().is_some() {
+            if self.panel_tip_text().is_some() && !self.modal_open {
                 self.set_timer(T_PANEL_TIP, 450);
             }
             // the hover fade runs on the frame clock
@@ -1902,7 +1902,7 @@ impl App {
 
     fn on_panel_tip_timer(&mut self) {
         self.kill_timer(T_PANEL_TIP);
-        if self.hidden || self.mouse_down {
+        if self.hidden || self.mouse_down || self.modal_open {
             return;
         }
         let Some(label) = self.panel_tip_text() else { return };
@@ -2720,7 +2720,7 @@ impl App {
                 let item = self.app_view().get(i).map(|(n, id)| (n.clone(), id.clone()));
                 if let Some((name, id)) = item {
                     let target = format!("shell:AppsFolder\\{id}");
-                    self.pin_apps([AppEntry { name, target, args: String::new() }]);
+                    self.pin_apps([AppEntry { icon: String::new(), name, target, args: String::new() }]);
                 }
             }
             Act::AppUnpin(i) => {
@@ -3069,6 +3069,7 @@ impl App {
             let s = String::from_utf16_lossy(&buf).trim().to_string();
             if !s.is_empty() && self.todos.len() < MAX_TODO {
                 self.todos.push(Todo {
+                    schedule: Default::default(),
                     done: false,
                     text: s,
                 });
@@ -3153,7 +3154,7 @@ impl App {
     /// Our window lost focus while typing a task: cancel quietly.
     pub fn on_kill_focus(&mut self) {
         if text_input::menu_open() { return; }
-        if !self.shelf_picking {
+        if !self.modal_open {
             self.release_panel_focus(false);
         }
         if self.entering.is_some() {
@@ -3354,7 +3355,7 @@ impl App {
                     "这个快捷键已经固定"
                 } else {
                     let name = if name.trim().is_empty() { hotkey.label() } else { name.trim().to_owned() };
-                    if self.pin_apps([AppEntry { name, target: hotkey.target(), args: String::new() }]) {
+                    if self.pin_apps([AppEntry { icon: String::new(), name, target: hotkey.target(), args: String::new() }]) {
                         return true;
                     }
                     "无法保存快捷键"
@@ -3733,7 +3734,7 @@ impl App {
                     return None;
                 }
                 let name = path.file_stem()?.to_str()?.to_owned();
-                Some(AppEntry { name, target, args: String::new() })
+                Some(AppEntry { icon: String::new(), name, target, args: String::new() })
             });
             let added = self.pin_apps(entries);
             if added && self.picking {
@@ -3879,9 +3880,9 @@ impl App {
     }
 
     fn open_shelf_picker(&mut self) {
-        self.shelf_picking = true;
+        self.modal_open = true;
         let paths = crate::shelf::pick_files(self.hwnd);
-        self.shelf_picking = false;
+        self.modal_open = false;
         self.shelf_add(paths);
     }
 
@@ -3892,7 +3893,7 @@ impl App {
     }
 
     pub fn on_shelf_key(&mut self, vk: u16) -> bool {
-        if !self.can_focus_shelf() || self.shelf_picking || self.is_entering() {
+        if !self.can_focus_shelf() || self.modal_open || self.is_entering() {
             return false;
         }
         if self.shelf_box.is_some() {
@@ -4153,7 +4154,7 @@ impl App {
     }
 
     pub fn on_foreground(&mut self) {
-        if self.shelf_picking || text_input::menu_open() || crate::tray_menu_open() { return; }
+        if self.modal_open || text_input::menu_open() || crate::tray_menu_open() { return; }
         self.update_call();
         self.update_foreground_visibility(unsafe { GetForegroundWindow() });
     }
@@ -4492,7 +4493,7 @@ mod preview {
         assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
         let mut a = App::new(HWND::default(), 1.0).unwrap();
-        let entries = (0..36).map(|i| AppEntry {
+        let entries = (0..36).map(|i| AppEntry { icon: String::new(),
             name: format!("应用 {i}"), target: format!("test-app-{i}.exe"), args: String::new(),
         });
         assert!(a.pin_apps(entries));
@@ -4801,7 +4802,7 @@ mod preview {
         let test_profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
         assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&test_profile));
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
-        store::save_todos(&[Todo { done: false, text: "已有任务".into() }]);
+        store::save_todos(&[Todo { schedule: Default::default(), done: false, text: "已有任务".into() }]);
         let mut app = App::new(HWND::default(), 1.0).unwrap();
 
         // The old visibility settings still refer to the same tabs.
@@ -5371,10 +5372,10 @@ mod preview {
         a.sw = Spring::new(EXP_W);
         a.sh = Spring::new(EXP_H);
         a.todos = vec![
-            Todo { done: false, text: "整理项目资料".into() },
-            Todo { done: true, text: "发送会议纪要".into() },
-            Todo { done: false, text: "复核本周计划".into() },
-            Todo { done: false, text: "备份工作文件".into() },
+            Todo { schedule: Default::default(), done: false, text: "整理项目资料".into() },
+            Todo { schedule: Default::default(), done: true, text: "发送会议纪要".into() },
+            Todo { schedule: Default::default(), done: false, text: "复核本周计划".into() },
+            Todo { schedule: Default::default(), done: false, text: "备份工作文件".into() },
         ];
         a.clips = vec!["https://example.com/docs".into(), "上午 11 点在 4 号会议室开会".into(), "cargo build --release".into()];
         a.pins = vec!["hello@example.com".into()];
@@ -5524,9 +5525,9 @@ mod preview {
         let mut a = App::new(HWND::default(), scale).expect("app");
         a.expanded = true;
         a.todos = vec![
-            Todo { done: false, text: "Review the pull request".into() },
-            Todo { done: false, text: "Reply to Sam".into() },
-            Todo { done: true, text: "Buy groceries".into() },
+            Todo { schedule: Default::default(), done: false, text: "Review the pull request".into() },
+            Todo { schedule: Default::default(), done: false, text: "Reply to Sam".into() },
+            Todo { schedule: Default::default(), done: true, text: "Buy groceries".into() },
         ];
         a.clips = vec![
             "https://github.com/Akhilesh-Varute/Nock".into(),
@@ -5592,7 +5593,7 @@ mod preview {
             shot(&a, EXP_W, EXP_H, if k == 13 { 700 } else { 380 }, "Press Ctrl+Alt+T from any app and type: a task in two seconds");
         }
         a.entering = None;
-        a.todos.insert(0, Todo { done: false, text: text.into() });
+        a.todos.insert(0, Todo { schedule: Default::default(), done: false, text: text.into() });
         shot(&a, EXP_W, EXP_H, 1000, "Press Ctrl+Alt+T from any app and type: a task in two seconds");
         a.todos[1].done = true;
         shot(&a, EXP_W, EXP_H, 1000, "Tick it off when it is done");
@@ -5691,9 +5692,9 @@ mod preview {
         a.radios.wifi = Some(true);
         a.radios.bluetooth = Some(true);
         a.todos = vec![
-            Todo { done: false, text: "Review the pull request".into() },
-            Todo { done: false, text: "Reply to Sam".into() },
-            Todo { done: true, text: "Buy groceries".into() },
+            Todo { schedule: Default::default(), done: false, text: "Review the pull request".into() },
+            Todo { schedule: Default::default(), done: false, text: "Reply to Sam".into() },
+            Todo { schedule: Default::default(), done: true, text: "Buy groceries".into() },
         ];
         a.clips = vec![
             "https://github.com/Akhilesh-Varute/Nock".into(),
@@ -5829,7 +5830,7 @@ mod preview {
         a.hotkey_editor = Some(HotkeyEditor::default());
         page_shot(&a, "app_add_hotkey");
         a.hotkey_editor = None;
-        a.apps.push(AppEntry {
+        a.apps.push(AppEntry { icon: String::new(),
             name: "Win+V".into(),
             target: "hotkey:Win+V".into(),
             args: String::new(),
@@ -5845,7 +5846,7 @@ mod preview {
             page_shot(&a, &format!("today_type{i}"));
         }
         a.entering = None;
-        a.todos.insert(0, Todo { done: false, text: text.into() });
+        a.todos.insert(0, Todo { schedule: Default::default(), done: false, text: text.into() });
         page_shot(&a, "today_added");
         a.todos[1].done = true;
         page_shot(&a, "today_ticked");

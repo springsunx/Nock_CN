@@ -408,6 +408,8 @@ pub struct AppEntry {
     pub name: String,
     pub target: String,
     pub args: String,
+    #[cfg(windows)]
+    pub icon: String,
 }
 
 #[cfg(windows)]
@@ -441,6 +443,10 @@ pub fn save_apps(apps: &[AppEntry]) -> std::io::Result<()> {
     let header = "# Pinned apps for the notch launcher. One per line:  Name|target|optional arguments\n# You can edit this file, or just use the + and x buttons in the Apps tab.\n";
     let mut text = String::from(header);
     for a in apps {
+        #[cfg(windows)]
+        if !a.icon.is_empty() {
+            text.push_str(&format!("# icon={}\n", a.icon));
+        }
         text.push_str(&format!("{}|{}", a.name.replace('|', " "), a.target));
         if !a.args.is_empty() {
             text.push_str(&format!("|{}", a.args));
@@ -465,10 +471,19 @@ pub fn load_apps() -> Vec<AppEntry> {
             DEFAULT_APPS.to_string()
         }
     };
+    #[cfg(windows)]
+    let mut icon = String::new();
     let entries = text.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| {
+            #[cfg(windows)]
+            if let Some(path) = l.strip_prefix("# icon=") {
+                icon = path.trim().into();
+                return None;
+            }
+            if l.is_empty() || l.starts_with('#') { return None; }
+            #[cfg(windows)]
+            let icon = std::mem::take(&mut icon);
             let mut it = l.splitn(3, '|');
             let name = it.next()?.trim().to_string();
             let target = it.next()?.trim().to_string();
@@ -476,7 +491,7 @@ pub fn load_apps() -> Vec<AppEntry> {
             if name.is_empty() || target.is_empty() {
                 None
             } else {
-                Some(AppEntry { name, target, args })
+                Some(AppEntry { name, target, args, #[cfg(windows)] icon })
             }
         });
     #[cfg(not(windows))]
@@ -527,6 +542,8 @@ pub fn preview(s: &str) -> String {
 #[derive(Clone)]
 pub struct Todo {
     pub done: bool,
+    #[cfg(windows)]
+    pub schedule: crate::extras::Schedule,
     pub text: String,
 }
 
@@ -537,7 +554,9 @@ pub fn load_todos() -> Vec<Todo> {
         .filter_map(|l| {
             let (flag, text) = l.split_once('|')?;
             Some(Todo {
-                done: flag.trim() == "1",
+                done: flag.split(',').next().unwrap_or("").trim() == "1",
+                #[cfg(windows)]
+                schedule: crate::extras::Schedule::read(flag),
                 text: text.to_string(),
             })
         })
@@ -645,7 +664,12 @@ pub fn load_game_best() -> u32 {
 pub fn save_todos(todos: &[Todo]) {
     let mut s = String::new();
     for t in todos {
-        s.push_str(if t.done { "1|" } else { "0|" });
+        s.push(if t.done { '1' } else { '0' });
+        #[cfg(windows)]
+        if t.schedule.due > 0 {
+            s.push_str(&format!(",{},{},{}", t.schedule.due, t.schedule.repeat, t.schedule.notified as u8));
+        }
+        s.push('|');
         s.push_str(&t.text.replace('\n', " "));
         s.push('\n');
     }

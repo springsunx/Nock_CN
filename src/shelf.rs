@@ -332,6 +332,26 @@ pub fn clipboard_files() -> Vec<String> {
     unsafe { OleGetClipboard().map(|data| paths_of(&data)).unwrap_or_default() }
 }
 
+pub fn pick_one(hwnd: HWND, icon: bool) -> Option<String> {
+    unsafe {
+        let dialog:IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        if icon {
+            use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+            dialog.SetTitle(w!("选择图标文件或图标库")).ok()?;
+            dialog.SetFileTypes(&[
+                COMDLG_FILTERSPEC { pszName: w!("图标文件"), pszSpec: w!("*.ico;*.png;*.exe;*.icl") },
+                COMDLG_FILTERSPEC { pszName: w!("图标库 (*.icl)"), pszSpec: w!("*.icl") },
+            ]).ok()?;
+        }
+        dialog.SetOptions(dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR).ok()?;
+        dialog.Show(Some(hwnd)).ok()?;
+        let path=dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let name=path.to_string().ok();
+        CoTaskMemFree(Some(path.0.cast()));
+        name
+    }
+}
+
 pub fn pick_files(hwnd: HWND) -> Vec<String> {
     fn pick(hwnd: HWND) -> Result<Vec<String>> {
         unsafe {

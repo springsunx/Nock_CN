@@ -1,0 +1,497 @@
+//! Small native modal forms. Windows EDIT controls handle IME, paste and keyboard navigation.
+use windows::{
+    core::*,
+    Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*},
+};
+
+mod style;
+use windows::Win32::{Graphics::Gdi::InvalidateRect, UI::Input::KeyboardAndMouse::EnableWindow};
+#[derive(Clone, Copy)]
+enum Accessory {
+    File,
+    Icon,
+    Reminder,
+}
+pub struct Field {
+    toggle: bool,
+    label: &'static str,
+    value: String,
+    choices: Vec<String>,
+    accessory: Option<Accessory>,
+    enabled_for: Option<(usize, usize)>,
+}
+pub fn text(label: &'static str, value: &str) -> Field {
+    Field { toggle: false, label, value: value.into(), choices: vec![], accessory: None, enabled_for: None }
+}
+impl Field {
+    pub fn file(mut self) -> Self {
+        self.accessory = Some(Accessory::File);
+        self
+    }
+    pub fn icon_file(mut self) -> Self {
+        self.accessory = Some(Accessory::Icon);
+        self
+    }
+    pub fn reminder(mut self) -> Self {
+        self.accessory = Some(Accessory::Reminder);
+        self
+    }
+    pub fn enabled_for(mut self, field: usize, choice: usize) -> Self {
+        self.enabled_for = Some((field, choice));
+        self
+    }
+    pub fn choices(mut self, values: Vec<String>) -> Self {
+        self.choices = values;
+        self
+    }
+}
+pub fn toggle(label: &'static str, on: bool) -> Field {
+    let mut f = text(label, if on { "开启" } else { "关闭" });
+    f.toggle = true;
+    f
+}
+impl Field {
+    fn editable(&self) -> bool {
+        !self.toggle && (self.accessory.is_some() || self.choices.is_empty())
+    }
+}
+enum Panel {
+    Time(style::Picker),
+    Icons(style::Gallery),
+}
+struct Form<'a> {
+    title: &'a str,
+    icon: char,
+    hint: &'a str,
+    error: std::cell::Cell<Option<&'static str>>,
+    view: Option<style::View>,
+    panel: Option<Panel>,
+    fields: Vec<Field>,
+    validate: &'a dyn Fn(&[String]) -> Option<&'static str>,
+    result: Option<Vec<String>>,
+}
+
+// Standard DLGTEMPLATE, with child positions assigned in device pixels on initialization.
+struct Template(Vec<u16>);
+impl Template {
+    fn string(&mut self, s: &str) {
+        self.0.extend(s.encode_utf16().chain([0]));
+    }
+    fn item(&mut self, class: u16, id: u16, style: u32, label: &str) {
+        if self.0.len() % 2 != 0 {
+            self.0.push(0);
+        }
+        self.0[4] += 1;
+        let st = style | WS_VISIBLE.0 | WS_CHILD.0 | WS_TABSTOP.0;
+        self.0.extend([st as u16, (st >> 16) as u16, 0, 0, 0, 0, 1, 1, id, 0xffff, class]);
+        self.string(label);
+        self.0.push(0);
+    }
+    fn button(&mut self, id: u16, label: &str) {
+        self.item(0x80, id, BS_OWNERDRAW as u32, label);
+    }
+}
+pub fn edit(
+    owner: HWND,
+    title: &str,
+    icon: char,
+    fields: Vec<Field>,
+    hint: &str,
+    validate: impl Fn(&[String]) -> Option<&'static str>,
+) -> Option<Vec<String>> {
+    dialog(owner, title, icon, fields, hint, &validate, None)
+}
+fn dialog(
+    owner: HWND,
+    title: &str,
+    icon: char,
+    fields: Vec<Field>,
+    hint: &str,
+    validate: &dyn Fn(&[String]) -> Option<&'static str>,
+    panel: Option<Panel>,
+) -> Option<Vec<String>> {
+    let mut form =
+        Form { panel, title, icon, hint, error: Default::default(), view: None, fields, validate, result: None };
+    let style = WS_POPUP.0 | WS_CLIPCHILDREN.0 | (DS_SETFONT | DS_CENTER) as u32;
+    let mut t = Template(vec![style as u16, (style >> 16) as u16, 0, 0, 0, 0, 0, 280, 160, 0, 0]);
+    t.string(title);
+    t.0.push(10);
+    t.string("Microsoft YaHei UI");
+    for (i, f) in form.fields.iter().enumerate() {
+        let id = 100 + i as u16;
+        if f.editable() {
+            t.item(0x81, id, ES_AUTOHSCROLL as u32, "");
+        } else {
+            t.button(id, &f.value);
+        }
+        if let Some(accessory) = f.accessory {
+            if matches!(accessory, Accessory::Icon) {
+                t.button(id + 200, "选择库内图标");
+            } else if !f.choices.is_empty() {
+                t.button(id + 200, "选择浏览器");
+            }
+            t.button(
+                id + 100,
+                match accessory {
+                    Accessory::File => "浏览文件",
+                    Accessory::Icon => "浏览图标文件",
+                    Accessory::Reminder => "选择日期和时间",
+                },
+            );
+        }
+    }
+    if form.panel.is_some() {
+        if matches!(form.panel, Some(Panel::Icons(_))) {
+            t.button(7, "图标列表");
+        } else {
+            t.button(4, "日期");
+            t.button(5, "小时");
+            t.button(6, "分钟");
+        }
+        t.button(1, "确定");
+        t.button(2, "取消");
+    } else {
+        t.button(2, "取消");
+        t.button(1, "保存");
+    }
+    t.button(3, "关闭");
+    t.0.push(0);
+    let aligned: Vec<u32> = t.0.chunks_exact(2).map(|v| v[0] as u32 | ((v[1] as u32) << 16)).collect();
+    unsafe {
+        DialogBoxIndirectParamW(
+            Some(GetModuleHandleW(None).ok()?.into()),
+            aligned.as_ptr().cast(),
+            Some(owner),
+            Some(proc),
+            LPARAM(&mut form as *mut _ as isize),
+        );
+    }
+    form.result
+}
+
+unsafe fn value(h: HWND, id: i32) -> String {
+    let mut buf = vec![0u16; 32768];
+    let n = GetDlgItemTextW(h, id, &mut buf) as usize;
+    String::from_utf16_lossy(&buf[..n]).trim().to_string()
+}
+unsafe fn sync_fields(h: HWND, form: &Form) {
+    for (i, field) in form.fields.iter().enumerate() {
+        let Some((source, expected)) = field.enabled_for else { continue };
+        if let Ok(input) = GetDlgItem(Some(h), 100 + i as i32) {
+            let selected = value(h, 100 + source as i32);
+            let enabled = form.fields[source].choices.get(expected) == Some(&selected);
+            let _ = EnableWindow(input, enabled);
+            let _ = InvalidateRect(Some(input), None, true);
+        }
+    }
+    let _ = InvalidateRect(Some(h), None, false);
+}
+
+unsafe fn choose(h: HWND, form: &Form, id: i32) {
+    let Some(field) = form.fields.get((id - 100) as usize) else { return };
+    let current = value(h, id);
+    let chosen = if field.toggle {
+        if current == "开启" {
+            "关闭"
+        } else {
+            "开启"
+        }
+    } else {
+        let Ok(ctrl) = GetDlgItem(Some(h), id) else { return };
+        let mut r = RECT::default();
+        if field.choices.is_empty() || GetWindowRect(ctrl, &mut r).is_err() {
+            return;
+        }
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, choice) in field.choices.iter().enumerate() {
+            let checked = if choice == &current { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | checked, i + 1, &HSTRING::from(choice.replace('&', "&&")));
+        }
+        let action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom + 5, None, h, None);
+        let _ = DestroyMenu(menu);
+        let Some(selection) = field.choices.get((action.0 as usize).wrapping_sub(1)) else { return };
+        selection
+    };
+    form.error.set(None);
+    let _ = SetDlgItemTextW(h, id, &HSTRING::from(chosen));
+    if let Ok(ctrl) = GetDlgItem(Some(h), id) {
+        let _ = InvalidateRect(Some(ctrl), None, false);
+    }
+    sync_fields(h, form);
+}
+
+unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
+    if msg == WM_INITDIALOG {
+        SetWindowLongPtrW(h, GWLP_USERDATA, l.0);
+        let p = l.0 as *mut Form;
+        if !style::layout(h, p, None) {
+            let _ = EndDialog(h, 0);
+            return 1;
+        }
+        let form = &*p;
+        for (i, f) in form.fields.iter().enumerate() {
+            if f.editable() {
+                let _ = SetDlgItemTextW(h, 100 + i as i32, &HSTRING::from(&f.value));
+            }
+        }
+        sync_fields(h, form);
+        #[cfg(test)]
+        if AUTO_ACCEPT.get() {
+            let _ = PostMessageW(Some(h), WM_APP + 1, WPARAM(0), LPARAM(0));
+        }
+        return 1;
+    }
+    let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Form;
+    if p.is_null() {
+        return 0;
+    }
+    if msg == WM_DPICHANGED && l.0 != 0 {
+        style::layout(h, p, Some((w.0 as u16, *(l.0 as *const RECT))));
+        return 1;
+    }
+    let form = &*p;
+    #[cfg(test)]
+    if msg == WM_APP + 1 && AUTO_ACCEPT.get() {
+        if form.title == "添加网址" {
+            let _ = SetDlgItemTextW(h, 100, w!("在线监控"));
+            let _ = SetDlgItemTextW(h, 101, w!("https://example.com/dashboard"));
+        }
+        if form.title == "新建定时待办" {
+            let _ = SetDlgItemTextW(h, 100, w!("新建提醒"));
+            let _ = SetDlgItemTextW(h, 101, w!("2030-01-07 09:30"));
+        }
+        if matches!(form.title, "编辑待办" | "新建定时待办") {
+            if let Ok(button) = GetDlgItem(Some(h), 201) {
+                SendMessageW(button, BM_CLICK, None, None);
+            }
+        }
+        if form.title == "编辑应用" && !value(h, 103).is_empty() {
+            if let Ok(btn) = GetDlgItem(Some(h), 303) {
+                SendMessageW(btn, BM_CLICK, None, None);
+            }
+        }
+        if let Some(Panel::Icons(_)) = &form.panel {
+            if let Ok(grid) = GetDlgItem(Some(h), 7) {
+                use windows::Win32::UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*};
+                let scale = GetDpiForWindow(h) as f32 / 96.;
+                let packed = LPARAM((((86. * scale) as u32) | (((267. * scale) as u32) << 16)) as isize);
+                SendMessageW(grid, WM_KEYDOWN, Some(WPARAM(VK_NEXT.0 as usize)), None);
+                SendMessageW(grid, WM_MOUSEWHEEL, Some(WPARAM(120 << 16)), None);
+                SendMessageW(grid, WM_LBUTTONDOWN, None, Some(packed));
+                if CANCEL_PICKER.get() {
+                    SendMessageW(grid, WM_KEYDOWN, Some(WPARAM(VK_RIGHT.0 as usize)), None);
+                    let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(2), LPARAM(0));
+                    return 1;
+                }
+            }
+        }
+        if matches!(form.panel, Some(Panel::Time(_))) {
+            style::test_select(h);
+            if CANCEL_PICKER.get() {
+                let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(2), LPARAM(0));
+                return 1;
+            }
+        }
+        if !CANCEL_PICKER.get() {
+            if let Some(view) = form.view.as_ref() {
+                view.capture(h, form.title);
+            }
+        }
+        if form.title == "日期与时间" {
+            if let Ok(toggle) = GetDlgItem(Some(h), 102) {
+                SendMessageW(toggle, BM_CLICK, None, None);
+            }
+        }
+        if form.title == "添加网址" || form.title == "取消测试" {
+            let key = if form.title == "添加网址" { 13 } else { 27 };
+            let input = GetDlgItem(Some(h), 100).unwrap_or(h);
+            let _ = PostMessageW(Some(input), WM_KEYDOWN, WPARAM(key), LPARAM(1));
+            // Fail deterministically if the modal keyboard shortcut isn't handled.
+            let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(if key == 13 { 2 } else { 1 }), LPARAM(0));
+        } else {
+            let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(1), LPARAM(0));
+        }
+        return 1;
+    }
+    if msg != WM_COMMAND {
+        return style::message(h, form, msg, w, l);
+    }
+    let id = (w.0 & 0xffff) as i32;
+    let code = (w.0 >> 16) as u32;
+    if code != 0 {
+        if matches!(code, EN_CHANGE | EN_KILLFOCUS)
+            && (100..200).contains(&id)
+            && matches!(form.fields.get((id - 100) as usize).and_then(|f| f.accessory), Some(Accessory::Icon))
+        {
+            if let Some(view) = &form.view {
+                view.refresh_preview(h, id, code == EN_CHANGE);
+            }
+        }
+        if code == EN_CHANGE {
+            form.error.set(None);
+        }
+        if matches!(code, EN_CHANGE | EN_SETFOCUS | EN_KILLFOCUS) {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+        return 0;
+    }
+    match id {
+        1 => {
+            let values: Vec<_> = match &form.panel {
+                Some(Panel::Time(picker)) => vec![picker.text()],
+                Some(Panel::Icons(grid)) => {
+                    let Some(selected) = grid.selection() else { return 1 };
+                    vec![selected]
+                }
+                None => (0..form.fields.len()).map(|i| value(h, 100 + i as i32)).collect(),
+            };
+            if let Some(error) = (form.validate)(&values) {
+                #[cfg(test)]
+                if AUTO_ACCEPT.get() {
+                    let _ = EndDialog(h, 0);
+                    return 1;
+                }
+                form.error.set(Some(error));
+                let _ = InvalidateRect(Some(h), None, false);
+                return 1;
+            }
+            (*p).result = Some(values);
+            let _ = EndDialog(h, 1);
+        }
+        2 | 3 => {
+            let _ = EndDialog(h, 0);
+        }
+        100..=199 => choose(h, form, id),
+        200..=299 => {
+            let next = match form.fields.get((id - 200) as usize).and_then(|f| f.accessory) {
+                Some(Accessory::File) => crate::shelf::pick_one(h, false),
+                Some(Accessory::Icon) => crate::shelf::pick_one(h, true).and_then(|path| {
+                    if crate::extras::extension(&path) == "icl" {
+                        let old = crate::icons::Location::parse(&value(h, id - 100));
+                        let existing = old.filter(|loc| loc.path.eq_ignore_ascii_case(&path));
+                        let initial = existing.map_or(path, |loc| loc.stored());
+                        pick_library(h, form, &initial)
+                    } else {
+                        crate::icons::Location::parse(&path).map(|loc| loc.stored())
+                    }
+                }),
+                Some(Accessory::Reminder) => {
+                    let picker = style::Picker::new(&value(h, id - 100), crate::cal::now().0);
+                    dialog(h, "选择提醒时间", '\u{E787}', vec![], "", &|_| None, Some(Panel::Time(picker)))
+                        .and_then(|mut v| v.pop())
+                }
+                None => None,
+            };
+            if let Some(text) = next {
+                let _ = SetDlgItemTextW(h, id - 100, &HSTRING::from(text));
+            }
+        }
+        300..=399
+            if matches!(form.fields.get((id - 300) as usize).and_then(|f| f.accessory), Some(Accessory::Icon)) =>
+        {
+            if let Some(text) = pick_library(h, form, &value(h, id - 200)) {
+                let _ = SetDlgItemTextW(h, id - 200, &HSTRING::from(text));
+            }
+        }
+        300..=399 => choose(h, form, id - 200),
+        _ => return 0,
+    }
+    1
+}
+unsafe fn pick_library(h: HWND, form: &Form, input: &str) -> Option<String> {
+    let initial = if input.is_empty() { crate::shelf::pick_one(h, true)? } else { input.to_owned() };
+    if input.is_empty() && crate::extras::extension(&initial) != "icl" {
+        return crate::icons::Location::parse(&initial).map(|loc| loc.stored());
+    }
+    match style::Gallery::open(&initial) {
+        Ok(grid) => dialog(h, "选择库内图标", '\u{ECA5}', vec![], "", &|_| None, Some(Panel::Icons(grid)))
+            .and_then(|mut v| v.pop()),
+        Err(msg) => {
+            form.error.set(Some(msg));
+            let _ = InvalidateRect(Some(h), None, false);
+            None
+        }
+    }
+}
+pub fn warn(owner: HWND, msg: &str) {
+    unsafe {
+        MessageBoxW(Some(owner), &HSTRING::from(msg), w!("Nock"), MB_ICONWARNING | MB_OK);
+    }
+}
+pub fn menu(owner: HWND, items: &[(usize, &str)]) -> usize {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        for &(id, name) in items {
+            let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, id, &HSTRING::from(name));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let action =
+            TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, owner, None);
+        let _ = DestroyMenu(menu);
+        action.0 as usize
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AUTO_ACCEPT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static CANCEL_PICKER:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Creates a self-closing Windows dialog"]
+fn native_fields_round_trip() {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+    }
+    AUTO_ACCEPT.set(true);
+    let v = edit(
+        HWND::default(),
+        "测试",
+        '\u{E71B}',
+        vec![
+            text("名称", "示例应用"),
+            text("浏览器", "系统默认").file().choices(vec!["系统默认".into(), "其他".into()]),
+            text("模式", "工作日").choices(vec!["每天".into(), "工作日".into()]),
+            text("图标", "C:\\示例文件.png").file(),
+        ],
+        "测试",
+        |_| None,
+    );
+    let h = HWND::default();
+    let web = crate::extras::edit_app(h, None).unwrap();
+    assert_eq!(web.name, "在线监控");
+    let t = crate::store::Todo {
+        done: false,
+        text: "确认本周项目进度".into(),
+        schedule: crate::extras::Schedule { due: 1894008600, repeat: 2, notified: false },
+    };
+    let edited = crate::extras::edit_todo(h, &t).unwrap();
+    assert_eq!(edited.text, t.text);
+    assert_eq!(edited.schedule.datetime(), "2030-01-08 10:31");
+    assert_eq!(edited.schedule.repeat, 2);
+    CANCEL_PICKER.set(true);
+    assert_eq!(crate::extras::edit_todo(h, &t).unwrap().schedule, t.schedule);
+    CANCEL_PICKER.set(false);
+    let new = crate::store::Todo { done: false, text: String::new(), schedule: Default::default() };
+    let created = crate::extras::edit_todo(h, &new).unwrap();
+    assert_eq!(created.schedule.datetime(), "2030-01-08 10:31");
+    assert_eq!(created.schedule.repeat, 0);
+    let app = crate::store::AppEntry {
+        name: "记事本".into(),
+        target: r"C:\Windows\notepad.exe".into(),
+        args: String::new(),
+        icon: String::new(),
+    };
+    assert_eq!(crate::extras::edit_app(h, Some(&app)).unwrap().target, app.target);
+    assert!(edit(h, "取消测试", '\u{E823}', vec![text("名称", "示例")], "", |_| None).is_none());
+    AUTO_ACCEPT.set(false);
+    unsafe {
+        CoUninitialize();
+    }
+    assert_eq!(v.unwrap(), ["示例应用", "系统默认", "工作日", "C:\\示例文件.png"]);
+}
