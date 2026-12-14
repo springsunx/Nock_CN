@@ -1238,25 +1238,16 @@ fn page_clipboard(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         let r = Rect::new(PANEL_X, 52.0 + row as f32 * 31.0, PANEL_W, 28.0);
         let act = Act::ClipItem(idx);
         hits.push(Hit { r, act });
-        let pin = Rect::new(r.x + r.w - 32.0, r.y, 30.0, r.h);
-        let pact = Act::ClipPin(idx);
-        hits.push(Hit { r: pin, act: pact });
+        let actions = ItemActions { pin: Act::ClipPin(idx), remove: Act::ClipDel(idx), pinned: *pinned };
         let (kind, kc) = clip_kind(text);
-        let k = hot_k(a, act).max(hot_k(a, pact));
+        let k = hot_k(a, act).max(actions.hover(a));
         g.fill_rrect(r, 7.0, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
         let chip = Rect::new(r.x + 8.0, r.y + 3.0, 22.0, 22.0);
         g.fill_rrect(chip, 6.0, kc.fade(0.15 * ca));
         g.icon(kind, chip, &f.icon14, kc.fade(ca));
-        g.text(&preview(text), Rect::new(r.x + 38.0, r.y, r.w - 76.0, r.h),
+        g.text(&preview(text), Rect::new(r.x + 38.0, r.y, r.w - 102.0, r.h),
             &f.small, T1.fade(ca), Align::Left);
-        let (glyph, col) = if *pinned {
-            ('\u{E735}', C_GOLD)
-        } else if hot(a, pact) {
-            ('\u{E734}', T1)
-        } else {
-            ('\u{E734}', T3)
-        };
-        g.icon(glyph, pin, &f.icon14, col.fade(ca));
+        actions.draw(a, ca, hits, r, false);
     }
 
     let track = Rect::new(587.0, 52.0, 4.0, 214.0);

@@ -242,6 +242,7 @@ pub enum Act {
     TimerCustom,
     /// pin / unpin the n-th clipboard row
     ClipPin(usize),
+    ClipDel(usize),
     /// type to filter the clipboard list
     ClipSearch,
     ClipSearchClear,
@@ -2046,7 +2047,11 @@ impl App {
             Some(Act::ShelfPin(i)) => self.shelf.get(i).map(|path| {
                 if self.shelf_pins.contains(path) { "取消固定" } else { "固定到顶部" }
             }),
+            Some(Act::ClipPin(i)) => self.clip_view().get(i).map(|(_, pinned)| {
+                if *pinned { "取消固定" } else { "固定到顶部" }
+            }),
             Some(Act::ShelfDel(_)) => Some("从暂存区移除"),
+            Some(Act::ClipDel(_)) => Some("从剪贴板历史移除"),
             Some(Act::ShelfRefresh) => Some("刷新目录 (F5)"),
             Some(Act::ShelfClear) => Some("清空未固定的暂存记录"),
             Some(Act::ShelfSort) => Some("更改排序方式"),
@@ -2156,7 +2161,7 @@ impl App {
     pub fn on_lbutton_double_click(&mut self, px: i32, py: i32) {
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         // The first click may have moved a different item under the pointer.
-        if matches!(self.hit_at(x, y), Some(Act::ShelfPin(_) | Act::ShelfDel(_))) {
+        if matches!(self.hit_at(x, y), Some(Act::ClipPin(_) | Act::ClipDel(_) | Act::ShelfPin(_) | Act::ShelfDel(_))) {
             return;
         }
         if self.can_focus_shelf() && self.cfg.shelf_double_click && shelf_modifiers() == (false, false) {
@@ -2687,18 +2692,23 @@ impl App {
                     }
                 }
             }
-            Act::ClipPin(i) => {
-                let item = self.clip_view().get(i).map(|(t, p)| (t.to_string(), *p));
-                if let Some((t, pinned)) = item {
+            Act::ClipPin(i) | Act::ClipDel(i) => {
+                let item = self.clip_view().get(i).map(|(t, pinned)| (t.to_string(), *pinned));
+                if let Some((text, pinned)) = item {
+                    let toggle = matches!(act, Act::ClipPin(_));
                     if pinned {
-                        self.pins.retain(|p| *p != t);
-                        self.clips.insert(0, t);
+                        self.pins.retain(|p| *p != text);
+                        if toggle { self.clips.insert(0, text); }
                     } else {
-                        self.clips.retain(|c| *c != t);
-                        self.pins.insert(0, t);
-                        self.pins.truncate(20);
+                        self.clips.retain(|c| *c != text);
+                        if toggle {
+                            self.pins.insert(0, text);
+                            self.pins.truncate(20);
+                        }
                     }
-                    store::save_pins(&self.pins);
+                    if pinned || toggle { store::save_pins(&self.pins); }
+                    self.clip_scroll = self.clip_scroll.min(self.clip_view().len().saturating_sub(CLIP_ROWS));
+                    self.hot = None;
                 }
             }
             Act::ClipSearch => {
@@ -5189,6 +5199,86 @@ mod preview {
         app.do_act(Act::TimerReset, 0.0);
         assert_eq!(app.timer_task(), None);
         assert!(!app.timer_running());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated NOCK_TEST_APPDATA that matches APPDATA"]
+    fn shelf_clipboard_row_actions() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut a = App::new(HWND::default(), 1.0).unwrap();
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(TALL_EXP_H);
+        a.page = Page::Shelf;
+        a.snap_tab();
+        let click = |a: &mut App, act: Act| {
+            a.render();
+            let r = a.rect_of(act).expect("visible action");
+            assert_eq!(a.hit_at(r.cx(), r.cy()), Some(act));
+            let (x, y) = (r.cx() as i32, r.cy() as i32);
+            a.on_lbutton_down(x, y);
+            a.on_lbutton_up(x, y);
+            assert!(a.expanded);
+            (x, y)
+        };
+
+        let paths: Vec<_> = (0..3).map(|i| {
+            let p = Path::new(&profile).join(format!("文件{i}.txt"));
+            std::fs::write(&p, "test").unwrap();
+            p.to_string_lossy().into_owned()
+        }).collect();
+        assert!(a.shelf_add(paths.clone()));
+        for list in [false, true] {
+            a.cfg.shelf_list_view = list;
+            a.load_shelf_icons();
+            a.render();
+            if !list {
+                let pin = a.rect_of(Act::ShelfPin(2)).unwrap();
+                let tile = a.rect_of(Act::ShelfItem(2)).unwrap();
+                let remove = a.rect_of(Act::ShelfDel(2)).unwrap();
+                assert!(pin.cx() > tile.cx() && pin.cy() > tile.cy());
+                assert!(remove.cy() < tile.cy() && remove.cx() > tile.cx());
+            }
+            click(&mut a, Act::ShelfPin(2));
+            assert_eq!(a.shelf_indices().next(), Some(2));
+            assert!(a.shelf_pins.contains(&paths[2]));
+            a.shelf_selection = vec![0, 2];
+            let (x, y) = click(&mut a, Act::ShelfDel(2));
+            a.render();
+            a.on_lbutton_double_click(x, y);
+            assert_eq!(a.shelf, &paths[..2]);
+            assert!(Path::new(&paths[2]).is_file());
+            a.do_act(Act::ShelfUndo, 0.0);
+            assert_eq!(a.shelf, paths);
+            assert!(a.shelf_pins.contains(&paths[2]));
+            click(&mut a, Act::ShelfPin(2));
+            assert!(a.shelf_pins.is_empty());
+        }
+
+        a.page = Page::Clipboard;
+        a.snap_tab();
+        a.pins = vec!["保留".into(), "项目资料".into()];
+        a.clips = vec!["其他".into(), "项目计划".into(), "项目任务".into()];
+        a.clip_filter = "项目".into();
+        let (x, y) = click(&mut a, Act::ClipDel(0));
+        a.render();
+        a.on_lbutton_double_click(x, y);
+        assert_eq!(store::load_pins(), ["保留"]);
+        assert_eq!(a.clips, ["其他", "项目计划", "项目任务"]);
+        click(&mut a, Act::ClipDel(1));
+        assert_eq!(a.clips, ["其他", "项目计划"]);
+        click(&mut a, Act::ClipPin(0));
+        assert_eq!(store::load_pins(), ["项目计划", "保留"]);
+        click(&mut a, Act::ClipPin(0));
+        assert_eq!(store::load_pins(), ["保留"]);
+        a.clip_filter.clear();
+        a.clips = (0..CLIP_ROWS).map(|i| i.to_string()).collect();
+        a.clip_scroll = 1;
+        click(&mut a, Act::ClipDel(CLIP_ROWS));
+        assert_eq!(a.clip_scroll, 0);
+        assert_eq!(a.clips.len(), CLIP_ROWS - 1);
     }
 
     #[test]
