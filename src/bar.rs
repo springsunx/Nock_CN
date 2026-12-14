@@ -151,11 +151,14 @@ impl App {
                 }
             }
             if let Some(p) = &self.pop {
-                if p.kind.is_some() || p.panel_tip {
+                if p.kind.is_some() {
                     let _ = SetWindowPos(p.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
                 }
             }
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            if let Some(p) = self.pop.as_ref().filter(|p| p.panel_tip) {
+                let _ = SetWindowPos(p.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
         }
     }
 
@@ -253,9 +256,9 @@ impl App {
         );
 
         // right: laid out right-to-left
-        let (_, mo, day, wd, hh, mm, _, _) = sys::local_time();
-        let time = crate::cal::clock_text(hh, mm, clock24);
-        let date = crate::cal::date_text(mo, day, wd);
+        let (_, _, _, wd, hh, mm, ss, _) = sys::local_time();
+        let time = crate::datetime::time(&self.cfg,hh,mm,ss);
+        let date = crate::datetime::date(&self.cfg,true);
         let clock = format!("{date}  {time}");
         let mut x = w - 10.0;
         let item_y = 4.0;
@@ -265,7 +268,13 @@ impl App {
             Rect::new(x, item_y, width, item_h)
         };
 
-        let r = item(if clock24 { 144.0 } else { 176.0 });
+        let min_width:f32 = if clock24 {144.} else {176.};
+        let width=match clock_style {
+            0=>g.text_width(&clock,&f.small)+16.,
+            1|2=>g.text_width(&date,&f.small)+44.,
+            _=>min_width,
+        };
+        let r=item(width.max(min_width));
         draw_hover(g, th.hover, r, is_hot(BarAct::Clock));
         match clock_style {
             1 | 2 => {

@@ -272,21 +272,25 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
             Align::Left,
         );
     } else {
-        let (_, _, day, wday, hh, mm, ..) = sys::local_time();
-        let label = crate::cal::clock_text(hh, mm, a.cfg.clock_24h);
-        let (dw, tw) = (54.0, if a.cfg.clock_24h { 44.0 } else { 76.0 });
+        let (_, _, _, _, hh, mm, ss, _) = sys::local_time();
+        let date = crate::datetime::date(&a.cfg,false);
+        let date_width = a.date_width();
+        let kind = a.glance_kind();
+        let (date_color, clock_color) = if kind == 5 { (T1, T2) } else { (T3, T1) };
+        let label = crate::datetime::time(&a.cfg,hh,mm,ss);
+        let tw = (if a.cfg.clock_24h { 44.0 } else { 76.0 }) + if a.cfg.show_seconds {24.}else{0.};
         let glance = a.glance();
         let gw = glance.as_ref().map_or(0.0, |(_, gw)| gw + 16.0);
-        let x0 = (w - (dw + 15.0 + tw + gw)) / 2.0;
-        g.text(&format!("{} {day}日", crate::cal::weekday_text(wday)), Rect::new(x0, 0.0, dw, ch), &f.small, T3.fade(ca), Align::Right);
-        g.fill_rrect(Rect::new(x0 + dw + 7.0, ch / 2.0 - 7.0, 1.0, 14.0), 0.5, Color::white(0.18 * ca));
-        g.text(&label, Rect::new(x0 + dw + 15.0, 0.0, tw, ch), &f.menu, T1.fade(ca), Align::Left);
+        let x0 = (w - (date_width + 15.0 + tw + gw)) / 2.0;
+        g.text(&date, Rect::new(x0, 0.0, date_width, ch), &f.small, date_color.fade(ca), Align::Right);
+        g.fill_rrect(Rect::new(x0 + date_width + 7.0, ch / 2.0 - 7.0, 1.0, 14.0), 0.5, Color::white(0.18 * ca));
+        let clock_right = x0 + date_width + 15.0 + tw;
+        g.text(&label, Rect::new(clock_right - tw, 0.0, tw, ch), &f.menu, clock_color.fade(ca), Align::Left);
         if let Some((txt, gwid)) = glance {
             // optional glance: separator, then secondary-colour text (tasks get a small checkbox)
-            let sx = x0 + dw + 15.0 + tw + 7.0;
+            let sx = clock_right + 7.0;
             g.fill_rrect(Rect::new(sx, ch / 2.0 - 7.0, 1.0, 14.0), 0.5, Color::white(0.18 * ca));
             let mut gx = sx + 9.0;
-            let kind = a.glance_kind();
             if kind == 1 {
                 g.icon('\u{E73A}', Rect::new(gx, 0.0, 16.0, ch), &f.icon14, T2.fade(ca));
                 gx += 19.0;

@@ -15,6 +15,8 @@ mod app;
 mod forms;
 #[cfg(windows)]
 mod extras;
+#[cfg(windows)]
+mod datetime;
 #[cfg(all(windows, feature = "media"))]
 mod audiobookshelf;
 #[cfg(windows)]

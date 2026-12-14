@@ -33,7 +33,8 @@ pub const EXP_H: f32 = 250.0;
 pub const TALL_EXP_H: f32 = 366.0;
 pub const COL_H: f32 = 34.0;
 pub const AUTO_HIDE_SPACE: f32 = 34.0;
-pub const COL_IDLE_W: f32 = 176.0 + AUTO_HIDE_SPACE;
+pub const COL_DATE_W: f32 = 104.0;
+pub const COL_IDLE_W: f32 = COL_DATE_W + 122.0 + AUTO_HIDE_SPACE;
 pub const COL_MEDIA_W: f32 = 296.0 + AUTO_HIDE_SPACE;
 pub const COL_TIMER_W: f32 = 132.0 + AUTO_HIDE_SPACE;
 pub const MARGIN: f32 = 24.0; // room for spring overshoot
@@ -954,7 +955,8 @@ impl App {
         } else if self.timer_running() {
             (COL_TIMER_W, self.col_h())
         } else {
-            (COL_IDLE_W + self.glance_extra_w(), self.col_h())
+            (COL_IDLE_W + self.glance_extra_w() + self.date_width() - COL_DATE_W
+                + if self.cfg.show_seconds {24.}else{0.}, self.col_h())
         }
     }
 
@@ -962,7 +964,6 @@ impl App {
     pub fn glance(&self) -> Option<(String, f32)> {
         let kind = self.glance_kind();
         let left = self.todos.iter().filter(|t| !t.done).count();
-        let (_, mo, day, wday, hh, mm, ..) = sys::local_time();
         let meeting = if kind == 4 {
             let (now, _) = crate::cal::now();
             let hours = self.cfg.idle_meeting_hours as i64;
@@ -970,8 +971,7 @@ impl App {
         } else {
             None
         };
-        let _ = (hh, mm);
-        glance_text(&GlanceIn { kind, has_todos: !self.todos.is_empty(), left, focus_min: self.focus_today, stats: self.stats, meeting, date: crate::cal::date_text(mo, day, wday) })
+        glance_text(&GlanceIn { kind, has_todos: !self.todos.is_empty(), left, focus_min: self.focus_today, stats: self.stats, meeting })
     }
 
     /// What the slot shows right now: the cycle page when cycling is on, else the chosen glance.
@@ -1376,7 +1376,7 @@ impl App {
                 }
                 // a meeting entering or leaving the window changes the glance width
                 let gx = self.glance_extra_w();
-                if (gx - self.glance_last).abs() > 0.5 {
+                if (gx - self.glance_last).abs() > 0.5 || self.cfg.use_date_pattern {
                     self.glance_last = gx;
                     if !self.expanded && !self.hidden {
                         self.retarget();
@@ -1536,6 +1536,7 @@ impl App {
         self.cfg.top_bar = !self.cfg.top_bar;
         store::save_config(&self.cfg);
         self.sync_bar();
+        self.sync_timers();
         self.update_reserve();
         if !self.expanded {
             let (w, h) = self.target_size();
@@ -1566,8 +1567,23 @@ impl App {
 
     pub fn set_clock_style(&mut self, n: u8) {
         self.cfg.clock_style = n.min(3);
+        self.sync_timers();
         store::save_config(&self.cfg);
         self.render_bar();
+    }
+
+    pub(crate) fn refresh_clock(&mut self) {
+        store::save_config(&self.cfg);
+        self.sync_timers();
+        self.retarget();
+        self.render_bar();
+        self.render();
+    }
+
+    pub(crate) fn date_width(&self) -> f32 {
+        if !self.cfg.use_date_pattern {return COL_DATE_W;}
+        let date = crate::datetime::date(&self.cfg,false);
+        (self.gfx.text_width(&date,&self.gfx.fonts.small)+6.).clamp(50.,246.)
     }
 
     /// (Re)arm the repeating water reminder to match the setting.
@@ -6079,18 +6095,16 @@ pub struct GlanceIn {
     pub focus_min: u32,
     pub stats: Option<(u32, u32)>,
     pub meeting: Option<String>,
-    pub date: String,
 }
 
 /// What the idle glance slot shows and the fixed width it reserves (so numbers never jitter).
-/// Kinds: 1 tasks left, 2 focus today, 3 CPU and RAM, 4 next meeting, 5 date.
+/// Kinds: 1 tasks left, 2 focus today, 3 CPU and RAM, 4 next meeting.
 pub fn glance_text(g: &GlanceIn) -> Option<(String, f32)> {
     match g.kind {
         1 if g.has_todos => Some((format!("剩 {} 项", g.left), 78.0)),
         2 => Some((format!("{} 分钟", g.focus_min), 72.0)),
         3 => g.stats.map(|(c, m)| (format!("CPU {c}% 内存 {m}%"), 112.0)),
         4 => g.meeting.clone().map(|m| (m, 180.0)),
-        5 => Some((g.date.clone(), 94.0)),
         _ => None,
     }
 }
@@ -6135,7 +6149,7 @@ mod glance_tests {
     use super::*;
 
     fn g(kind: u8) -> GlanceIn {
-        GlanceIn { kind, has_todos: true, left: 3, focus_min: 42, stats: Some((12, 63)), meeting: Some("Standup 10:30".into()), date: "Sun 1 Nov".into() }
+        GlanceIn { kind, has_todos: true, left: 3, focus_min: 42, stats: Some((12, 63)), meeting: Some("Standup 10:30".into()) }
     }
 
     #[test]
@@ -6147,7 +6161,7 @@ mod glance_tests {
         assert_eq!(glance_text(&GlanceIn { stats: None, ..g(3) }), None);
         assert_eq!(glance_text(&g(4)).map(|x| x.0), Some("Standup 10:30".to_string()));
         assert_eq!(glance_text(&GlanceIn { meeting: None, ..g(4) }), None);
-        assert_eq!(glance_text(&g(5)).map(|x| x.0), Some("Sun 1 Nov".to_string()));
+        assert_eq!(glance_text(&g(5)), None);
         assert_eq!(glance_text(&g(0)), None);
     }
 
@@ -6189,6 +6203,14 @@ mod glance_tests {
     #[test]
     fn date_and_day_progress() {
         assert_eq!(crate::cal::date_text(11, 1, 0), "11月1日 周日");
+        use crate::cal::NotchDateFormat::*;
+        assert_eq!(Full.format(2026, 12, 6, 0), "12月6日 星期日");
+        assert_eq!(Full.format(2026, 12, 31, 4), "12月31日 星期四");
+        assert_eq!(Short.format(2026, 12, 6, 0), "12月6日 周日");
+        assert_eq!(MonthDay.format(2026, 12, 6, 0), "12月6日");
+        assert_eq!(Iso.format(2026, 1, 6, 2), "2026-01-06");
+        assert_eq!(DayAndWeekday.format(2026, 12, 6, 0), "周日 6日");
+        assert_eq!(crate::cal::NotchDateFormat::from_id(99), Full);
         assert_eq!(day_fraction(9, 0, 9, 18), Some(0.0));
         assert_eq!(day_fraction(13, 30, 9, 18), Some(0.5));
         assert_eq!(day_fraction(8, 59, 9, 18), None);

@@ -226,6 +226,41 @@ pub(crate) fn date_text(month: u32, day: u32, wday: u32) -> String {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NotchDateFormat {
+    #[default]
+    Full = 0,
+    Short = 1,
+    MonthDay = 2,
+    Iso = 3,
+    DayAndWeekday = 4,
+}
+
+#[cfg(windows)]
+impl NotchDateFormat {
+    pub(crate) fn from_id(id: u16) -> Self {
+        match id {
+            1 => Self::Short,
+            2 => Self::MonthDay,
+            3 => Self::Iso,
+            4 => Self::DayAndWeekday,
+            _ => Self::Full,
+        }
+    }
+
+    pub(crate) fn format(self, year: i32, month: u32, day: u32, weekday: u32) -> String {
+        match self {
+            Self::Full => format!("{month}月{day}日 星期{}", WEEKDAY_INITIALS[(weekday % 7) as usize]),
+            Self::Short => date_text(month, day, weekday),
+            Self::MonthDay => format!("{month}月{day}日"),
+            Self::Iso => format!("{year:04}-{month:02}-{day:02}"),
+            Self::DayAndWeekday => format!("{} {day}日", weekday_text(weekday)),
+        }
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn clock_text(hour: u32, min: u32, clock24: bool) -> String {
     if clock24 {
         format!("{hour:02}:{min:02}")

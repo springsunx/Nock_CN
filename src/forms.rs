@@ -488,6 +488,17 @@ fn native_fields_round_trip() {
         icon: String::new(),
     };
     assert_eq!(crate::extras::edit_app(h, Some(&app)).unwrap().target, app.target);
+    {
+        let gfx = crate::gfx::Gfx::new(64, 64, 1.).unwrap();
+        let cfg = crate::store::Config {
+            sync_date: true,
+            show_seconds: false,
+            use_date_pattern: false,
+            ..crate::store::load_config()
+        };
+        let date = crate::datetime::edit_settings(h, &cfg, &gfx).unwrap();
+        assert_eq!(&date[2..], ["开启", "开启"]);
+    }
     assert!(edit(h, "取消测试", '\u{E823}', vec![text("名称", "示例")], "", |_| None).is_none());
     AUTO_ACCEPT.set(false);
     unsafe {

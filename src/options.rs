@@ -176,7 +176,7 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene }
+enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -220,6 +220,7 @@ impl Category {
                     toggle("隐藏顶部栏时预留屏幕空间", Switch::Reserve),
                     toggle("24 小时制", Switch::Clock24),
                     pick("时钟样式", Choice::ClockStyle),
+                    row("日期与时间", Action::Run(Command::DateSettings)),
                 ] },
                 Group { title: "刘海速览", rows: &[
                     pick("常驻速览", Choice::Glance),
@@ -484,8 +485,15 @@ impl Options {
                             g.text("播放", play, &f.small, TEXT, Align::Center);
                         }
                     }
-                    Action::Run(_) => {
+                    Action::Run(command) => {
                         self.draw_hit(row.action, r, hits, true, accent, false);
+                        if matches!(command, Command::DateSettings) {
+                            let sample = crate::datetime::date(cfg, false);
+                            let width = (r.w - 126.0).max(10.0);
+                            g.text(&sample, Rect::new(r.x + r.w - width - 27.0, r.y, width, r.h),
+                                &f.small, MUTED, Align::Right);
+                            text.w = 96.0;
+                        }
                         g.icon('\u{E76C}', Rect::new(r.x + r.w - 19.0, r.y, 19.0, r.h), &f.icon14, MUTED);
                     }
                     _ => {}
@@ -705,6 +713,7 @@ fn activate(app: &mut App, hit: Hit) {
             }
         }
         Action::Run(command) => match command {
+            Command::DateSettings => crate::datetime::settings(options.hwnd, app),
             Command::OpenFolder => sys::open(&store::data_dir().to_string_lossy(), ""),
             Command::EditApps => sys::open("notepad.exe", &format!("\"{}\"", store::apps_path().display())),
             Command::ReloadApps => {
@@ -876,6 +885,26 @@ mod tests {
         assert!(!app.options.as_ref().unwrap().hits.iter().any(|hit| hit.action == Action::Tab(Page::Media)));
 
         click(&mut app, Action::Category(Category::Clock));
+        assert_eq!(app.options.as_ref().unwrap().hits.iter()
+            .filter(|hit| hit.action == Action::Run(Command::DateSettings)).count(), 1);
+        for &(id, example) in crate::datetime::PRESETS {
+            crate::datetime::apply_date(&mut app, example, "MM-dd ddd", false, false);
+            let format = crate::cal::NotchDateFormat::from_id(id);
+            assert_eq!(app.cfg.notch_date_format, format);
+            assert_eq!(store::load_config().notch_date_format, format);
+            assert_eq!(format.format(2026, 12, 6, 0), example);
+            for weekday in 0..7 {
+                let longest = format.format(2026, 12, 31, weekday);
+                assert!(app.gfx.text_width(&longest, &app.gfx.fonts.small) <= crate::app::COL_DATE_W);
+            }
+        }
+        crate::datetime::apply_date(&mut app, "自定义", "MM-dd ddd", true, true);
+        let cfg = store::load_config();
+        assert!(cfg.use_date_pattern && cfg.show_seconds && cfg.sync_date);
+        assert_eq!(cfg.date_pattern, "MM-dd ddd");
+        crate::datetime::apply_date(&mut app, "12月6日 星期日", "", false, false);
+        assert!(!app.cfg.use_date_pattern);
+        assert_eq!(app.cfg.date_pattern, "MM-dd ddd");
         let options = app.options.as_mut().unwrap();
         assert!(options.track.is_some() && options.scroll_max > 0.0);
         let last = options.hits.iter().find(|hit| hit.action == Action::Toggle(Switch::StateDot)).unwrap();

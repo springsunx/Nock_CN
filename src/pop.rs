@@ -101,7 +101,7 @@ impl Pop {
 
     pub fn new(hwnd: HWND, scale: f32) -> Option<Pop> {
         let gfx = Gfx::new(
-            ((POP_W + 2.0) * scale).ceil() as i32,
+            ((POP_W.max(400.0) + 2.0) * scale).ceil() as i32,
             ((POP_MAX_H + 2.0) * scale).ceil() as i32,
             scale,
         )
@@ -303,7 +303,7 @@ impl App {
     pub fn bar_hover_changed(&mut self, hot: Option<BarAct>) {
         let full_open = self.pop_kind().is_some() && !self.pop_is_tip();
         match hot {
-            Some(BarAct::Wifi) | Some(BarAct::Bluetooth) if !full_open => {
+            Some(BarAct::Wifi | BarAct::Bluetooth | BarAct::Clock) if !full_open => {
                 self.set_timer(T_TIP, 350);
             }
             _ => {
@@ -321,7 +321,7 @@ impl App {
             return;
         }
         let hot = self.bar.as_ref().and_then(|b| b.hot);
-        if let Some(k @ (BarAct::Wifi | BarAct::Bluetooth)) = hot {
+        if let Some(k @ (BarAct::Wifi | BarAct::Bluetooth | BarAct::Clock)) = hot {
             if let Some(a) = self.bar_anchor(k) {
                 self.show_tip(k, a);
             }
@@ -331,6 +331,7 @@ impl App {
     /// Small read-only box under an icon: what is connected right now.
     fn show_tip(&mut self, kind: BarAct, anchor_px: i32) {
         match kind {
+            BarAct::Clock => {},
             BarAct::Wifi => sys::wifi_status_async(self.hwnd.0 as isize),
             BarAct::Bluetooth => {
                 let _ = self.radio.tx.send(crate::radio::Req::Devices);
@@ -482,7 +483,7 @@ impl App {
             Some(k) => k,
             None => return,
         };
-        let tip_mode = self.pop_is_tip() && matches!(kind, BarAct::Wifi | BarAct::Bluetooth);
+        let tip_mode = self.pop_is_tip() && matches!(kind, BarAct::Wifi | BarAct::Bluetooth | BarAct::Clock);
         let phase = self.link_phase;
         let link_msg = self.link_msg.clone();
         let bt_busy = self.bt_busy.clone();
@@ -550,6 +551,13 @@ impl App {
         };
 
         match kind {
+            BarAct::Clock if tip_mode => {
+                let (year,m,d,wd,..)=sys::local_time();
+                for pattern in ["yyyy年M月d日 dddd", "周数  农历  节日"] {
+                    ops.push(note(crate::datetime::format(pattern,year,m,d,wd),y,th.t1));
+                    y+=25.;
+                }
+            }
             BarAct::Wifi if tip_mode => {
                 ops.push(title("Wi-Fi", y));
                 y += 28.0;

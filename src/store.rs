@@ -95,6 +95,16 @@ pub struct Config {
     #[cfg(windows)]
     pub hidden_tabs: u16,
     #[cfg(windows)]
+    pub notch_date_format: crate::cal::NotchDateFormat,
+    #[cfg(windows)]
+    pub use_date_pattern: bool,
+    #[cfg(windows)]
+    pub date_pattern: String,
+    #[cfg(windows)]
+    pub show_seconds: bool,
+    #[cfg(windows)]
+    pub sync_date: bool,
+    #[cfg(windows)]
     pub tab_order: Vec<crate::app::Page>,
     #[cfg(windows)]
     pub control_order: Vec<crate::app::ControlCard>,
@@ -208,6 +218,16 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         hidden_tabs: 0,
         #[cfg(windows)]
+        notch_date_format: crate::cal::NotchDateFormat::default(),
+        #[cfg(windows)]
+        use_date_pattern: false,
+        #[cfg(windows)]
+        date_pattern: "M月d日 dddd".into(),
+        #[cfg(windows)]
+        show_seconds: false,
+        #[cfg(windows)]
+        sync_date: false,
+        #[cfg(windows)]
         tab_order: crate::app::PAGES.to_vec(),
         #[cfg(windows)]
         control_order: crate::app::CONTROL_CARDS.to_vec(),
@@ -279,6 +299,16 @@ pub fn load_config() -> Config {
                 }
                 #[cfg(windows)]
                 "tab_order" => cfg.tab_order = parse_order(v, &crate::app::PAGES, |page| page as u8),
+                #[cfg(windows)]
+                "use_date_pattern" => cfg.use_date_pattern=on,
+                #[cfg(windows)]
+                "date_pattern" => cfg.date_pattern=v.trim().chars().take(48).collect(),
+                #[cfg(windows)]
+                "show_seconds" => cfg.show_seconds=on,
+                #[cfg(windows)]
+                "sync_date" => cfg.sync_date=on,
+                #[cfg(windows)]
+                "notch_date_format" => cfg.notch_date_format = crate::cal::NotchDateFormat::from_id(v.trim().parse().unwrap_or_default()),
                 #[cfg(windows)]
                 "control_order" => cfg.control_order = parse_order(v, &crate::app::CONTROL_CARDS, |card| card as u8),
                 #[cfg(windows)]
@@ -374,11 +404,15 @@ pub fn save_config(c: &Config) {
     );
     #[cfg(windows)]
     let text = text + &format!(
-        "tab_order={}\ncontrol_order={}\nhidden_control_cards={}\n",
+        "tab_order={}\ncontrol_order={}\nhidden_control_cards={}\nnotch_date_format={}\n",
         format_order(c.tab_order.iter().map(|&page| page as u8)),
         format_order(c.control_order.iter().map(|&card| card as u8)),
         c.hidden_control_cards,
+        c.notch_date_format as u8,
     );
+    #[cfg(windows)]
+    let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\n",
+        b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date));
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
 
