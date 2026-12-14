@@ -15,6 +15,7 @@ use crate::sys;
 use crate::text_input;
 
 const POP_W: f32 = 300.0;
+pub(crate) const PANEL_TIP_HEIGHT: f32 = 26.0;
 const POP_MAX_H: f32 = 340.0;
 const GAP: f32 = 4.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -355,13 +356,13 @@ impl App {
         self.raise_windows();
     }
 
-    pub(crate) fn show_panel_tip(&mut self, label: &str, anchor: i32, anchor_bottom: i32) {
+    pub(crate) fn show_panel_tip(&mut self, label: &str, anchor: i32, top: i32) {
         let Some(p) = self.pop.as_mut() else { return };
         if p.kind.is_some() {
             return;
         }
         let g = &p.gfx;
-        let (w, h) = (g.text_width(label, &g.fonts.small).ceil() + 20.0, 26.0);
+        let (w, h) = ((g.text_width(label, &g.fonts.small).ceil() + 20.0).min(400.0), PANEL_TIP_HEIGHT);
         let (pw, ph) = ((w * self.scale).round() as i32, (h * self.scale).round() as i32);
         if g.begin(pw, ph).is_err() {
             return;
@@ -372,7 +373,7 @@ impl App {
         g.text(label, box_rect, &g.fonts.small, Color::white(0.96), Align::Center);
         let _ = g.end();
         let x = (anchor - pw / 2).clamp(self.mon.left, (self.mon.right - pw).max(self.mon.left));
-        let y = anchor_bottom + (GAP * self.scale).round() as i32;
+        let y = top.clamp(self.mon.top, (self.mon.bottom - ph).max(self.mon.top));
         let _ = g.present(p.hwnd, x, y, pw, ph);
         p.panel_tip = true;
         unsafe { let _ = ShowWindow(p.hwnd, SW_SHOWNOACTIVATE); }

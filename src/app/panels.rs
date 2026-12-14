@@ -2,8 +2,106 @@ use super::*;
 use crate::{extras, forms};
 use std::io::Read;
 use windows::Win32::UI::Shell::{
-    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO,
+    SHEmptyRecycleBinW, SHObjectProperties, SHQueryRecycleBinW, SHOP_FILEPATH, SHQUERYRBINFO,
 };
+
+pub struct Preview {
+    pub title: String,
+    pub info: String,
+    image: Option<ImageWindow>,
+    pub lines: Vec<String>,
+    pub line: usize,
+}
+
+// Only keep the layered window during a preview. UpdateLayeredWindow retains
+// its surface, so the decoder and full-monitor drawing buffer can drop immediately.
+struct ImageWindow(HWND);
+
+impl Drop for ImageWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+unsafe extern "system" fn image_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_CLOSE => {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                let _ = PostMessageW(Some(owner), WM_PREVIEW_CLOSE, WPARAM(hwnd.0 as usize), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn image_rect(w: f32, h: f32, iw: f32, ih: f32) -> Rect {
+    let scale = (w / iw).min(h / ih);
+    let (width, height) = (iw * scale, ih * scale);
+    Rect::new((w - width) / 2., (h - height) / 2., width, height)
+}
+
+impl ImageWindow {
+    fn open(owner: HWND, monitor: RECT, path: &str) -> Option<Self> {
+        let (w, h) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let bytes = read_image_bytes(path)?;
+        let gfx = Gfx::new(w, h, 1.).ok()?;
+        let image = gfx.thumbnail(&bytes, w.max(h) as u32).ok()?;
+        let size = unsafe { image.GetSize() };
+        if size.width <= 0. || size.height <= 0. {
+            return None;
+        }
+        let dest = image_rect(w as f32, h as f32, size.width, size.height);
+        gfx.begin(w, h).ok()?;
+        gfx.fill_rrect(Rect::new(0., 0., w as f32, h as f32), 0., Color(0.045, 0.045, 0.045, 1.));
+        gfx.draw_bitmap(&image, dest, 0., 1.);
+        gfx.end().ok()?;
+        unsafe {
+            let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?.into();
+            let class = w!("NockShelfImage");
+            let wc = WNDCLASSW {
+                hInstance: instance,
+                lpszClassName: class,
+                lpfnWndProc: Some(image_proc),
+                hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return None;
+            }
+            let window = Self(
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                    class,
+                    w!(""),
+                    WS_POPUP,
+                    monitor.left,
+                    monitor.top,
+                    w,
+                    h,
+                    Some(owner),
+                    None,
+                    Some(instance),
+                    None,
+                )
+                .ok()?,
+            );
+            gfx.present(window.0, monitor.left, monitor.top, w, h).ok()?;
+            // Keep the owner focused to receive the matching key-up.
+            if !owner.is_invalid() && IsWindowVisible(owner).as_bool() {
+                let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+            }
+            Some(window)
+        }
+    }
+}
+
 fn read_image_bytes(path: &str) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     let limit = 16 * 1024 * 1024;
@@ -12,6 +110,17 @@ fn read_image_bytes(path: &str) -> Option<Vec<u8>> {
 }
 
 impl App {
+    pub(crate) fn fullscreen_preview(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.image.is_some())
+    }
+
+    pub(crate) fn dismiss_image(&mut self, hwnd: HWND) {
+        if self.preview.as_ref().and_then(|p| p.image.as_ref()).is_some_and(|image| image.0 == hwnd) {
+            self.close_preview();
+            self.render();
+        }
+    }
+
     pub fn grid_items(&self) -> impl Iterator<Item = (usize, &AppEntry)> {
         let matches = crate::shelf::name_matcher(&self.grid_filter);
         self.apps.iter().enumerate().filter(move |(_, e)| self.grid_filter.is_empty() || matches(&e.name))
@@ -201,12 +310,161 @@ impl App {
                 });
                 store::save_todos(&self.todos);
             }
+            (Act::ShelfItem(i), Some(Act::ShelfItem(j) | Act::ShelfPin(j) | Act::ShelfDel(j)))
+                if i != j && self.shelf_folders.is_empty() && i.max(j) < self.shelf.len() =>
+            {
+                if self.shelf_pins.contains(&self.shelf[i]) != self.shelf_pins.contains(&self.shelf[j]) {
+                    return;
+                }
+                if self.cfg.shelf_order != 0 {
+                    let from = self.shelf[i].clone();
+                    let to = self.shelf[j].clone();
+                    self.shelf_filter.clear();
+                    let order = self.sorted_shelf().unwrap_or_default();
+                    self.shelf = order.iter().map(|&k| self.shelf[k].clone()).collect();
+                    self.cfg.shelf_order = 0;
+                    store::save_config(&self.cfg);
+                    let pos = |s: &String| self.shelf.iter().position(|p| p == s);
+                    if let Some((a, b)) = pos(&from).zip(pos(&to)) {
+                        move_entry(&mut self.shelf, a, b);
+                    }
+                } else {
+                    move_entry(&mut self.shelf, i, j);
+                }
+                self.clear_shelf_selection();
+                self.shelf_changed();
+            }
             _ => {}
         }
+    }
+    pub(super) fn sorted_shelf(&self) -> Option<Vec<usize>> {
+        let root = self.shelf_folders.is_empty();
+        let paths = self.shelf_entries();
+        let mut indices = if !self.shelf_filter.trim().is_empty() {
+            crate::shelf::matching_indices(paths, &self.shelf_filter)
+        } else if self.cfg.shelf_order == 0 && (!root || self.shelf_pins.is_empty()) {
+            return None;
+        } else {
+            (0..paths.len()).collect()
+        };
+        let name =
+            |i: usize| Path::new(&paths[i]).file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        match self.cfg.shelf_order {
+            1 => indices.sort_by_cached_key(|&i| name(i)),
+            2 => indices.sort_by_cached_key(|&i| (extras::extension(&paths[i]), name(i))),
+            3 => indices
+                .sort_by_cached_key(|&i| std::cmp::Reverse(std::fs::metadata(&paths[i]).map_or(0, |m| m.len()))),
+            4 => indices.sort_by_cached_key(|&i| {
+                std::cmp::Reverse(std::fs::metadata(&paths[i]).and_then(|m| m.modified()).ok())
+            }),
+            _ => {}
+        }
+        if root {
+            indices.sort_by_key(|&i| !self.shelf_pins.contains(&paths[i]));
+        }
+        Some(indices)
+    }
+    pub(super) fn choose_sort(&mut self) {
+        self.modal_open = true;
+        let id = forms::menu(
+            self.hwnd,
+            &[(1, "默认顺序"), (2, "名称"), (3, "类型"), (4, "大小（从大到小）"), (5, "修改时间（最新优先）")],
+        );
+        self.mouse_down = false;
+        self.modal_open = false;
+        if id > 0 {
+            self.cfg.shelf_order = (id - 1) as u8;
+            store::save_config(&self.cfg);
+            self.shelf_row = 0;
+            self.clear_shelf_selection();
+            self.update_shelf_matches();
+            self.load_shelf_icons();
+            self.render();
+        }
+    }
+    pub(super) fn refresh_shelf(&mut self) {
+        if self.entry_search {
+            self.finish_entry(true, false);
+        }
+        let query = self.shelf_filter.clone();
+        self.show_shelf_level(self.shelf_folders.len());
+        self.set_shelf_filter(query);
+    }
+    pub(super) fn undo_shelf(&mut self) {
+        if !self.shelf_folders.is_empty() || self.shelf_undo.is_empty() {
+            return;
+        }
+        for (i, p, pinned) in self.shelf_undo.drain(..) {
+            if pinned {
+                self.shelf_pins.insert(p.clone());
+            }
+            if !self.shelf.iter().any(|q| q.eq_ignore_ascii_case(&p)) {
+                self.shelf.insert(i.min(self.shelf.len()), p);
+            }
+        }
+        self.clear_shelf_selection();
+        self.shelf_changed();
+    }
+    pub(super) fn preview_item(&mut self, i: usize) {
+        let Some(p) = self.shelf_entries().get(i) else { return };
+        let path = Path::new(p);
+        let title = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let meta = path.metadata().ok();
+        let info = match &meta {
+            None => "路径失效或暂时不可访问".into(),
+            Some(m) if m.is_dir() => "文件夹".into(),
+            Some(m) => format!("{} 字节", m.len()),
+        };
+        let ext = extras::extension(p);
+        let mut image = None;
+        let mut lines = vec![p.clone(), "右键选择「文件信息」查看详细属性".into()];
+        if meta.is_some_and(|m| m.is_file()) {
+            if ["jpg", "jpeg", "png", "bmp", "gif", "ico", "webp", "tiff"].contains(&ext.as_str()) {
+                image = ImageWindow::open(self.hwnd, self.mon, p);
+                if image.is_none() {
+                    lines.push("无法预览此图片（最大 16 MB）".into());
+                }
+            } else if [
+                "txt", "md", "log", "json", "ini", "xml", "csv", "html", "rs", "py", "js", "css", "toml", "yaml",
+                "yml", "ts", "sql", "srt",
+            ]
+            .contains(&ext.as_str())
+            {
+                let mut buf = vec![];
+                if std::fs::File::open(p).and_then(|f| f.take(65536).read_to_end(&mut buf)).is_ok() {
+                    lines.clear();
+                    let content = String::from_utf8_lossy(&buf);
+                    for line in content.trim_start_matches('\u{feff}').lines() {
+                        let mut chunk = String::new();
+                        let mut width = 0;
+                        for c in line.chars() {
+                            width += if c.is_ascii() { 1 } else { 2 };
+                            if width > 72 {
+                                lines.push(std::mem::take(&mut chunk));
+                                width = 2;
+                            }
+                            chunk.push(c);
+                        }
+                        lines.push(chunk);
+                    }
+                    if buf.len() == 65536 {
+                        lines.push("仅显示前 64 KB".into());
+                    }
+                }
+            }
+        }
+        self.cancel_panel_tip();
+        self.preview = Some(Preview { title, info, image, lines, line: 0 });
+        self.render();
     }
     pub(crate) fn context_menu(&mut self, x: i32, y: i32) -> bool {
         if !self.expanded || self.modal_open {
             return false;
+        }
+        if self.preview_hold.is_some() {
+            self.close_preview();
+            self.render();
+            return true;
         }
         self.cancel_panel_tip();
         let act = self.hit_at(x as f32 / self.scale, y as f32 / self.scale);
@@ -225,9 +483,93 @@ impl App {
             Some(Act::TodoEdit(i) | Act::TodoToggle(i) | Act::TodoFocus(i) | Act::TodoDel(i)) => {
                 self.edit_task(Some(i))
             }
+            Some(Act::ShelfItem(i) | Act::ShelfPin(i) | Act::ShelfDel(i)) => {
+                if self.entry_search {
+                    self.finish_entry(true, false);
+                }
+                self.focus_panel();
+                let Some(p) = self.shelf_entries().get(i).cloned() else {
+                    return true;
+                };
+                if !self.shelf_selection.contains(&i) {
+                    self.shelf_selection = vec![i];
+                }
+                self.render();
+                let items = [(1, "打开"), (3, "打开所在位置"), (4, "复制文件"), (5, "复制路径"), (6, "文件信息…")];
+                self.modal_open = true;
+                match forms::menu(h, &items) {
+                    1 => self.shelf_open(self.shelf_selection.clone()),
+                    3 => sys::open("explorer.exe", &format!("/select,\"{p}\"")),
+                    4 => {
+                        crate::shelf::copy_files(&self.selected_paths());
+                    }
+                    5 => {
+                        sys::set_clipboard_text(h, &self.selected_paths().join("\r\n"));
+                    }
+                    6 => unsafe {
+                        if !SHObjectProperties(Some(h), SHOP_FILEPATH, &HSTRING::from(p), PCWSTR::null()).as_bool()
+                        {
+                            forms::warn(h, "无法读取文件属性，路径可能已失效");
+                        }
+                    },
+                    _ => {}
+                }
+                self.modal_open = false;
+            }
             _ => return false,
         }
         self.render();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "Uses a hidden Windows owner to verify the image overlay and native mouse messages"]
+    fn preview_window_dismisses_with_right_button() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let owner = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("Static"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let bounds = RECT { left: 0, top: 0, right: 960, bottom: 540 };
+            let window = ImageWindow::open(owner, bounds, "assets/icon256.png").unwrap();
+            let hwnd = window.0;
+            let mut actual = RECT::default();
+            GetWindowRect(hwnd, &mut actual).unwrap();
+            assert_eq!(actual, bounds);
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            assert_eq!(GetWindow(hwnd, GW_OWNER).unwrap(), owner);
+            SendMessageW(hwnd, WM_RBUTTONUP, None, None);
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, Some(owner), WM_PREVIEW_CLOSE, WM_PREVIEW_CLOSE, PM_REMOVE).as_bool());
+            assert_eq!(msg.wParam.0, hwnd.0 as usize);
+            drop(window);
+            assert!(!IsWindow(Some(hwnd)).as_bool());
+            DestroyWindow(owner).unwrap();
+        }
+    }
+
+    #[test]
+    fn fullscreen_fit_preserves_aspect_and_centers() {
+        let portrait = image_rect(1920., 1080., 1000., 2000.);
+        assert_eq!((portrait.x, portrait.y, portrait.w, portrait.h), (690., 0., 540., 1080.));
+        let wide = image_rect(1080., 1920., 800., 400.);
+        assert_eq!((wide.x, wide.y, wide.w, wide.h), (0., 690., 1080., 540.));
     }
 }

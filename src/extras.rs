@@ -411,3 +411,15 @@ mod tests {
         assert!(!is_web("file:///C:/Windows"));
     }
 }
+
+pub fn file_info(path: &str) -> String {
+    let Ok(meta) = std::fs::metadata(path) else { return format!("暂时不可访问 · {path}") };
+    let size = if meta.is_dir() { "文件夹".into() } else { format!("{} 字节", meta.len()) };
+    let time = meta
+        .modified()
+        .ok()
+        .and_then(|v| v.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|v| Schedule { due: v.as_secs() as i64 + cal::now().1, ..Default::default() }.datetime())
+        .unwrap_or_default();
+    format!("{size} · {time} · {path}")
+}

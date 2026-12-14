@@ -331,6 +331,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = ScreenToClient(hwnd, &mut p);
             a.on_wheel(delta, p.x, p.y);
         }
+        WM_KEYUP if wp.0 == VK_SPACE.0 as usize => a.release_preview_key(),
+        WM_KEYDOWN if wp.0 == VK_SPACE.0 as usize && lp.0 & (1 << 30) != 0 && !a.is_entering() => {}
         WM_KEYDOWN if a.on_shelf_key(wp.0 as u16) => {}
         WM_CHAR => a.on_char(wp.0 as u16),
         WM_KILLFOCUS => a.on_kill_focus(),
@@ -360,6 +362,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             sys::reserve_top(hwnd, &RECT::default(), 0);
             PostQuitMessage(0)
         }
+        m if m == app::WM_PREVIEW_CLOSE => a.dismiss_image(HWND(wp.0 as *mut _)),
         m if m == app::WM_FRAME => a.on_frame(),
         m if m == media::WM_MEDIA => a.on_media(),
         m if m == player_volume::WM_PLAYER_VOLUME => a.on_player_volume(),
@@ -545,6 +548,7 @@ mod tests {
             ("update", sys::WM_UPDATE),
             ("mic", sys::WM_MIC),
             ("frame", app::WM_FRAME),
+            ("preview close", app::WM_PREVIEW_CLOSE),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {

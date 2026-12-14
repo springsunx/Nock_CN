@@ -62,6 +62,7 @@ pub(crate) fn wheel_volume(level: f32, delta: i32) -> f32 {
 pub const WM_FRAME: u32 = 0x8000 + 12; // WM_APP + 12
 pub const WM_SHELF_FOLDER: u32 = 0x8000 + 14;
 pub const WM_DISK_SPACE: u32 = 0x8000 + 15;
+pub const WM_PREVIEW_CLOSE: u32 = WM_APP + 39;
 
 /// Seconds a page cross-fade takes.
 const PAGE_FADE_S: f32 = 0.20;
@@ -136,6 +137,7 @@ const T_PANEL_TIP: usize = 24;
 const T_LAUNCH_HOTKEY: usize = 25;
 const T_CONTROL_SORT: usize = 26;
 const T_DESKTOP_REFRESH: usize = 27;
+const T_SHELF_PREVIEW: usize = 28;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
@@ -285,8 +287,13 @@ pub enum Act {
     TodoScroll,
     AppWebsite,
     GridClear,
+    ShelfSort,
+    ShelfRefresh,
+    ShelfUndo,
+    PreviewClose,
     /// Shelf tab: press on the n-th file (click opens it, dragging takes it out) / remove it / remove all
     ShelfItem(usize),
+    ShelfPin(usize),
     ShelfDel(usize),
     ShelfClear,
     ShelfAdd,
@@ -543,6 +550,10 @@ pub struct App {
     pub show_done: bool,
     pub todo_undo: Option<(usize, Todo)>,
     pub grid_filter: String,
+    pub shelf_pins: HashSet<String>,
+    pub shelf_undo: Vec<(usize,String,bool)>,
+    pub preview: Option<panels::Preview>,
+    preview_hold: Option<usize>,
     pub recycle_available: Option<bool>,
     pub traffic: crate::extras::Traffic,
     pub entering: Option<Vec<u16>>,
@@ -757,6 +768,11 @@ impl App {
             show_done: false,
             todo_undo: None,
             grid_filter: String::new(),
+            shelf_pins: std::fs::read_to_string(store::data_dir().join("shelf_pins.txt"))
+                .unwrap_or_default().lines().map(String::from).collect(),
+            shelf_undo: Vec::new(),
+            preview: None,
+            preview_hold: None,
             recycle_available: None,
             traffic: Default::default(),
             entering: None,
@@ -829,6 +845,7 @@ impl App {
         sys::watch_mic(hwnd.0 as isize);
         sys::watch_mic_sessions(hwnd.0 as isize);
         a.load_app_icons();
+        a.update_shelf_matches();
         a.load_shelf_icons();
         a.snap_tab();
         let (w, h) = a.target_size();
@@ -1348,6 +1365,14 @@ impl App {
                 }
             }
             T_PEEK => self.on_peek_tick(),
+            T_SHELF_PREVIEW => {
+                self.kill_timer(T_SHELF_PREVIEW);
+                if let Some(index) = self.preview_hold {
+                    if self.can_focus_shelf() && !self.is_entering() && !self.modal_open && self.drag.is_none() {
+                        self.preview_item(index);
+                    }
+                }
+            }
             T_CONTROL_SORT => {
                 if matches!(self.drag,Some(Drag::Reorder{moved:true,..})) {
                     self.scroll_reorder();
@@ -1480,7 +1505,7 @@ impl App {
     fn can_auto_close(&self) -> bool {
         self.expanded && self.cfg.auto_close && !self.pinned && self.entering.is_none()
             && self.drag.is_none() && self.shelf_press.is_none() && self.shelf_box.is_none()
-            && !self.modal_open
+            && !self.modal_open && self.preview_hold.is_none()
             && !self.shelf_out && !self.shelf_hover && !self.apps_drop_hover
     }
 
@@ -1509,8 +1534,11 @@ impl App {
             } else if self.page == Page::Stats {
                 self.stat_mem = sys::memory_usage();
                 self.refresh_disks();
+            } else if self.page == Page::Shelf {
+                self.load_shelf_icons();
             }
         } else {
+            self.close_preview();
             self.status_options = false;
             self.page_t = 1.0;
             self.finish_entry(false, false);
@@ -1921,9 +1949,25 @@ impl App {
         }
         if let Some(press) = self.shelf_press {
             if (x - press.x).hypot(y - press.y) > 6.0 {
+                if self.shelf_folders.is_empty() && self.shelf_selection.len()==1
+                    && (0.0..=EXP_W).contains(&x) && (0.0..=TALL_EXP_H).contains(&y) {
+                    self.shelf_press=None;
+                    self.drag=Some(Drag::Reorder {source:Act::ShelfItem(press.index),x:press.x,y:press.y,moved:true});
+                    self.set_timer(T_CONTROL_SORT, 320);
+                    self.apply_drag(x,y);
+                    self.render();
+                    return;
+                }
                 self.shelf_press = None;
                 unsafe { let _ = ReleaseCapture(); }
                 self.shelf_drag_out(press.index);
+                return;
+            }
+        }
+        if let Some(Drag::Reorder {source: Act::ShelfItem(i),..})=self.drag {
+            if x < 0. || x > EXP_W || y < 0. || y > TALL_EXP_H {
+                self.cancel_pointer_drag();
+                self.shelf_drag_out(i);
                 return;
             }
         }
@@ -1984,13 +2028,28 @@ impl App {
             (cursor.x - bounds.left) as f32 / self.scale,
             (cursor.y - bounds.top) as f32 / self.scale,
         ) {
-            let anchor = panel_tip_anchor(act, hit, bounds, self.scale);
-            self.show_panel_tip(label, anchor.x, anchor.y);
+            let anchor = panel_tip_anchor(hit, bounds, self.scale, cursor.x);
+            if let Act::ShelfItem(i) = act {
+                if let Some(p) = self.shelf_entries().get(i) {
+                    let text = crate::extras::file_info(p);
+                    self.show_panel_tip(&text, anchor.x, anchor.y);
+                }
+            } else {
+                self.show_panel_tip(label, anchor.x, anchor.y);
+            }
         }
     }
 
     fn panel_tip_text(&self) -> Option<&'static str> {
         match self.hot {
+            Some(Act::ShelfItem(_)) => Some("文件信息"),
+            Some(Act::ShelfPin(i)) => self.shelf.get(i).map(|path| {
+                if self.shelf_pins.contains(path) { "取消固定" } else { "固定到顶部" }
+            }),
+            Some(Act::ShelfDel(_)) => Some("从暂存区移除"),
+            Some(Act::ShelfRefresh) => Some("刷新目录 (F5)"),
+            Some(Act::ShelfClear) => Some("清空未固定的暂存记录"),
+            Some(Act::ShelfSort) => Some("更改排序方式"),
             Some(Act::Launch(_)) => Some("拖动排序 · 右键编辑"),
             Some(Act::TodoEdit(_)) => Some("点击编辑或设置提醒 · 拖动排序"),
             Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
@@ -2084,7 +2143,7 @@ impl App {
             } else {
                 self.do_act(act, x);
             }
-        } else if self.can_focus_shelf() && !self.shelf_hover && self.shelf_visible_count() != 0
+        } else if self.preview.is_none() && self.can_focus_shelf() && !self.shelf_hover && self.shelf_visible_count() != 0
             && crate::ui::SHELF_GRID.contains(x, y)
         {
             self.begin_shelf_box(x, y, shelf_modifiers().0);
@@ -2096,6 +2155,10 @@ impl App {
 
     pub fn on_lbutton_double_click(&mut self, px: i32, py: i32) {
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
+        // The first click may have moved a different item under the pointer.
+        if matches!(self.hit_at(x, y), Some(Act::ShelfPin(_) | Act::ShelfDel(_))) {
+            return;
+        }
         if self.can_focus_shelf() && self.cfg.shelf_double_click && shelf_modifiers() == (false, false) {
             if let Some(Act::ShelfItem(i)) = self.hit_at(x, y) {
                 if self.shelf_selection.as_slice() == [i] {
@@ -2272,6 +2335,11 @@ impl App {
                 // scrolling up cycles the idle extra
                 self.cycle_next();
             }
+            return;
+        }
+        if let Some(preview) = &mut self.preview {
+            preview.line=if delta<0 {(preview.line+3).min(preview.lines.len().saturating_sub(10))}else{preview.line.saturating_sub(3)};
+            self.render();
             return;
         }
         if self.drag.is_none() && self.hit_at(x, y) == Some(Act::MediaVolume) {
@@ -2492,6 +2560,7 @@ impl App {
             self.control_options = false;
             self.control_scroll = self.control_scroll.min(self.max_control_row());
         }
+        self.close_preview();
         self.prev_page = self.page;
         self.page = p;
         self.page_t = if self.expanded { 0.0 } else { 1.0 };
@@ -2747,6 +2816,10 @@ impl App {
                 self.app_grid_row=0;
                 self.load_app_icons();
             }
+            Act::ShelfSort => self.choose_sort(),
+            Act::ShelfRefresh => self.refresh_shelf(),
+            Act::ShelfUndo => self.undo_shelf(),
+            Act::PreviewClose => self.close_preview(),
             Act::AppAdd => {
                 if self.entry_search {self.finish_entry(true,false);}
                 self.picking = true;
@@ -2848,12 +2921,23 @@ impl App {
                 }
             }
             Act::ShelfItem(i) => self.select_shelf_item(i, false, false),
+            Act::ShelfPin(i) => {
+                if self.shelf_folders.is_empty() {
+                    if let Some(path) = self.shelf.get(i) {
+                        if !self.shelf_pins.remove(path) {
+                            self.shelf_pins.insert(path.clone());
+                        }
+                        self.hot = None;
+                        self.shelf_row = 0;
+                        self.shelf_changed();
+                    }
+                }
+            }
             Act::ShelfDel(i) => self.shelf_remove(&[i]),
             Act::ShelfClear => {
                 if self.shelf_folders.is_empty() {
-                    self.shelf.clear();
-                    self.clear_shelf_selection();
-                    self.shelf_changed();
+                    let items:Vec<_>=self.shelf.iter().enumerate().filter(|(_,p)|!self.shelf_pins.contains(*p)).map(|(i,_)|i).collect();
+                    self.shelf_remove(&items);
                 }
             }
             Act::ShelfAdd => self.open_shelf_picker(),
@@ -3292,6 +3376,7 @@ impl App {
 
     /// Our window lost focus while typing a task: cancel quietly.
     pub fn on_kill_focus(&mut self) {
+        self.release_preview_key();
         if text_input::menu_open() { return; }
         if !self.modal_open {
             self.release_panel_focus(false);
@@ -3703,15 +3788,14 @@ impl App {
     }
 
     fn update_shelf_matches(&mut self) {
-        self.shelf_matches = (!self.shelf_filter.trim().is_empty())
-            .then(|| crate::shelf::matching_indices(self.shelf_entries(), &self.shelf_filter));
+        self.shelf_matches = self.sorted_shelf();
         self.shelf_row = self.shelf_row.min(self.max_shelf_row());
     }
 
     fn clear_shelf_selection(&mut self) {
         self.shelf_selection.clear();
         self.shelf_anchor = None;
-        if matches!(self.hot, Some(Act::ShelfItem(_) | Act::ShelfDel(_))) {
+        if matches!(self.hot, Some(Act::ShelfItem(_) | Act::ShelfPin(_) | Act::ShelfDel(_))) {
             self.hot = None;
         }
     }
@@ -3786,7 +3870,7 @@ impl App {
             return false;
         }
         self.shelf_row = row;
-        if matches!(self.hot, Some(Act::ShelfItem(_) | Act::ShelfDel(_))) {
+        if matches!(self.hot, Some(Act::ShelfItem(_) | Act::ShelfPin(_) | Act::ShelfDel(_))) {
             self.hot = None;
         }
         self.load_shelf_icons();
@@ -3802,7 +3886,7 @@ impl App {
                     unsafe { let _ = DestroyIcon(handle); }
                     bitmap
                 });
-                ShelfTile { icon, kind: crate::shelf::item_type(path) }
+                ShelfTile { icon, kind: if !path.exists() {"失效"}else{crate::shelf::item_type(path)} }
             })
             .collect();
     }
@@ -3810,6 +3894,8 @@ impl App {
     fn shelf_changed(&mut self) {
         self.update_shelf_matches();
         store::save_shelf(&self.shelf);
+        let pins:Vec<_>=self.shelf.iter().filter(|p|self.shelf_pins.contains(*p)).cloned().collect();
+        let _=std::fs::write(store::data_dir().join("shelf_pins.txt"),pins.join("\n"));
         self.load_shelf_icons();
     }
 
@@ -3917,6 +4003,10 @@ impl App {
     fn shelf_remove(&mut self, indices: &[usize]) {
         if !self.shelf_folders.is_empty() { return; }
         let indices: HashSet<_> = indices.iter().copied().collect();
+        let removed:Vec<_>=self.shelf.iter().enumerate().filter(|(i,_)|indices.contains(i))
+            .map(|(i,p)|(i,p.clone(),self.shelf_pins.remove(p))).collect();
+        if removed.is_empty(){return;}
+        self.shelf_undo=removed;
         let mut index = 0;
         self.shelf.retain(|_| {
             let keep = !indices.contains(&index);
@@ -3932,8 +4022,10 @@ impl App {
         if shift {
             let anchor = self.shelf_anchor.unwrap_or(i);
             if !ctrl { self.shelf_selection.clear(); }
-            let range: Vec<_> = self.shelf_indices().filter(|j| (anchor.min(i)..=anchor.max(i)).contains(j)).collect();
-            for j in range {
+            let order:Vec<_>=self.shelf_indices().collect();
+            let Some(end)=order.iter().position(|&k|k==i) else{return};
+            let start=order.iter().position(|&k|k==anchor).unwrap_or(end);
+            for &j in &order[start.min(end)..=start.max(end)] {
                 if !self.shelf_selection.contains(&j) {
                     self.shelf_selection.push(j);
                 }
@@ -4034,8 +4126,30 @@ impl App {
             .map(|(_, path)| path.clone()).collect()
     }
 
+    fn close_preview(&mut self) {
+        self.kill_timer(T_SHELF_PREVIEW);
+        self.preview_hold = None;
+        self.preview = None;
+    }
+
+    pub(crate) fn release_preview_key(&mut self) {
+        if self.preview_hold.is_some() {
+            self.close_preview();
+            self.render();
+        }
+    }
+
     pub fn on_shelf_key(&mut self, vk: u16) -> bool {
-        if !self.can_focus_shelf() || self.modal_open || self.is_entering() {
+        if self.drag.is_some() && vk==VK_ESCAPE.0 {
+            self.cancel_pointer_drag();
+            return true;
+        }
+        if self.can_focus_shelf() && self.entry_search && vk==VK_F5.0 {
+            self.refresh_shelf();
+            self.render();
+            return true;
+        }
+        if !self.can_focus_shelf() || self.modal_open || self.is_entering() || self.drag.is_some() {
             return false;
         }
         if self.shelf_box.is_some() {
@@ -4051,7 +4165,25 @@ impl App {
     }
 
     fn shelf_key(&mut self, vk: u16, ctrl: bool) -> bool {
+        if self.preview_hold.is_some() {
+            if vk == VK_ESCAPE.0 {
+                self.close_preview();
+            }
+            return true;
+        }
         match (ctrl, vk) {
+            (true, 0x5A) => self.undo_shelf(),
+            (false, key) if key == VK_F5.0 => self.refresh_shelf(),
+            (false, key) if key == VK_SPACE.0 => {
+                self.preview_hold = self.shelf_selection.first().copied().or(match self.hot {
+                    Some(Act::ShelfItem(i) | Act::ShelfPin(i) | Act::ShelfDel(i)) => Some(i),
+                    _ => None,
+                });
+                if self.preview_hold.is_some() {
+                    self.cancel_panel_tip();
+                    self.set_timer(T_SHELF_PREVIEW, 180);
+                }
+            }
             (true, 0x41) => {
                 self.shelf_selection = self.shelf_indices().collect();
                 self.shelf_anchor = self.shelf_selection.first().copied();
@@ -4087,7 +4219,7 @@ impl App {
             }
         }
         if !missing.is_empty() && self.shelf_folders.is_empty() {
-            self.shelf_remove(&missing);
+            self.load_shelf_icons();
             self.render();
         }
         if self.cfg.shelf_browse_folders && files.len() == 1 && Path::new(&files[0]).is_dir() {
@@ -4123,7 +4255,7 @@ impl App {
         if !self.shelf_folders.is_empty() {
             self.show_shelf_level(self.shelf_folders.len());
         } else if !missing.is_empty() {
-            self.shelf_remove(&missing);
+            self.load_shelf_icons();
         }
         unsafe {
             let (mut pt, mut r) = (POINT::default(), RECT::default());
@@ -4379,6 +4511,7 @@ impl App {
     }
 
     pub fn on_display_change(&mut self, new_scale: f32) {
+        self.close_preview();
         self.update_monitor();
         if (new_scale - self.scale).abs() > 0.01 {
             self.rebuild_gfx(new_scale);
@@ -4464,14 +4597,18 @@ impl App {
     }
 }
 
-fn panel_tip_anchor(act: Act, hit: Rect, bounds: RECT, scale: f32) -> POINT {
+// Hit rectangles include the page offset. Prefer the adjacent edge of the control,
+// keeping footer tips inside the panel and wide list-row tips near the pointer.
+fn panel_tip_anchor(hit: Rect, bounds: RECT, scale: f32, cursor_x: i32) -> POINT {
+    let top = bounds.top + (hit.y * scale).round() as i32;
+    let bottom = bounds.top + ((hit.y + hit.h) * scale).round() as i32;
+    let gap = (4.0 * scale).round() as i32;
+    let height = (crate::pop::PANEL_TIP_HEIGHT * scale).round() as i32;
+    let above = top - gap - height;
+    let below = bottom + gap;
     POINT {
-        x: bounds.left + (hit.cx() * scale).round() as i32,
-        y: if act == Act::Options {
-            bounds.top + ((hit.y + hit.h) * scale).round() as i32
-        } else {
-            bounds.bottom
-        },
+        x: if hit.w > 180.0 { cursor_x } else { bounds.left + (hit.cx() * scale).round() as i32 },
+        y: if below + height > bounds.bottom && above >= bounds.top { above } else { below },
     }
 }
 
@@ -4585,13 +4722,19 @@ mod smart_tests {
     use super::*;
 
     #[test]
-    fn options_tip_stays_under_gear_at_both_panel_heights() {
+    fn panel_tips_follow_their_controls_at_both_heights() {
         let gear = Rect::new(EXP_W - 68.0, 8.0, 26.0, 28.0);
         for height in [EXP_H, TALL_EXP_H] {
             let bounds = RECT { left: -900, top: 100, right: 0, bottom: 100 + (height * 1.5) as i32 };
-            let tip = panel_tip_anchor(Act::Options, gear, bounds, 1.5);
-            assert_eq!((tip.x, tip.y), (-82, 154));
-            assert_eq!(panel_tip_anchor(Act::MediaVolume, gear, bounds, 1.5).y, bounds.bottom);
+            let tip = panel_tip_anchor(gear, bounds, 1.5, -80);
+            assert_eq!((tip.x, tip.y), (-82, 160));
+            let refresh = Rect::new(280.0, crate::ui::CONTENT_Y + 50.0, 52.0, 26.0);
+            let tip = panel_tip_anchor(refresh, bounds, 1.5, -450);
+            assert_eq!((tip.x, tip.y), (-441, 280));
+            let footer = Rect::new(19.0, height - 44.0, 562.0, 28.0);
+            let tip = panel_tip_anchor(footer, bounds, 1.5, -700);
+            assert_eq!(tip.x, -700);
+            assert_eq!(tip.y + 39, bounds.bottom - 72);
         }
     }
 
@@ -5229,7 +5372,11 @@ mod preview {
         assert_eq!(a.shelf_filter, "");
         a.set_shelf_filter("xqqd".into());
         assert_eq!(a.shelf_visible_count(), 1);
+        a.render();
         assert!(a.rect_of(Act::ShelfClear).is_none());
+        assert!(a.rect_of(Act::ShelfItem(0)).is_some());
+        assert!(a.rect_of(Act::ShelfPin(0)).is_none());
+        assert!(a.rect_of(Act::ShelfDel(0)).is_none());
         assert!(a.shelf_key(0x41, true));
         assert!(a.shelf_key(VK_DELETE.0, false));
         assert!(document.is_file());
@@ -5597,6 +5744,142 @@ mod preview {
     }
 
     #[test]
+    #[ignore = "requires an isolated Windows drawing profile"]
+    fn enhanced_panels() {
+        let profile=std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(),Some(&profile));
+        unsafe {CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap()};
+        let mut a=App::new(HWND::default(),1.).unwrap();
+        a.expanded=true;
+        a.sw=Spring::new(EXP_W);
+        a.sh=Spring::new(TALL_EXP_H);
+        let drag=|a:&mut App,from:Act,to:Act|{
+            a.render();
+            let start=a.rect_of(from).unwrap();
+            let end=a.rect_of(to).unwrap();
+            a.on_lbutton_down(start.cx() as i32,start.cy() as i32);
+            a.on_mouse_move(end.cx() as i32,end.cy() as i32);
+            a.on_lbutton_up(end.cx() as i32,end.cy() as i32);
+        };
+        a.page=Page::Apps;
+        let image=std::env::current_dir().unwrap().join("assets/icon256.png").to_string_lossy().to_string();
+        let entry=AppEntry{name:"在线监控".into(),target:"browser.exe".into(),args:"http://192.0.2.1:8080/".into(),icon:image.clone()};
+        let key=AppEntry{name:"快捷键".into(),target:"hotkey:Ctrl+Alt+K".into(),args:String::new(),icon:String::new()};
+        assert!(a.update_apps(vec![key,entry]));
+        drag(&mut a,Act::Launch(0),Act::Launch(1));
+        assert!(a.pending_hotkey.is_none()&&a.expanded);
+        assert_eq!(store::load_apps()[0].icon,image);
+        assert!(a.app_icons[0].is_some());
+        a.grid_filter="zxjk".into();
+        assert_eq!(a.grid_items().next().unwrap().0,0);
+        a.grid_filter="zaixianjiankong".into();
+        assert_eq!(a.grid_items().count(),1);
+        a.app_list=Some(vec![("在线监控".into(),"id".into())]);
+        a.app_filter="zxjk".into();
+        assert_eq!(a.app_view().len(),1);
+        a.page=Page::Todo;
+        for i in 0..10 {
+            a.do_act(Act::TodoAdd,0.);
+            a.paste_editor_text(a.hwnd,&format!("事项 {i}"));
+            a.finish_entry(true,false);
+        }
+        assert_eq!(store::load_todos().len(),10);
+        assert_eq!(a.todo_row,5);
+        assert!(a.todo_undo.is_none());
+        a.timer_todo=Some(6);
+        a.todos[6].schedule=crate::extras::Schedule{due:1900000020,repeat:2,notified:false};
+        drag(&mut a,Act::TodoEdit(6),Act::TodoEdit(8));
+        assert_eq!(a.timer_task(),Some("事项 6"));
+        assert_eq!(store::load_todos()[8].schedule.repeat,2);
+        a.do_act(Act::TodoDel(5),0.);
+        a.do_act(Act::TodoUndo,0.);
+        assert_eq!(a.timer_task(),Some("事项 6"));
+        a.do_act(Act::TodoToggle(7),0.);
+        assert_eq!(a.todo_items().count(),9);
+        a.do_act(Act::TodoExpand,0.);
+        assert!(a.todo_items().last().unwrap().1.done);
+        a.page=Page::Shelf;
+        let paths:Vec<_>=["a.txt","b.txt","c.txt"].iter().map(|name|{
+            let p=PathBuf::from(&profile).join(name);
+            std::fs::write(&p,"测试文本").unwrap();
+            p.to_string_lossy().into_owned()
+        }).collect();
+        a.shelf_add(paths.clone());
+        drag(&mut a,Act::ShelfItem(0),Act::ShelfItem(2));
+        assert_eq!(store::load_shelf()[2],paths[0]);
+        a.shelf_pins.insert(paths[2].clone());
+        a.shelf_changed();
+        a.cfg.shelf_order=1;
+        a.refresh_shelf();
+        assert_eq!(a.shelf_indices().collect::<Vec<_>>(),[1,2,0]);
+        a.select_shelf_item(1,false,false);
+        a.select_shelf_item(2,false,true);
+        assert_eq!(a.shelf_selection,[1,2]);
+        a.do_act(Act::ShelfClear,0.);
+        assert_eq!(store::load_shelf(),[paths[2].clone()]);
+        a.shelf_key(0x5a,true);
+        assert_eq!(a.shelf.len(),3);
+        a.shelf_selection=vec![1];
+        a.shelf_key(VK_SPACE.0, false);
+        assert!(a.preview.is_none());
+        a.release_preview_key();
+        a.on_timer(T_SHELF_PREVIEW);
+        assert!(a.preview.is_none());
+        a.shelf_key(VK_SPACE.0, false);
+        a.on_timer(T_SHELF_PREVIEW);
+        a.shelf_key(VK_SPACE.0, false);
+        assert_eq!(a.preview.as_ref().unwrap().lines[0], "测试文本");
+        a.release_preview_key();
+        assert!(a.preview.is_none() && a.preview_hold.is_none());
+        a.shelf_key(VK_SPACE.0, false);
+        a.on_timer(T_SHELF_PREVIEW);
+        assert!(a.context_menu(120, 130));
+        assert!(a.preview.is_none() && a.preview_hold.is_none());
+        a.on_timer(T_SHELF_PREVIEW);
+        assert!(a.preview.is_none());
+        a.shelf_key(VK_SPACE.0, false);
+        a.on_timer(T_SHELF_PREVIEW);
+        a.on_kill_focus();
+        assert!(a.preview.is_none() && a.preview_hold.is_none());
+        a.shelf_add(vec![image.clone(),PathBuf::from(&profile).join("missing.txt").to_string_lossy().into_owned()]);
+        a.shelf_selection=vec![3];
+        a.shelf_key(VK_SPACE.0, false);
+        a.on_timer(T_SHELF_PREVIEW);
+        assert!(a.fullscreen_preview());
+        assert!(!a.can_auto_close());
+        a.release_preview_key();
+        assert!(!a.fullscreen_preview());
+        a.shelf_key(VK_SPACE.0, false);
+        a.on_timer(T_SHELF_PREVIEW);
+        assert!(a.fullscreen_preview());
+        a.shelf_key(VK_ESCAPE.0, false);
+        assert!(a.preview.is_none() && a.preview_hold.is_none());
+        a.shelf_key(VK_F5.0,false);
+        assert!(a.shelf_tiles.iter().any(|t|t.kind=="失效"));
+        let b=App::new(HWND::default(),1.).unwrap();
+        assert!(b.shelf_pins.contains(&paths[2]));
+        assert_eq!(b.shelf.len(),5);
+        a.cfg.use_date_pattern=true;
+        a.cfg.date_pattern="yyyy年M月d日 dddd 农历".into();
+        a.cfg.sync_date=true;
+        a.cfg.show_seconds=true;
+        a.refresh_clock();
+        let cfg=store::load_config();
+        assert!(cfg.use_date_pattern && cfg.sync_date && cfg.show_seconds);
+        assert_eq!(cfg.date_pattern,a.cfg.date_pattern);
+        assert!(a.date_width()>=a.gfx.text_width(&crate::datetime::date(&a.cfg,false),&a.gfx.fonts.small));
+        a.page = Page::Stats;
+        a.sync_timers();
+        a.on_timer(T_SEC);
+        std::thread::sleep(std::time::Duration::from_millis(130));
+        a.on_timer(T_SEC);
+        assert!(a.traffic.rate.is_some());
+        a.do_act(Act::StatusCard(30), 0.);
+        assert!(!a.status_card_visible(30));
+        assert_ne!(store::load_config().hidden_status_cards & (1<<30),0);
+    }
+
+    #[test]
     #[ignore]
     fn render_pages() {
         unsafe {
@@ -5678,11 +5961,21 @@ mod preview {
             .iter()
             .map(|f| std::env::current_dir().unwrap().join(f).to_string_lossy().into_owned())
             .collect();
+        a.shelf_pins.insert(a.shelf[0].clone());
+        a.update_shelf_matches();
+        a.cfg.shelf_list_view = false;
         a.load_shelf_icons();
         render(&a, "shelf_full");
+        a.hot = Some(Act::ShelfItem(2));
+        a.hover.push((Act::ShelfItem(2), 1.0));
+        render(&a, "shelf_hovered");
+        a.hot = None;
+        a.hover.clear();
         a.cfg.shelf_list_view = true;
         a.load_shelf_icons();
+        a.hover.push((Act::ShelfDel(1), 1.0));
         render(&a, "shelf_list");
+        a.hover.clear();
         a.cfg.shelf_list_view = false;
         a.shelf_hover = true;
         render(&a, "shelf_drop");

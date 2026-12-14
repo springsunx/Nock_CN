@@ -120,6 +120,8 @@ pub struct Config {
     #[cfg(windows)]
     pub shelf_list_view: bool,
     #[cfg(windows)]
+    pub shelf_order: u8,
+    #[cfg(windows)]
     pub app_small_icons: bool,
     /// Fade the notch and bar out while a window covers the notch, and back in when it moves away.
     pub smart_hide: bool,
@@ -242,6 +244,8 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         shelf_list_view: false,
         #[cfg(windows)]
+        shelf_order: 0,
+        #[cfg(windows)]
         app_small_icons: false,
         smart_hide: false,
         auto_close: true,
@@ -288,6 +292,8 @@ pub fn load_config() -> Config {
                         cfg.hidden_status_cards = mask & 0x7fff_ffff;
                     }
                 }
+                #[cfg(windows)]
+                "shelf_order" => cfg.shelf_order = v.trim().parse().ok().filter(|&n|n<=4).unwrap_or_default(),
                 #[cfg(windows)]
                 "shelf_list_view" => cfg.shelf_list_view = on,
                 #[cfg(windows)]
@@ -411,8 +417,8 @@ pub fn save_config(c: &Config) {
         c.notch_date_format as u8,
     );
     #[cfg(windows)]
-    let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\n",
-        b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date));
+    let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\n",
+        b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order);
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
 
@@ -657,12 +663,12 @@ pub fn save_pins(pins: &[String]) {
 }
 
 /// Files parked on the Shelf tab, one full path per line. Files that have since
-/// been moved or deleted are dropped when the list is read.
+/// been moved or deleted are marked as unavailable on Windows.
 pub fn load_shelf() -> Vec<String> {
     fs::read_to_string(data_dir().join("shelf.txt"))
         .unwrap_or_default()
         .lines()
-        .filter(|p| std::path::Path::new(p).exists())
+        .filter(|p| !p.is_empty() && (cfg!(windows) || std::path::Path::new(p).exists()))
         .map(String::from)
         .collect()
 }

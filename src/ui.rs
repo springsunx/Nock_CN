@@ -1148,6 +1148,56 @@ fn panel_footer(g: &Gfx, ca: f32) {
     g.fill_rrect(Rect::new(PANEL_X, PANEL_BODY_END, PANEL_W, 1.0), 0.0, Color::white(0.14 * ca));
 }
 
+/// Shared trailing actions for history rows, shelf rows and shelf tiles.
+struct ItemActions {
+    pin: Act,
+    remove: Act,
+    pinned: bool,
+}
+
+impl ItemActions {
+    fn hover(&self, a: &App) -> f32 {
+        hot_k(a, self.pin).max(hot_k(a, self.remove))
+    }
+
+    fn draw(&self, a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, compact: bool) {
+        let g = &a.gfx;
+        let (size, y, inset) = if compact { (22.0, r.y + 2.0, 3.0) } else { (26.0, r.y + 1.0, 4.0) };
+        let remove = Rect::new(r.x + r.w - inset - size, y, size, size);
+        let pin = if compact {
+            Rect::new(remove.x, r.y + r.h - size - 1.0, size, size)
+        } else {
+            Rect::new(remove.x - size, y, size, size)
+        };
+        // Keep both hover targets even when the pointer enters directly at a corner.
+        // Register after the parent so neither button opens the item.
+        hits.push(Hit { r: pin, act: self.pin });
+        hits.push(Hit { r: remove, act: self.remove });
+        let reveal = !compact || hot(a, self.pin) || hot(a, self.remove)
+            || matches!(self.pin, Act::ShelfPin(i) if hot(a, Act::ShelfItem(i)));
+        if !reveal && !self.pinned { return; }
+        let kp = hot_k(a, self.pin);
+        let kr = hot_k(a, self.remove);
+        for (button, tint, k) in [(pin, C_GOLD, kp), (remove, C_PINK, kr)] {
+            if reveal && k > 0.0 {
+                let bg = Rect::new(button.cx() - 10.0, button.cy() - 10.0, 20.0, 20.0);
+                g.fill_rrect(bg, 6.0, tint.fade(0.15 * k * ca));
+            }
+        }
+        let (glyph, color) = if self.pinned {
+            ('\u{E735}', C_GOLD)
+        } else {
+            ('\u{E734}', mix(T3, C_GOLD, kp))
+        };
+        g.icon(glyph, pin, &g.fonts.icon14, color.fade(ca));
+        if !reveal { return; }
+        let (x, y) = (remove.cx(), remove.cy());
+        let color = mix(T3, C_PINK, kr).fade(ca);
+        g.line((x - 4.0, y - 4.0), (x + 4.0, y + 4.0), 1.5, color);
+        g.line((x + 4.0, y - 4.0), (x - 4.0, y + 4.0), 1.5, color);
+    }
+}
+
 // ------------------------------------------------------------- clipboard ----
 
 fn page_clipboard(a: &App, ca: f32, hits: &mut Vec<Hit>) {
@@ -1418,6 +1468,21 @@ fn page_hotkey_editor(a: &App, form: &HotkeyEditor, ca: f32, hits: &mut Vec<Hit>
 fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
+    if let Some(preview)=a.preview.as_ref().filter(|_|!a.fullscreen_preview()) {
+        let close=Rect::new(489.0,8.0,92.0,32.0);
+        hits.push(Hit{r:close,act:Act::PreviewClose});
+        g.text(&preview.title,Rect::new(22.0,8.0,455.0,32.0),&f.body,T1.fade(ca),Align::Left);
+        g.text("关闭预览 ×",close,&f.small,a.accent.fade(ca),Align::Center);
+        let view=Rect::new(19.0,48.0,562.0,219.0);
+        g.fill_rrect(view,10.0,PANEL_SURFACE.fade(ca));
+        for (i,line) in preview.lines.iter().skip(preview.line).take(10).enumerate() {
+            g.text(line,Rect::new(29.,53.+i as f32*21.,542.,21.),&f.small,T1.fade(ca),Align::Left);
+        }
+        panel_footer(g,ca);
+        g.text(&preview.info,Rect::new(22.,PANEL_FOOTER_Y,260.,30.),&f.small,T2.fade(ca),Align::Left);
+        g.text("滚轮浏览 · 松开空格关闭",Rect::new(295.,PANEL_FOOTER_Y,281.,30.),&f.small,T2.fade(ca),Align::Right);
+        return;
+    }
     let area = Rect::new(19.0, 8.0, EXP_W - 38.0, TALL_EXP_H - CONTENT_Y - 24.0);
     if a.shelf_hover {
         g.fill_rrect(area, 18.0, a.accent.fade(0.14 * ca));
@@ -1446,10 +1511,21 @@ fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.icon('\u{E72B}', back, &f.icon14, (if hot(a, Act::ShelfBack) { T1 } else { T3 }).fade(ca));
         g.text("暂存区", root, &f.small, (if hot(a, Act::ShelfRoot) { a.accent } else { T2 }).fade(ca), Align::Center);
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-        g.text(&format!("›  {name}"), Rect::new(106.0, 52.0, 302.0, 24.0),
+        g.text(&format!("›  {name}"), Rect::new(106.0, 52.0, 172.0, 24.0),
             &f.small, T1.fade(ca), Align::Left);
     } else {
         g.text("暂存区", Rect::new(25.0, 52.0, 190.0, 24.0), &f.small, T1.fade(ca), Align::Left);
+    }
+    let sort = ["默认顺序","按名称","按类型","按大小","修改时间"][a.cfg.shelf_order as usize];
+    for (act,label,x,w) in [(Act::ShelfRefresh,"刷新",280.,52.),(Act::ShelfSort,sort,338.,82.)] {
+        let r=Rect::new(x,50.,w,26.);
+        hits.push(Hit{r,act});
+        g.text(label,r,&f.small,(if hot(a,act){T1}else{a.accent}).fade(ca),Align::Center);
+    }
+    if a.shelf_folders.is_empty() && !a.shelf_undo.is_empty() {
+        let r=Rect::new(357.,PANEL_FOOTER_Y,89.,30.);
+        hits.push(Hit{r,act:Act::ShelfUndo});
+        g.text("撤销移除",r,&f.small,a.accent.fade(ca),Align::Center);
     }
     let total = if a.shelf_selection.is_empty() { format!("{count} 项") }
         else { format!("已选 {} / {count} 项", a.shelf_selection.len()) };
@@ -1501,47 +1577,45 @@ fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         };
         let act = Act::ShelfItem(i);
         hits.push(Hit { r: rect, act });
-        let xact = Act::ShelfDel(i);
-        let del = if list {
-            Rect::new(rect.x + rect.w - 100.0, rect.cy() - 9.0, 18.0, 18.0)
-        } else {
-            Rect::new(rect.x + rect.w - 21.0, rect.y + 3.0, 18.0, 18.0)
-        };
-        if a.shelf_folders.is_empty() {
-            hits.push(Hit { r: del, act: xact });
-        }
-        let k = hot_k(a, act).max(hot_k(a, xact));
+        let actions = a.shelf_folders.is_empty().then(|| ItemActions {
+            pin: Act::ShelfPin(i),
+            remove: Act::ShelfDel(i),
+            pinned: a.shelf_pins.contains(path),
+        });
+        let k = hot_k(a, act).max(actions.as_ref().map_or(0.0, |buttons| buttons.hover(a)));
         if a.shelf_selection.contains(&i) {
             g.fill_rrect(rect, radius, a.accent.fade((0.18 + 0.06 * k) * ca));
             g.stroke_rrect(rect, radius, a.accent.fade(0.55 * ca), 1.0);
         } else {
             g.fill_rrect(rect, radius, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
         }
+        let trailing = if actions.is_some() { 56.0 } else { 0.0 };
         let (ic, text_rect, align) = if list {
             (Rect::new(rect.x + 11.0, rect.cy() - 8.0, 16.0, 16.0),
-                Rect::new(rect.x + 37.0, rect.y, rect.w - 146.0, rect.h), Align::Left)
+                Rect::new(rect.x + 37.0, rect.y, rect.w - 119.0 - trailing, rect.h), Align::Left)
         } else {
-            (Rect::new(rect.cx() - 17.0, rect.y + 13.0, 34.0, 34.0),
-                Rect::new(rect.x + 4.0, rect.y + 53.0, rect.w - 8.0, 23.0), Align::Center)
+            let icon = Rect::new(rect.cx() - 17.0, rect.y + 9.0, 34.0, 34.0);
+            let label = Rect::new(rect.x + 4.0, rect.y + 44.0, rect.w - 8.0, 19.0);
+            (icon, label, Align::Center)
         };
         let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
         let tile = a.shelf_tiles.get(slot);
         let kind = tile.map_or("文件", |tile| tile.kind);
+        if a.reorder_target(act){g.stroke_rrect(rect,radius,a.accent.fade(ca),1.8);}
         if list {
             let well = Rect::new(ic.x - 3.0, ic.y - 3.0, 22.0, 22.0);
             let tint = if kind == "文件夹" { a.accent } else { T2 };
             g.fill_rrect(well, 6.0, tint.fade(0.14 * ca));
-            let meta = Rect::new(rect.x + rect.w - 74.0, rect.y, 64.0, rect.h);
+            let meta = Rect::new(rect.x + rect.w - 74.0 - trailing, rect.y, 64.0, rect.h);
             g.text(kind, meta, &f.tiny, T2.fade(ca), Align::Right);
         }
         match tile.and_then(|tile| tile.icon.as_ref()) {
             Some(bmp) => g.draw_bitmap(bmp, ic, 0.0, ca),
             None => g.icon('\u{E8A5}', ic, if list { &f.icon14 } else { &f.icon22 }, T2.fade(ca)),
         }
-        g.text(name, text_rect, if list { &f.small } else { &f.tiny }, T1.fade(ca), align);
-        if a.shelf_folders.is_empty() && (hot(a, act) || hot(a, xact)) {
-            g.fill_circle(del.cx(), del.cy(), 8.0, Color(0.0, 0.0, 0.0, 0.75 * ca));
-            g.icon('\u{E711}', del, &f.icon14, (if hot(a, xact) { C_PINK } else { T1 }).fade(ca));
+        g.text(name, text_rect, if list { &f.small } else { &f.tiny }, (if kind=="失效"{C_PINK}else{T1}).fade(ca), align);
+        if let Some(actions) = actions {
+            actions.draw(a, ca, hits, rect, !list);
         }
     }
     let track = Rect::new(EXP_W - 17.0, 80.0, 11.0, 183.0);
