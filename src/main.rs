@@ -11,6 +11,8 @@ macro_rules! game_text {
 
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod extras;
 #[cfg(all(windows, feature = "media"))]
 mod audiobookshelf;
 #[cfg(windows)]
@@ -21,6 +23,8 @@ mod desktop_layout;
 mod buddy;
 #[cfg(windows)]
 mod hotkey;
+#[cfg(windows)]
+mod icons;
 #[cfg(windows)]
 mod ime;
 #[cfg(windows)]

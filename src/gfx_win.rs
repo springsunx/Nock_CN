@@ -169,6 +169,21 @@ impl Gfx {
         unsafe { self.rt.EndDraw(None, None) }
     }
 
+    /// Copy an opaque frame into a native window or owner-drawn control.
+    pub fn blit(&self, dst: HDC, width: i32, height: i32) {
+        unsafe {
+            let _ = BitBlt(dst, 0, 0, width, height, Some(self.memdc), 0, 0, SRCCOPY);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn print_dialog(&self, hwnd: HWND) {
+        unsafe {
+            let flags = PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND;
+            SendMessageW(hwnd, WM_PRINT, Some(WPARAM(self.memdc.0 as usize)), Some(LPARAM(flags as isize)));
+        }
+    }
+
     pub fn present(&self, hwnd: HWND, x: i32, y: i32, pw: i32, ph: i32) -> Result<()> {
         unsafe {
             let dst = POINT { x, y };
@@ -473,8 +488,27 @@ impl Gfx {
 
     // ------------------------------------------------------------ images ----
 
-    /// Decode encoded image bytes (jpeg/png/...) into a GPU-less D2D bitmap and
-    /// also return the average colour (cheap 8x8 downscale) for accent tinting.
+    /// Downscale before creating a bitmap for a local icon or file preview.
+    pub fn thumbnail(&self, bytes: &[u8], edge: u32) -> Result<ID2D1Bitmap> {
+        unsafe {
+            let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_FAIL))?;
+            let decoder = self.wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+            let frame = decoder.GetFrame(0)?;
+            let (mut w,mut h)=(0,0);
+            frame.GetSize(&mut w, &mut h)?;
+            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
+                return Err(Error::from(E_INVALIDARG));
+            }
+            let scale=(edge as f64 / w.max(h) as f64).min(1.);
+            let scaler=self.wic.CreateBitmapScaler()?;
+            scaler.Initialize(&frame, ((w as f64*scale) as u32).max(1), ((h as f64*scale) as u32).max(1), WICBitmapInterpolationModeFant)?;
+            let conv=self.wic.CreateFormatConverter()?;
+            conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            self.rt.CreateBitmapFromWicBitmap(&conv,None)
+        }
+    }
+
+    /// Decode artwork and return the average colour for accent tinting.
     pub fn decode_image(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap, Color)> {
         unsafe {
             let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_FAIL))?;
