@@ -1564,6 +1564,15 @@ impl App {
         self.on_foreground();
     }
 
+    pub(crate) fn open_shortcut_tab(&mut self, page: Page) {
+        if self.modal_open { return; }
+        self.pinned = true;
+        self.reveal_for_shortcut();
+        self.set_expanded(true);
+        self.do_act(Act::Tab(page), 0.0);
+        self.render();
+    }
+
     /// Open the notch straight into the to-do box. Enter saves, Esc
     /// cancels, and the notch closes again if the hotkey was what opened it.
     pub fn quick_capture(&mut self) {

@@ -95,6 +95,8 @@ pub struct Config {
     #[cfg(windows)]
     pub hidden_tabs: u16,
     #[cfg(windows)]
+    pub shortcuts: crate::shortcuts::Keys,
+    #[cfg(windows)]
     pub notch_date_format: crate::cal::NotchDateFormat,
     #[cfg(windows)]
     pub use_date_pattern: bool,
@@ -220,6 +222,8 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         hidden_tabs: 0,
         #[cfg(windows)]
+        shortcuts: crate::shortcuts::Keys::default(),
+        #[cfg(windows)]
         notch_date_format: crate::cal::NotchDateFormat::default(),
         #[cfg(windows)]
         use_date_pattern: false,
@@ -298,6 +302,8 @@ pub fn load_config() -> Config {
                 "shelf_list_view" => cfg.shelf_list_view = on,
                 #[cfg(windows)]
                 "app_small_icons" => cfg.app_small_icons = on,
+                #[cfg(windows)]
+                k if k.starts_with("shortcut_") => cfg.shortcuts.load(k, v.trim()),
                 #[cfg(windows)]
                 "hidden_tabs" => {
                     let mask = v.trim().parse::<u16>().unwrap_or(0) & WINDOWS_TAB_MASK;
@@ -419,6 +425,8 @@ pub fn save_config(c: &Config) {
     #[cfg(windows)]
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\n",
         b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order);
+    #[cfg(windows)]
+    let text = text + &c.shortcuts.serialize();
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
 

@@ -13,6 +13,9 @@ use crate::app::{App, Page};
 use crate::app::PAGES;
 use crate::gfx::{Align, Color, Gfx, Rect};
 use crate::{store, sys, ui};
+use crate::shortcuts::Command as Shortcut;
+mod keys;
+pub(crate) use keys::capture_registered;
 
 pub(crate) const WM_OPEN: u32 = WM_APP + 16;
 const WM_REPOSITION: u32 = WM_APP + 17;
@@ -29,12 +32,13 @@ const TEXT: Color = Color::rgb(242, 240, 235);
 const MUTED: Color = Color::rgb(185, 181, 170);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Category { Display, Tabs, Clock, Focus, Buddy, System }
+enum Category { Display, Tabs, Clock, Keys, Focus, Buddy, System }
 
-const CATEGORIES: [(Category, &str, char); 6] = [
+const CATEGORIES: [(Category, &str, char); 7] = [
     (Category::Display, "显示", '\u{E7F4}'),
     (Category::Tabs, "标签页", '\u{E8A9}'),
     (Category::Clock, "顶部栏与时钟", '\u{E916}'),
+    (Category::Keys, "快捷键", '\u{E765}'),
     (Category::Focus, "提醒与专注", '\u{EA8F}'),
     (Category::Buddy, "桌面伙伴", '\u{E716}'),
     (Category::System, "应用与系统", '\u{E713}'),
@@ -183,6 +187,10 @@ enum Action {
     Category(Category),
     Toggle(Switch),
     Pick(Choice),
+    Record(Shortcut),
+    TypeKey(Shortcut),
+    ClearKey(Shortcut),
+    DefaultKey(Shortcut),
     Tab(Page),
     MoveTab(Page, bool),
     Run(Command),
@@ -212,7 +220,7 @@ impl Category {
                 ] },
                 Group { title: "", rows: &[pick("显示器", Choice::Monitor)] },
             ] },
-            Self::Tabs => &[],
+            Self::Tabs | Self::Keys => &[],
             Self::Clock => const { &[
                 Group { title: "", rows: &[
                     toggle("顶部栏", Switch::TopBar),
@@ -276,6 +284,8 @@ pub(crate) struct Options {
     focus: Option<Action>,
     tracking: bool,
     status: &'static str,
+    recording: Option<Shortcut>,
+    key_error: Option<String>,
 }
 
 fn screen_work_area(monitor: HMONITOR) -> RECT {
@@ -324,7 +334,7 @@ impl Options {
             hwnd, gfx, scale, width, height, monitors: monitor_count(),
             autostart: sys::autostart_enabled(), scene: 0, category: Category::Display,
             scroll: 0.0, scroll_max: 0.0, track: None, scroll_grab: None,
-            hits: Vec::new(), hot: None, focus: None, tracking: false, status: "",
+            hits: Vec::new(), hot: None, focus: None, tracking: false, status: "", recording: None, key_error: None,
         })
     }
 
@@ -400,7 +410,11 @@ impl Options {
         }
         let view = self.view();
         g.text(heading, Rect::new(view.x, 68.0, view.w, 30.0), &f.title, TEXT, Align::Left);
+        if self.category == Category::Keys && view.w >= 350.0 {
+            g.text("点击组合键录入，或点铅笔手动输入", Rect::new(view.x + 80.0, 68.0, view.w - 80.0, 30.0), &f.small, MUTED, Align::Right);
+        }
         let length = if self.category == Category::Tabs { self.tabs_height(view, cfg) }
+            else if self.category == Category::Keys { keys::height(view) }
             else { self.category.groups().iter().map(|group| group_height(group)).sum() };
         self.scroll_max = (length - view.h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.scroll_max);
@@ -408,6 +422,8 @@ impl Options {
             let y = view.y - self.scroll;
             if self.category == Category::Tabs {
                 self.draw_tabs(view, y, cfg, accent, &mut hits);
+            } else if self.category == Category::Keys {
+                self.draw_keys(view, y, cfg, accent, &mut hits);
             } else {
                 self.draw_groups(view, y, cfg, accent, &mut hits);
             }
@@ -419,7 +435,19 @@ impl Options {
             g.fill_rrect(Rect::new(track.cx() - 1.5, thumb.y, 3.0, thumb.h), 1.5, MUTED.fade(0.65));
         }
         let status = if self.status.is_empty() { "更改即时生效" } else { self.status };
-        g.text(status, Rect::new(19.0, footer, self.width - 174.0, FOOTER), &f.tiny, MUTED, Align::Left);
+        let status = if self.recording.is_some() {
+            "请按组合键，Esc 取消，Delete 清除"
+        } else {
+            match self.hot {
+                Some(Action::TypeKey(_)) => "手动填写组合键，避免触发其他应用的快捷键",
+                Some(Action::DefaultKey(_)) => "恢复此项的默认快捷键",
+                Some(Action::ClearKey(_)) => "清除此项快捷键",
+                Some(Action::Record(_)) => "点击后按下组合键，Esc 取消",
+                _ => status,
+            }
+        };
+        let ink = if self.key_error.is_some() { Color::rgb(255, 164, 137) } else { MUTED };
+        g.text(self.key_error.as_deref().unwrap_or(status), Rect::new(19.0, footer, self.width - 174.0, FOOTER), &f.small, ink, Align::Left);
         let folder = Rect::new(self.width - 142.0, footer + 9.0, 127.0, 32.0);
         self.draw_hit(Action::Run(Command::OpenFolder), folder, &mut hits, false, accent, false);
         g.icon('\u{E838}', Rect::new(folder.x + 3.0, folder.y, 22.0, folder.h), &f.icon14, MUTED);
@@ -578,6 +606,7 @@ impl Options {
     }
 
     fn scroll_to(&mut self, offset: f32) {
+        self.recording = None;
         self.scroll = offset.clamp(0.0, self.scroll_max);
         self.hot = None;
     }
@@ -639,6 +668,8 @@ pub(crate) fn open(app: &mut App) {
     if let Some(options) = &mut app.options {
         options.monitors = monitor_count();
         options.autostart = sys::autostart_enabled();
+        options.recording = None;
+        options.key_error = None;
         options.status = "";
         options.reflow(options.bounds(), None);
         if options.paint(&app.cfg, app.accent).is_ok() {
@@ -690,6 +721,8 @@ fn select_value(app: &App, choice: Choice, rect: Rect) -> Option<u16> {
 fn activate(app: &mut App, hit: Hit) {
     let Some(options) = &mut app.options else { return };
     options.status = "";
+    let previous = options.recording.take();
+    options.key_error = None;
     let scene = options.scene;
     match hit.action {
         Action::Category(category) => {
@@ -704,6 +737,12 @@ fn activate(app: &mut App, hit: Hit) {
             unsafe { let _ = ShowWindow(options.hwnd, SW_HIDE); }
             return;
         }
+        Action::Record(command) => {
+            if previous != Some(command) { options.recording = Some(command); }
+        }
+        Action::TypeKey(command) => keys::type_key(app, command),
+        Action::ClearKey(command) => keys::apply(app, command, None),
+        Action::DefaultKey(command) => keys::apply(app, command, command.default_key()),
         Action::Tab(page) => app.toggle_tab(page),
         Action::MoveTab(page, down) => app.move_tab(page, down),
         Action::Toggle(switch) => switch.toggle(app),
@@ -739,7 +778,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     // Only input and asynchronous layout messages need app state. In particular,
     // moving or presenting the layered window can synchronously send other messages.
     if !matches!(msg, WM_CLOSE | WM_NCHITTEST | WM_MOUSEMOVE | crate::WM_MOUSELEAVE | WM_LBUTTONDOWN
-        | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN | WM_DPICHANGED | WM_REPOSITION)
+        | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KILLFOCUS | WM_DPICHANGED | WM_REPOSITION)
     {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
@@ -788,6 +827,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 redraw(app);
             } else if let Some(hit) = options.hit_at(x, y) {
                 activate(app, hit);
+            } else if options.recording.take().is_some() {
+                redraw(app);
             }
         }
         WM_LBUTTONUP => {
@@ -801,6 +842,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             options.scroll_to(options.scroll - f32::from(delta) * 0.42);
             redraw(app);
         }
+        WM_KILLFOCUS => {
+            if options.recording.take().is_some() { redraw(app); }
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if options.recording.is_some() => {
+            if lp.0 & (1 << 30) == 0 {
+                keys::pressed(app, VIRTUAL_KEY(wp.0 as u16));
+            }
+        }
+        WM_SYSKEYDOWN => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
             VK_ESCAPE => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
             VK_TAB => {
@@ -808,6 +859,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 redraw(app);
             }
             VK_RETURN | VK_SPACE => {
+                if lp.0 & (1 << 30) != 0 { return LRESULT(0); }
                 if let Some(hit) = options.hits.iter().find(|hit| Some(hit.action) == options.focus).copied() {
                     activate(app, hit);
                 }

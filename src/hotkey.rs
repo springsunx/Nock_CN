@@ -50,6 +50,31 @@ impl Hotkey {
         Some(Self { modifiers, key, key_name })
     }
 
+    pub fn from_press(key: VIRTUAL_KEY) -> Option<Self> {
+        let key_name = match key.0 {
+            0x30..=0x39 | 0x41..=0x5a => char::from(key.0 as u8).to_string(),
+            n if (VK_F1.0..=VK_F24.0).contains(&n) => format!("F{}", n - VK_F1.0 + 1),
+            n if (VK_NUMPAD0.0..=VK_NUMPAD9.0).contains(&n) => format!("Numpad{}", n - VK_NUMPAD0.0),
+            _ => NAMED_KEYS.iter().find(|(_, vk)| *vk == key)?.0.to_string(),
+        };
+        let held = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) < 0 };
+        let mut modifiers = 0;
+        for (flag, _, left, right) in MODIFIERS {
+            if held(left) || held(right) { modifiers |= flag; }
+        }
+        Some(Self { modifiers, key, key_name })
+    }
+
+    pub fn global_key(&self) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+        // The launcher uses Ctrl=1 and Alt=2, the opposite of MOD_CONTROL and MOD_ALT.
+        if self.modifiers == 0 || self.modifiers == 4 || self.key == VK_F12 { return None; }
+        let mut flags = MOD_NOREPEAT;
+        for (bit, flag) in [(1, MOD_CONTROL), (2, MOD_ALT), (4, MOD_SHIFT), (8, MOD_WIN)] {
+            if self.modifiers & bit != 0 { flags |= flag; }
+        }
+        Some((flags, self.key.0 as u32))
+    }
+
     pub fn is_target(target: &str) -> bool {
         target.starts_with(PREFIX)
     }

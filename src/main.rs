@@ -30,6 +30,8 @@ mod hotkey;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
+mod shortcuts;
+#[cfg(windows)]
 mod ime;
 #[cfg(windows)]
 mod options;

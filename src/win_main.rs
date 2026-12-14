@@ -173,25 +173,9 @@ fn main() -> Result<()> {
         }
 
         let _ = AddClipboardFormatListener(hwnd);
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            1,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            'N' as u32,
-        );
-        // Ctrl+Alt+T: quick-add a to-do from anywhere
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            3,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            'T' as u32,
-        );
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            2,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            'H' as u32,
-        );
+        if let Some(a) = app() {
+            a.cfg.shortcuts.register(hwnd);
+        }
         let _ = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -266,8 +250,7 @@ fn quit_now(hwnd: HWND) -> ! {
     unsafe {
         remove_tray(hwnd);
         let _ = RemoveClipboardFormatListener(hwnd);
-        let _ = UnregisterHotKey(Some(hwnd), 1);
-        let _ = UnregisterHotKey(Some(hwnd), 2);
+        if let Some(a) = app() { a.cfg.shortcuts.unregister(hwnd); }
         let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
     std::process::exit(0)
@@ -347,10 +330,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CLIPBOARDUPDATE => a.on_clipboard(),
         WM_SETTINGCHANGE => a.on_theme_change(),
         WM_HOTKEY => {
-            match wp.0 {
-                2 => a.toggle_tucked(),
-                3 => a.quick_capture(),
-                _ => a.toggle_pinned_open(),
+            if let Some(command) = a.cfg.shortcuts.lookup(wp.0) {
+                if !options::capture_registered(a, command) { command.run(a); }
             }
         }
         WM_DPICHANGED => a.on_display_change((wp.0 & 0xffff) as f32 / 96.0),
@@ -359,6 +340,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             options::display_changed(a);
         }
         WM_DESTROY => {
+            a.cfg.shortcuts.unregister(hwnd);
             sys::reserve_top(hwnd, &RECT::default(), 0);
             PostQuitMessage(0)
         }
@@ -465,8 +447,14 @@ fn on_tray(hwnd: HWND, lp: LPARAM) {
     if tray_menu_open() {
         return;
     }
-    let Some(tucked) = app().map(|a| a.tucked) else { return };
-    match show_tray_menu(tucked) {
+    let Some(notch) = app().map(|a| {
+        let label = if a.tucked { "显示刘海" } else { "隐藏刘海" };
+        let binding = a.cfg.shortcuts.get(shortcuts::Command::Notch);
+        if binding.key.is_some() && !binding.inactive() {
+            format!("{label}\t{}", binding.label())
+        } else { label.to_string() }
+    }) else { return };
+    match show_tray_menu(&notch) {
         1 => options::request_open(hwnd),
         5 => {
             if let Some(a) = app() {
@@ -485,12 +473,11 @@ fn on_tray(hwnd: HWND, lp: LPARAM) {
     }
 }
 
-fn show_tray_menu(tucked: bool) -> i32 {
+fn show_tray_menu(notch: &str) -> i32 {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("选项"));
-        let notch = if tucked { w!("显示刘海\tCtrl+Alt+H") } else { w!("隐藏刘海\tCtrl+Alt+H") };
-        let _ = AppendMenuW(menu, MF_STRING, 5, notch);
+        let _ = AppendMenuW(menu, MF_STRING, 5, &HSTRING::from(notch));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, 9, w!("退出 Nock"));
 
