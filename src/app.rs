@@ -283,6 +283,8 @@ pub enum Act {
     TodoSchedule,
     TodoUndo,
     TodoScroll,
+    AppWebsite,
+    GridClear,
     /// Shelf tab: press on the n-th file (click opens it, dragging takes it out) / remove it / remove all
     ShelfItem(usize),
     ShelfDel(usize),
@@ -540,6 +542,7 @@ pub struct App {
     pub todo_row: usize,
     pub show_done: bool,
     pub todo_undo: Option<(usize, Todo)>,
+    pub grid_filter: String,
     pub recycle_available: Option<bool>,
     pub traffic: crate::extras::Traffic,
     pub entering: Option<Vec<u16>>,
@@ -753,6 +756,7 @@ impl App {
             todo_row: 0,
             show_done: false,
             todo_undo: None,
+            grid_filter: String::new(),
             recycle_available: None,
             traffic: Default::default(),
             entering: None,
@@ -1987,6 +1991,7 @@ impl App {
 
     fn panel_tip_text(&self) -> Option<&'static str> {
         match self.hot {
+            Some(Act::Launch(_)) => Some("拖动排序 · 右键编辑"),
             Some(Act::TodoEdit(_)) => Some("点击编辑或设置提醒 · 拖动排序"),
             Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
             Some(Act::Options) if self.expanded => Some("选项"),
@@ -2063,7 +2068,7 @@ impl App {
             self.scroll_status_to(self.status_scroll);
         }
         if let Some(act) = action {
-            if matches!(act,Act::TodoEdit(_)) {
+            if matches!(act,Act::Launch(_) | Act::TodoEdit(_)) {
                 if self.entry_search { self.finish_entry(true,false); }
                 self.drag=Some(Drag::Reorder{source:act,x,y,moved:false});
                 unsafe { SetCapture(self.hwnd); }
@@ -2735,7 +2740,15 @@ impl App {
                 self.todo_row=if self.show_done {self.todos.iter().filter(|t|!t.done).count().min(self.todo_max())}else{0};
             }
             Act::TodoUndo => self.undo_task(),
+            Act::AppWebsite => self.edit_launcher(None),
+            Act::GridClear => {
+                if self.entry_search {self.finish_entry(true,false);}
+                self.grid_filter.clear();
+                self.app_grid_row=0;
+                self.load_app_icons();
+            }
             Act::AppAdd => {
+                if self.entry_search {self.finish_entry(true,false);}
                 self.picking = true;
                 self.app_filter.clear();
                 self.app_scroll = 0;
@@ -2764,6 +2777,7 @@ impl App {
                 sys::list_start_apps(self.hwnd.0 as isize);
             }
             Act::AppDone => {
+                if self.entry_search {self.finish_entry(true,false);}
                 self.picking = false;
                 self.app_filter.clear();
                 self.sync_timers();
@@ -2772,7 +2786,7 @@ impl App {
                 self.start_entry();
                 if self.entering.is_some() {
                     self.entry_search = true;
-                    self.entering = Some(self.app_filter.encode_utf16().collect());
+                    self.entering = Some((if self.picking {&self.app_filter}else{&self.grid_filter}).encode_utf16().collect());
                 }
             }
             Act::TodoScroll | Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll | Act::ControlScroll => {
@@ -3166,6 +3180,7 @@ impl App {
         if search && !commit {
             // Esc drops the filter; Enter keeps it
             if self.page == Page::Apps {
+                if !self.picking {self.grid_filter.clear();self.app_grid_row=0;self.load_app_icons();}
                 self.app_filter.clear();
             } else if self.page == Page::Shelf {
                 self.set_shelf_filter(String::new());
@@ -3257,6 +3272,11 @@ impl App {
         let Some(buf) = self.entering.as_ref().filter(|_| self.entry_search) else { return };
         let text = String::from_utf16_lossy(buf);
         match self.page {
+            Page::Apps if !self.picking => {
+                self.grid_filter=text;
+                self.app_grid_row=0;
+                self.load_app_icons();
+            }
             Page::Apps => {
                 self.app_filter = text;
                 self.app_scroll = 0;
@@ -3358,12 +3378,13 @@ impl App {
 
     fn load_app_icons(&mut self) {
         let (columns, rows) = self.app_grid_shape();
-        self.app_icons = self
-            .apps
-            .iter()
+        self.app_icons = self.grid_items().map(|(_,e)|e)
             .skip(self.app_grid_start())
             .take(columns * rows)
             .map(|e| {
+                if !e.icon.is_empty() {
+                    if let Some(icon)=self.custom_icon(&e.icon) {return Some(icon);}
+                }
                 if Hotkey::is_target(&e.target) { return None; }
                 let icon = if e.target.starts_with("shell:AppsFolder") {
                     sys::shell_icon(&e.target)?
@@ -3389,7 +3410,7 @@ impl App {
 
     fn max_app_grid_row(&self) -> usize {
         let (columns, rows) = self.app_grid_shape();
-        self.apps.len().div_ceil(columns).saturating_sub(rows)
+        self.grid_items().count().div_ceil(columns).saturating_sub(rows)
     }
 
     pub fn apps_thumb(&self, track: Rect) -> Option<Rect> {
@@ -3425,6 +3446,7 @@ impl App {
         }
         let added = apps.len() > self.apps.len();
         self.apps = apps;
+        if added {self.grid_filter.clear();}
         let max = self.max_app_grid_row();
         self.app_grid_row = if added { max } else { self.app_grid_row.min(max) };
         self.load_app_icons();
@@ -4116,10 +4138,10 @@ impl App {
 
     /// The installed apps matching the search text.
     pub fn app_view(&self) -> Vec<&(String, String)> {
-        let q = self.app_filter.to_lowercase();
+        let matches = crate::shelf::name_matcher(&self.app_filter);
         self.app_list
             .as_ref()
-            .map(|l| l.iter().filter(|(n, _)| q.is_empty() || n.to_lowercase().contains(&q)).collect())
+            .map(|l| l.iter().filter(|(n, _)| matches(n)).collect())
             .unwrap_or_default()
     }
 
@@ -4786,6 +4808,8 @@ mod preview {
         a.render();
         let tile = a.rect_of(Act::Launch(index)).unwrap();
         a.on_lbutton_down(tile.cx().round() as i32, tile.cy().round() as i32);
+        assert!(a.pending_hotkey.is_none());
+        a.on_lbutton_up(tile.cx().round() as i32, tile.cy().round() as i32);
         assert_eq!(a.pending_hotkey.as_ref().unwrap().target(), target);
         a.on_timer(T_LAUNCH_HOTKEY);
         let deadline = Instant::now() + std::time::Duration::from_secs(2);

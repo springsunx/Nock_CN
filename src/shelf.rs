@@ -100,17 +100,23 @@ fn matches_pinyin(filename: &str, query: &str, initials: bool) -> bool {
 }
 
 pub(crate) fn matching_indices(paths: &[String], filter: &str) -> Vec<usize> {
+    let matches = name_matcher(filter);
+    paths.iter().enumerate().filter_map(|(i, path)| {
+        let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+        matches(name).then_some(i)
+    }).collect()
+}
+
+pub(crate) fn name_matcher(filter: &str) -> impl Fn(&str) -> bool {
     let query = filter.trim().to_lowercase();
     let spelling = pinyin_key(&query);
     let use_pinyin = !spelling.is_empty()
         && spelling.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
-    paths.iter().enumerate().filter_map(|(i, path)| {
-        let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+    move |name| {
         let name = name.to_lowercase();
-        (name.contains(&query) || use_pinyin && !name.is_ascii() &&
-            (matches_pinyin(&name, &spelling, false) || matches_pinyin(&name, &spelling, true)))
-            .then_some(i)
-    }).collect()
+        name.contains(&query) || use_pinyin && !name.is_ascii() &&
+            (matches_pinyin(&name, &spelling, false) || matches_pinyin(&name, &spelling, true))
+    }
 }
 
 #[test]

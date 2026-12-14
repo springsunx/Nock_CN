@@ -506,3 +506,68 @@ fn native_fields_round_trip() {
     }
     assert_eq!(v.unwrap(), ["示例应用", "系统默认", "工作日", "C:\\示例文件.png"]);
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "Uses an isolated profile and a temporary local copy of Windows icon resources"]
+fn icon_library_round_trip() {
+    use crate::{
+        icons::{Library, Location},
+        store,
+    };
+    use windows::Win32::System::Com::*;
+    let root = std::path::PathBuf::from(std::env::var_os("NOCK_TEST_APPDATA").unwrap());
+    assert_eq!(root.as_os_str(), std::env::var_os("APPDATA").unwrap());
+    let themes = root.join("Icons");
+    std::fs::create_dir_all(&themes).unwrap();
+    let path = themes.join("CustomIcon.icl");
+    let sys = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    std::fs::copy(sys.join(r"SystemResources\shell32.dll.mun"), &path).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let raw = path.strip_prefix(exe.parent().unwrap()).unwrap_or(&path).to_str().unwrap();
+    let lib = Library::open(path.to_str().unwrap()).unwrap();
+    assert!(lib.count > 32);
+    assert!(Location::validate(&format!("{raw},{}", lib.count)).is_err());
+    assert!(Location::validate(&raw).is_ok());
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+    }
+    AUTO_ACCEPT.set(true);
+    let entry = store::AppEntry {
+        name: "记事本".into(),
+        target: r"C:\Windows\notepad.exe".into(),
+        args: String::new(),
+        icon: path.to_string_lossy().into_owned(),
+    };
+    let result = crate::extras::edit_app(HWND::default(), Some(&entry)).unwrap();
+    assert_eq!(result.icon, format!("{raw},25"));
+    let mut shortcut = result.clone();
+    shortcut.name = "图标测试".into();
+    shortcut.target = "hotkey:Ctrl+Alt+K".into();
+    store::save_apps(&[result, shortcut]).unwrap();
+    let saved = store::load_apps().remove(0);
+    assert_eq!(saved.icon, format!("{raw},25"));
+    CANCEL_PICKER.set(true);
+    let cancelled = crate::extras::edit_app(HWND::default(), Some(&saved)).unwrap();
+    assert_eq!(cancelled.icon, saved.icon);
+    CANCEL_PICKER.set(false);
+    AUTO_ACCEPT.set(false);
+    {
+        let gfx = crate::gfx::Gfx::new(64, 64, 1.).unwrap();
+        assert!(lib.extract(25).unwrap().bitmap(&gfx).is_some());
+        let mut app = crate::app::App::new(HWND::default(), 1.).unwrap();
+        app.reload_apps();
+        assert_eq!(app.apps[0].icon, saved.icon);
+        assert!(app.app_icons[0].is_some());
+        assert!(app.app_icons[1].is_some());
+        // A missing library must fall back to the target or badge, never a wrong library index.
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(Location::validate(&saved.icon).is_err());
+        app.reload_apps();
+        assert!(app.app_icons[1].is_none());
+        assert_eq!(app.apps[0].icon, saved.icon);
+    }
+    unsafe {
+        CoUninitialize();
+    }
+}

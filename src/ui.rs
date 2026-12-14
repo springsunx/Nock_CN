@@ -1266,9 +1266,8 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         Rect::new(PANEL_X + c as f32 * (tw + gap), PANEL_HEAD.y + r as f32 * (th + row_gap), tw, th)
     };
     let start = a.app_grid_start();
-    let entries = a.apps.iter().skip(start).take(columns * rows);
-    for (slot, e) in entries.enumerate() {
-        let i = start + slot;
+    let entries = a.grid_items().skip(start).take(columns * rows);
+    for (slot, (i,e)) in entries.enumerate() {
         let rect = cell(slot);
         let act = Act::Launch(i);
         hits.push(Hit { r: rect, act });
@@ -1281,7 +1280,8 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.fill_rrect(rect, if small { 10.0 } else { 13.0 }, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
         let icon_y = rect.y + if small { 5.0 } else { 10.0 };
         let ic = Rect::new(rect.cx() - icon_size * 0.5, icon_y, icon_size, icon_size);
-        if crate::hotkey::Hotkey::is_target(&e.target) {
+        if a.reorder_target(act) { g.stroke_rrect(rect,10.0,a.accent.fade(ca),1.5); }
+        if crate::hotkey::Hotkey::is_target(&e.target) && a.app_icons.get(slot).is_none_or(Option::is_none) {
             g.fill_circle(ic.cx(), ic.cy(), icon_size * 0.5, a.accent.fade(0.20 * ca));
             g.icon('\u{E765}', ic, if small { &f.icon14 } else { &f.icon22 }, a.accent.fade(ca));
         } else {
@@ -1305,8 +1305,8 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             g.icon('\u{E711}', x, &f.icon14, (if hot(a, xact) { Color(1.0, 0.5, 0.5, 1.0) } else { T1 }).fade(ca));
         }
     }
-    if a.apps.is_empty() {
-        g.text("暂无固定应用", Rect::new(PANEL_X, 132.0, PANEL_W, 34.0),
+    if a.grid_items().next().is_none() {
+        g.text(if a.grid_filter.is_empty() {"暂无固定应用"}else{"没有匹配的应用"}, Rect::new(PANEL_X, 132.0, PANEL_W, 34.0),
             &f.body, T2.fade(ca), Align::Center);
     }
     let track = Rect::new(583.0, PANEL_HEAD.y, 11.0, PANEL_BODY_END - PANEL_HEAD.y);
@@ -1317,12 +1317,16 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     draw_view_switch(a, ca, hits, Rect::new(PANEL_X, PANEL_FOOTER_Y, 124.0, 30.0),
         [(Act::AppSmallIcons(false), "大图标"), (Act::AppSmallIcons(true), "小图标")],
         Act::AppSmallIcons(small));
-    g.text("可拖入 EXE 或快捷方式", Rect::new(157.0, PANEL_FOOTER_Y, 166.0, 30.0), &f.tiny, T2.fade(ca), Align::Left);
-    for (act, label, x) in [
-        (Act::AppAdd, "添加应用", 351.0),
-        (Act::AddHotkey, "添加快捷键", 471.0),
+    draw_panel_search(a,Rect::new(150.0,PANEL_FOOTER_Y,153.0,30.0),PanelSearch{
+        activate: Act::AppSearch, clear: Some(Act::GridClear), value: &a.grid_filter,
+        placeholder: "名称、全拼或首拼",editing: a.page==Page::Apps && a.entry_search,
+    },ca,hits);
+    for (act, label, x, width) in [
+        (Act::AppWebsite, "添加网址", 310.0,80.0),
+        (Act::AppAdd, "添加应用", 397.0,80.0),
+        (Act::AddHotkey, "添加快捷键", 484.0,97.0),
     ] {
-        let button = Rect::new(x, PANEL_FOOTER_Y, 110.0, 30.0);
+        let button = Rect::new(x, PANEL_FOOTER_Y, width, 30.0);
         hits.push(Hit { r: button, act });
         g.fill_rrect(button, 12.0, (if hot(a, act) { HOVER } else { PANEL_FIELD }).fade(ca));
         g.text(label, button, &f.small, T1.fade(ca), Align::Center);
@@ -1559,7 +1563,7 @@ fn page_app_picker(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         activate: Act::AppSearch,
         clear: None,
         value: &a.app_filter,
-        placeholder: "搜索应用",
+        placeholder: "搜索应用、全拼或首拼",
         editing: a.page == Page::Apps && a.entry_search,
     }, ca, hits);
     let rf = Rect::new(546.0, PANEL_HEAD.y, 35.0, PANEL_HEAD.h);

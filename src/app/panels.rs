@@ -1,9 +1,59 @@
 use super::*;
-use crate::extras;
+use crate::{extras, forms};
+use std::io::Read;
 use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO,
 };
+fn read_image_bytes(path: &str) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    let limit = 16 * 1024 * 1024;
+    std::fs::File::open(path).ok()?.take(limit + 1).read_to_end(&mut data).ok()?;
+    (data.len() <= limit as usize).then_some(data)
+}
+
 impl App {
+    pub fn grid_items(&self) -> impl Iterator<Item = (usize, &AppEntry)> {
+        let matches = crate::shelf::name_matcher(&self.grid_filter);
+        self.apps.iter().enumerate().filter(move |(_, e)| self.grid_filter.is_empty() || matches(&e.name))
+    }
+    pub(super) fn custom_icon(&self, path: &str) -> Option<ID2D1Bitmap> {
+        let location = crate::icons::Location::parse(path)?;
+        let path = location.path.as_str();
+        if location.library() {
+            return location.library_bitmap(&self.gfx);
+        }
+        if extras::extension(path) == "exe" {
+            let icon = sys::file_icon(Path::new(path))?;
+            let result = self.gfx.bitmap_from_hicon(icon).ok();
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+            return result;
+        }
+        self.gfx.thumbnail(&read_image_bytes(path)?, 64).ok()
+    }
+    pub(super) fn edit_launcher(&mut self, index: Option<usize>) {
+        if self.entry_search {
+            self.finish_entry(true, false);
+        }
+        self.modal_open = true;
+        let existing = index.and_then(|i| self.apps.get(i)).cloned();
+        let edited = extras::edit_app(self.hwnd, existing.as_ref());
+        if let Some(e) = edited {
+            if let Some(i) = index {
+                let mut apps = self.apps.clone();
+                if let Some(item) = apps.get_mut(i) {
+                    *item = e;
+                    self.update_apps(apps);
+                }
+            } else if !self.pin_apps([e]) {
+                forms::warn(self.hwnd, "网址已存在或无法保存");
+            }
+        }
+        self.modal_open = false;
+        self.mouse_down = false;
+        self.render();
+    }
     pub(super) fn edit_task(&mut self, index: Option<usize>) {
         if self.is_entering() {
             return;
@@ -125,6 +175,11 @@ impl App {
     }
     pub(super) fn reorder(&mut self, from: Act, to: Option<Act>) {
         match (from, to) {
+            (Act::Launch(i), Some(Act::Launch(j) | Act::AppUnpin(j))) if i != j && i.max(j) < self.apps.len() => {
+                let mut apps = self.apps.clone();
+                move_entry(&mut apps, i, j);
+                self.update_apps(apps);
+            }
             (
                 Act::TodoEdit(i),
                 Some(Act::TodoEdit(j) | Act::TodoToggle(j) | Act::TodoFocus(j) | Act::TodoDel(j)),
@@ -157,6 +212,16 @@ impl App {
         let act = self.hit_at(x as f32 / self.scale, y as f32 / self.scale);
         let h = self.hwnd;
         match act {
+            Some(Act::Launch(i) | Act::AppUnpin(i)) => {
+                self.modal_open = true;
+                let cmd = forms::menu(h, &[(1, "编辑应用…"), (2, "移除固定")]);
+                self.modal_open = false;
+                match cmd {
+                    1 => self.edit_launcher(Some(i)),
+                    2 => self.do_act(Act::AppUnpin(i), 0.),
+                    _ => {}
+                }
+            }
             Some(Act::TodoEdit(i) | Act::TodoToggle(i) | Act::TodoFocus(i) | Act::TodoDel(i)) => {
                 self.edit_task(Some(i))
             }
