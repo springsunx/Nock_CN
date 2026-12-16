@@ -297,6 +297,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     match msg {
+        WM_INPUT => { a.alarm_input(lp); return DefWindowProcW(hwnd,msg,wp,lp); }
         WM_TIMER => a.on_timer(wp.0),
         WM_MOUSEMOVE => a.on_mouse_move(lo(lp), hi(lp)),
         WM_MOUSELEAVE => a.on_mouse_leave(),

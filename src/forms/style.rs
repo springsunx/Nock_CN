@@ -330,10 +330,7 @@ impl View {
             }
             200..=299 => {
                 g.fill_rrect(r, 9., fill);
-                let glyph = match form.fields.get((id - 200) as usize).and_then(|f| f.accessory) {
-                    Some(Accessory::Reminder) => '\u{E787}',
-                    _ => '\u{E8B7}',
-                };
+                let glyph = '\u{E8B7}';
                 g.icon(glyph, full, &g.fonts.icon18, GOLD);
             }
             300..=399 => {

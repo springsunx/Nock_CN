@@ -1,7 +1,7 @@
 //! Windows panel helpers. Dates use the same local wall-clock epoch as calendar events.
 use crate::{
     cal, forms,
-    store::{AppEntry, Todo},
+    store::AppEntry,
 };
 use std::{
     collections::HashMap,
@@ -20,7 +20,7 @@ pub struct Schedule {
     pub repeat: u8,
     pub notified: bool,
 }
-const REPEATS: [&str; 4] = ["不重复", "每天", "工作日（周一至周五）", "每周"];
+
 impl Schedule {
     pub fn read(flag: &str) -> Self {
         let mut it = flag.split(',').skip(1);
@@ -125,43 +125,6 @@ fn business_day(mut due: i64) -> i64 {
         due += 86400;
     }
     due
-}
-pub fn edit_todo(hwnd: HWND, t: &Todo) -> Option<Todo> {
-    let pending = std::cell::Cell::new(None);
-    let repeat = |v: &str| REPEATS.iter().position(|s| *s == v).unwrap_or_default() as u8;
-    let values = forms::edit(
-        hwnd,
-        if t.text.is_empty() { "新建定时待办" } else { "编辑待办" },
-        '\u{E823}',
-        vec![
-            forms::text("内容", &t.text),
-            forms::text("提醒时间", &t.schedule.datetime()).reminder(),
-            forms::text("重复", REPEATS[t.schedule.repeat as usize]).choices(REPEATS.map(String::from).into()),
-        ],
-        "点日历选择日期和时间，也可输入 14:30，表示下一次到达该时间。\n清空时间并选择“不重复”即可关闭提醒。提醒时需运行 Nock。",
-        |v| {
-            if v[0].is_empty() {
-                return Some("请输入待办内容");
-            }
-            if t.text.is_empty() && v[1].is_empty() {
-                return Some("请填写提醒时间");
-            }
-            let now = cal::now().0;
-            let Some(s) = Schedule::parse(&v[1], repeat(&v[2]), now) else {
-                return Some("请输入有效的提醒日期和时间。重复任务需要指定时间。");
-            };
-            if s.due > 0 && s.due <= now && (s.due != t.schedule.due || s.repeat != t.schedule.repeat) {
-                return Some("请选择未来的时间");
-            }
-            pending.set(Some(s));
-            None
-        },
-    )?;
-    let mut schedule = pending.get()?;
-    if schedule.due == t.schedule.due && schedule.repeat == t.schedule.repeat {
-        schedule = t.schedule;
-    }
-    Some(Todo { text: values[0].clone(), done: t.done && schedule == t.schedule, schedule })
 }
 pub fn notify(hwnd: HWND, message: &str) {
     let mut n = NOTIFYICONDATAW {

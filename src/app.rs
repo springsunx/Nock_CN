@@ -26,6 +26,8 @@ use crate::store::{self, AppEntry, Config, Todo};
 use crate::sys;
 use crate::text_input;
 mod panels;
+mod agenda;
+pub use agenda::Agenda;
 
 // ------------------------------------------------------------------ layout
 
@@ -284,6 +286,7 @@ pub enum Act {
     TodoEdit(usize),
     TodoExpand,
     TodoSchedule,
+    Agenda(Agenda),
     TodoUndo,
     TodoScroll,
     AppWebsite,
@@ -548,6 +551,8 @@ pub struct App {
     timer_start: Option<Instant>,
     pub todos: Vec<Todo>,
     pub todo_row: usize,
+    pub draft: agenda::Draft,
+    pub clock: agenda::Countdown,
     pub show_done: bool,
     pub todo_undo: Option<(usize, Todo)>,
     pub grid_filter: String,
@@ -766,6 +771,8 @@ impl App {
             timer_start: None,
             todos: store::load_todos(),
             todo_row: 0,
+            draft: Default::default(),
+            clock: agenda::Countdown { fields:[0,5,0], ..Default::default() },
             show_done: false,
             todo_undo: None,
             grid_filter: String::new(),
@@ -981,6 +988,10 @@ impl App {
     fn target_size(&self) -> (f32, f32) {
         if self.expanded {
             (EXP_W, self.page.expanded_height())
+        } else if self.clock.alarm.is_some() {
+            (204.+AUTO_HIDE_SPACE,self.col_h())
+        } else if self.clock.active() && !self.alerting() && !self.has_media() {
+            (COL_TIMER_W+18.,self.col_h())
         } else if self.alerting() {
             // a meeting hint grows to fit its text
             let w = if self.alert_msg == "Meeting" {
@@ -990,10 +1001,10 @@ impl App {
                 190.0
             };
             (w + AUTO_HIDE_SPACE, self.col_h())
-        } else if self.call_since.is_some() && !self.timer_running() {
+        } else if self.call_since.is_some() && !self.timer_running() && !self.clock.active() {
             (COL_TIMER_W + 20.0, self.col_h())
         } else if self.has_media() {
-            let extra = if self.timer_running() { 58.0 } else { 0.0 };
+            let extra = if self.clock.active() { 84.0 } else if self.timer_running() { 58.0 } else { 0.0 };
             (COL_MEDIA_W + extra, self.col_h())
         } else if self.timer_running() {
             (COL_TIMER_W, self.col_h())
@@ -1091,7 +1102,7 @@ impl App {
 
     /// True when the collapsed pill would show only the clock.
     fn idle_pill(&self) -> bool {
-        !self.alerting() && !(self.call_since.is_some() && !self.timer_running()) && !self.has_media() && !self.timer_running()
+        !self.clock.active() && self.clock.alarm.is_none() && !self.alerting() && !(self.call_since.is_some() && !self.timer_running()) && !self.has_media() && !self.timer_running()
     }
 
     /// Scroll up over the idle pill: next page. A one-shot timer hides the dots afterwards.
@@ -1350,6 +1361,7 @@ impl App {
 
     pub fn on_timer(&mut self, id: usize) {
         match id {
+            agenda::CLOCK | agenda::SOUND => self.clock_tick(id),
             T_ANIM => self.on_anim_tick(),
             T_EDGE => {
                 self.kill_timer(T_EDGE);
@@ -1504,7 +1516,7 @@ impl App {
     }
 
     fn can_auto_close(&self) -> bool {
-        self.expanded && self.cfg.auto_close && !self.pinned && self.entering.is_none()
+        self.expanded && self.cfg.auto_close && !self.pinned && self.entering.is_none() && self.clock.editing.is_none()
             && self.drag.is_none() && self.shelf_press.is_none() && self.shelf_box.is_none()
             && !self.modal_open && self.preview_hold.is_none()
             && !self.shelf_out && !self.shelf_hover && !self.apps_drop_hover
@@ -1516,6 +1528,7 @@ impl App {
         if self.expanded == on {
             return;
         }
+        if !on {self.clock.editing=None;}
         self.expanded = on;
         self.cancel_panel_tip();
         if on {
@@ -1581,7 +1594,7 @@ impl App {
         if !was_open || self.hidden { self.reveal_for_shortcut(); }
         self.set_expanded(true);
         self.select_page(Page::Todo);
-        self.start_entry();
+        self.begin_todo(None,false);
         self.capture_open = !was_open && self.entering.is_some();
         self.render();
     }
@@ -2090,6 +2103,9 @@ impl App {
     }
 
     pub fn on_lbutton_down(&mut self, px: i32, py: i32) {
+        if self.clock.alarm.is_some(){self.stop_alarm();return;}
+        // WM_INPUT may have stopped the alarm just before the same click reaches the panel.
+        if self.clock.dismiss_click.take().is_some_and(|at| at.elapsed().as_millis()<100) {return;}
         self.cancel_panel_tip();
         self.kill_timer(T_LEAVE);
         self.mouse_down = true;
@@ -2101,7 +2117,7 @@ impl App {
             return;
         }
         let mic_mid = (self.sw.x - AUTO_HIDE_SPACE) / 2.0;
-        if !self.expanded && !self.alerting() && !self.timer_running() && self.call_since.is_some() && x > mic_mid - 58.0 && x < mic_mid - 18.0 {
+        if !self.expanded && !self.alerting() && !self.timer_running() && !self.clock.active() && self.call_since.is_some() && x > mic_mid - 58.0 && x < mic_mid - 18.0 {
             self.mic_muted = sys::toggle_mic_mute();
             self.render();
             return;
@@ -2136,6 +2152,10 @@ impl App {
             self.focus_panel();
         }
         let action = self.hit_at(x, y);
+        if self.clock.editing.is_some() && !matches!(action,Some(Act::Agenda(Agenda::Field(_)|Agenda::Confirm|Agenda::Back))) {
+            self.clock.editing=None;
+            if !self.is_entering(){self.release_panel_focus(false)}
+        }
         if self.status_options && !matches!(action, Some(Act::StatusSettings | Act::StatusCard(_) | Act::StatusScroll)) {
             self.status_options = false;
             self.scroll_status_to(self.status_scroll);
@@ -2565,6 +2585,7 @@ impl App {
         }
         self.cancel_panel_tip();
         self.finish_entry(false, false);
+        self.clock.editing=None;
         // A tab change is inside the panel. Restoring the previous app here
         // makes the foreground hook hide the panel when auto-hide is enabled.
         self.drag_temporary_focus = false;
@@ -2820,7 +2841,8 @@ impl App {
                     store::save_todos(&self.todos);
                 }
             }
-            Act::TodoAdd => self.start_entry(),
+            Act::Agenda(op) => self.agenda(op),
+            Act::TodoAdd => self.begin_todo(None,false),
             Act::TodoEdit(i) => self.edit_task(Some(i)),
             Act::TodoSchedule => self.edit_task(None),
             Act::TodoExpand => {
@@ -3272,12 +3294,15 @@ impl App {
         if commit && self.hotkey_editor.is_some() && !self.save_hotkey() {
             return;
         }
+        let todo = self.page==Page::Todo && self.entering.is_some() && !self.entry_search && !self.entry_timer;
+        if todo && commit && !self.save_todo(){self.render();return}
+        if todo {self.draft=Default::default();}
         let Some(buf) = self.entering.take() else {
             return;
         };
         self.ime.clear(self.hwnd);
         self.make_activatable(self.panel_prev_fg.is_some());
-        let hotkey = self.hotkey_editor.take().is_some();
+        self.hotkey_editor.take();
         let timer = std::mem::take(&mut self.entry_timer);
         let search = std::mem::take(&mut self.entry_search);
         if search && !commit {
@@ -3301,17 +3326,6 @@ impl App {
                 self.timer_start = Some(Instant::now());
                 self.after_timer_change();
             }
-        } else if commit && !search && !hotkey {
-            let s = String::from_utf16_lossy(&buf).trim().to_string();
-            if !s.is_empty() {
-                self.todos.push(Todo {
-                    schedule: Default::default(),
-                    done: false,
-                    text: s,
-                });
-                self.todo_row = self.todos.iter().filter(|t| !t.done).count().saturating_sub(TODO_ROWS);
-                store::save_todos(&self.todos);
-            }
         }
         if refocus && !self.prev_fg.0.is_null() {
             unsafe {
@@ -3325,6 +3339,15 @@ impl App {
     }
 
     pub fn on_char(&mut self, c: u16) {
+        if self.clock.editing.is_some() && self.page==Page::Todo {
+            match c {
+                13=>self.agenda(Agenda::Confirm),
+                27=>self.agenda(Agenda::Back),
+                9=>self.agenda(Agenda::Field((self.clock.editing.unwrap_or(0)+1)%3)),
+                _=>{self.clock.input(c);self.render();}
+            }
+            return;
+        }
         if c == text_input::PASTE_CHAR {
             self.paste_editor(self.hwnd);
             return;
@@ -3400,6 +3423,8 @@ impl App {
         if !self.modal_open {
             self.release_panel_focus(false);
         }
+        if self.modal_open {return}
+        if self.clock.editing.take().is_some() { self.render(); }
         if self.entering.is_some() {
             self.finish_entry(false, false);
             self.render();
@@ -4477,7 +4502,7 @@ impl App {
             self.peek = false;
             self.kill_timer(T_PEEK);
         }
-        let fs = fs_all && !(self.peek && self.fs_peekable);
+        let fs = fs_all && !(self.peek && self.fs_peekable) && (self.clock.alarm.is_none() || self.tucked || kind==2);
         if fs {
             self.cancel_panel_tip();
             if self.hot == Some(Act::AutoHide) {

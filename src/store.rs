@@ -66,6 +66,8 @@ pub struct Config {
     pub smart: bool,
     /// A short chime with the important hints (meeting, low battery, break).
     pub smart_sound: bool,
+    #[cfg(windows)]
+    pub countdown_sound: bool,
     /// Optional extra beside the idle clock: 0 off, 1 tasks left, 2 focus minutes today, 3 CPU and RAM, 4 next meeting.
     pub idle_glance: u8,
     /// A thin progress line along the bottom of the notch while a focus session runs.
@@ -255,6 +257,8 @@ pub fn load_config() -> Config {
         auto_close: true,
         smart: true,
         smart_sound: false,
+        #[cfg(windows)]
+        countdown_sound: true,
         idle_glance: 0,
         idle_focus_bar: true,
         idle_meeting_hours: 3,
@@ -328,6 +332,8 @@ pub fn load_config() -> Config {
                 "smart_hide" => cfg.smart_hide = on,
                 "auto_close" => cfg.auto_close = on,
                 "smart" => cfg.smart = on,
+                #[cfg(windows)]
+                "countdown_sound" => cfg.countdown_sound=on,
                 "smart_sound" => cfg.smart_sound = on,
                 "idle_glance" => cfg.idle_glance = v.trim().parse::<u8>().unwrap_or(0).min(4),
                 "idle_focus_bar" => cfg.idle_focus_bar = on,
@@ -426,7 +432,7 @@ pub fn save_config(c: &Config) {
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\n",
         b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order);
     #[cfg(windows)]
-    let text = text + &c.shortcuts.serialize();
+    let text = text + &format!("countdown_sound={}\n",b(c.countdown_sound)) + &c.shortcuts.serialize();
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
 

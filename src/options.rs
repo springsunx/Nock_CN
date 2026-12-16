@@ -47,7 +47,7 @@ const CATEGORIES: [(Category, &str, char); 7] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
-    FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound,
+    FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound, CountdownSound,
     AutoBreak, Peek, Scenes, Autostart, StartMenu,
 }
 
@@ -67,6 +67,7 @@ impl Switch {
             Self::IdleCycle => config.idle_cycle,
             Self::StateDot => config.state_dot,
             Self::SmartHints => config.smart,
+            Self::CountdownSound => config.countdown_sound,
             Self::HintSound => config.smart_sound,
             Self::AutoBreak => config.auto_break,
             Self::Peek => config.peek,
@@ -91,6 +92,7 @@ impl Switch {
             Self::IdleCycle => app.toggle_idle_cycle(),
             Self::StateDot => app.toggle_state_dot(),
             Self::SmartHints => app.toggle_smart(),
+            Self::CountdownSound => { app.cfg.countdown_sound = !app.cfg.countdown_sound; store::save_config(&app.cfg); },
             Self::HintSound => app.toggle_smart_sound(),
             Self::AutoBreak => app.toggle_auto_break(),
             Self::Peek => app.toggle_peek(),
@@ -242,6 +244,7 @@ impl Category {
                 Group { title: "", rows: &[
                     detail("智能提示", "低电量、休息、复制链接", Switch::SmartHints),
                     toggle("会议、低电量和休息提示音", Switch::HintSound),
+                    detail("倒计时提示音", "每 2 秒提醒一次，有操作即停，最长 1 分钟", Switch::CountdownSound),
                     toggle("专注结束后自动休息 5 分钟", Switch::AutoBreak),
                 ] },
                 Group { title: "", rows: &[pick("喝水提醒", Choice::Water), pick("远眺护眼提醒", Choice::Eyes)] },

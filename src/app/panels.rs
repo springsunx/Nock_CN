@@ -164,26 +164,7 @@ impl App {
         self.render();
     }
     pub(super) fn edit_task(&mut self, index: Option<usize>) {
-        if self.is_entering() {
-            return;
-        }
-        self.modal_open = true;
-        let blank = Todo { text: String::new(), done: false, schedule: Default::default() };
-        let existing = index.and_then(|i| self.todos.get(i)).unwrap_or(&blank).clone();
-        if let Some(t) = extras::edit_todo(self.hwnd, &existing) {
-            if let Some(i) = index {
-                if i < self.todos.len() {
-                    self.todos[i] = t;
-                }
-            } else {
-                self.todos.push(t);
-                self.todo_row = self.todos.iter().filter(|t| !t.done).count().saturating_sub(TODO_ROWS);
-            }
-            store::save_todos(&self.todos);
-        }
-        self.modal_open = false;
-        self.mouse_down = false;
-        self.render();
+        self.begin_todo(index, index.is_none());
     }
     pub fn todo_items(&self) -> impl Iterator<Item = (usize, &Todo)> {
         self.todos

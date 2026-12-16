@@ -149,7 +149,13 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
     let m = &a.mstate;
     let ch = a.col_h();
     let timer = a.timer_running();
-
+    if a.clock.alarm.is_some() || (a.clock.active() && !a.has_media() && !a.alerting()) {
+        let label=if a.clock.alarm.is_some() {"时间到　·　停止".into()} else {
+            format!("{}  {}", if a.clock.since.is_some(){"剩余"}else{"已暂停"},a.clock.label())
+        };
+        g.text(&label,Rect::new(0.,0.,w,ch),&f.body,a.accent.fade(ca),Align::Center);
+        return;
+    }
     if a.alerting() {
         let white = Color(1.0, 1.0, 1.0, ca);
         let amber = Color(1.0, 0.72, 0.2, ca);
@@ -206,7 +212,7 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
         return;
     }
 
-    if let (Some(t0), false) = (a.call_since, timer) {
+    if let (Some(t0), false) = (a.call_since, timer || a.clock.active()) {
         let mins = t0.elapsed().as_secs() / 60;
         let (cx, cy) = (w / 2.0 - 40.0, ch / 2.0);
         g.fill_circle(cx - 12.0, cy, 3.0, Color(1.0, 0.3, 0.3, ca));
@@ -234,7 +240,10 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
         let bx = w - 10.0 - 20.0;
         draw_bars(a, bx, ch / 2.0, ca);
         let mut right = bx - 8.0;
-        if timer {
+        if a.clock.active() {
+            g.text(&a.clock.label(),Rect::new(right-80.,0.,80.,ch),&f.small,a.accent.fade(ca),Align::Right);
+            right-=84.;
+        }else if timer {
             let r = Rect::new(right - 50.0, 0.0, 50.0, ch);
             g.text(
                 &fmt_time(a.timer_remaining_ms() as f64 / 1000.0),
@@ -555,6 +564,12 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.shifted(0.0, CONTENT_Y, || draw_page(a.page, ca, hits));
         CONTENT_Y
     };
+    if a.clock.alarm.is_some() && a.page!=Page::Todo {
+        let y=a.page.expanded_height()-49.;
+        g.fill_rrect(Rect::new(18.,y,564.,38.),11.,PANEL_FIELD);
+        g.text("倒计时结束　·　时间到",Rect::new(31.,y,440.,38.),&f.body,a.accent,Align::Left);
+        g.text("停止",Rect::new(490.,y,80.,38.),&f.body,T1,Align::Center);
+    }
     for h in &mut hits[start..] {
         h.r.y += offset;
     }
@@ -1819,45 +1834,50 @@ fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
     let done = a.todos.iter().filter(|t| t.done).count();
-    let count = Rect::new(400.0, PANEL_HEAD.y, 177.0, PANEL_HEAD.h);
-    g.text("待办事项", PANEL_HEAD, &f.body, T1.fade(ca), Align::Left);
-    g.text(&format!("已完成 {done} / {}", a.todos.len()), count, &f.small, T2.fade(ca), Align::Right);
-
-    let entering = a.page == Page::Todo && a.entering.is_some();
-    panel_footer(g, ca);
-    if !entering {
-        let fold=Rect::new(PANEL_X,PANEL_FOOTER_Y,140.,30.);
-        let label=if a.show_done {"▾ 已完成"}else{"▸ 已完成"};
-        hits.push(Hit{r:fold,act:Act::TodoExpand});
-        g.text(&format!("{label} ({done})"),fold,&f.small,a.accent.fade(ca),Align::Left);
-        if a.todo_undo.is_some(){
-            let undo=Rect::new(169.,PANEL_FOOTER_Y,86.,30.);
-            hits.push(Hit{r:undo,act:Act::TodoUndo});
-            g.text("撤销删除",undo,&f.small,a.accent.fade(ca),Align::Center);
-        }
-        let schedule=Rect::new(365.0,PANEL_FOOTER_Y,107.0,30.0);
-        hits.push(Hit{r:schedule,act:Act::TodoSchedule});
-        if hot(a,Act::TodoSchedule){g.fill_rrect(schedule,12.0,HOVER.fade(ca));}
-        g.icon('\u{E823}',Rect::new(schedule.x+6.,schedule.y,22.,30.),&f.icon14,a.accent.fade(ca));
-        g.text("定时待办",Rect::new(schedule.x+28.,schedule.y,76.,30.),&f.small,T1.fade(ca),Align::Left);
-        let add = Rect::new(479.0, PANEL_FOOTER_Y, 102.0, 30.0);
-        hits.push(Hit { r: add, act: Act::TodoAdd });
-        if hot(a, Act::TodoAdd) { g.fill_rrect(add, 12.0, HOVER.fade(ca)); }
-        g.icon('\u{E710}', Rect::new(add.x + 6.0, add.y, 22.0, add.h), &f.icon14, a.accent.fade(ca));
-        g.text("添加待办", Rect::new(add.x + 28.0, add.y, add.w - 30.0, add.h), &f.small, T1.fade(ca), Align::Left);
+    g.text(&format!("待办事项  {}",a.todos.len()),PANEL_HEAD,&f.body,T1.fade(ca),Align::Left);
+    draw_countdown(a,ca,hits);
+    if a.page==Page::Todo && a.is_entering() {
+        draw_todo_editor(a,ca,hits);
+        return;
     }
-    if a.todo_items().next().is_none() && !entering {
+    for (act, glyph, title, x) in [
+        (Act::TodoSchedule, '\u{E823}', "定时待办", 388.0),
+        (Act::TodoAdd, '\u{E710}', "新建待办", 486.0),
+    ] {
+        let r = Rect::new(x, 10.0, 94.0, 30.0);
+        hits.push(Hit { r, act });
+        if hot(a, act) {
+            g.fill_rrect(r, 10.0, HOVER.fade(ca));
+        }
+        // Center the icon and label together so their gap stays fixed at any DPI.
+        let icon_w = 16.0;
+        let gap = 4.0;
+        let left = r.cx() - (icon_w + gap + g.text_width(title, &f.small)) * 0.5;
+        let label_x = left + icon_w + gap;
+        let color = a.accent.fade(ca);
+        g.icon(glyph, Rect::new(left, r.y, icon_w, r.h), &f.icon14, color);
+        g.text(title, Rect::new(label_x, r.y, r.x + r.w - label_x, r.h), &f.small, color, Align::Left);
+    }
+    let fold=Rect::new(PANEL_X,235.,148.,30.);
+    hits.push(Hit{r:fold,act:Act::TodoExpand});
+    g.text(&format!("{} 已完成 ({done})",if a.show_done{"▾"}else{"▸"}),fold,&f.small,T2.fade(ca),Align::Left);
+    if a.todo_undo.is_some(){
+        let undo=Rect::new(462.,235.,115.,30.);
+        hits.push(Hit{r:undo,act:Act::TodoUndo});
+        g.text("撤销删除",undo,&f.small,a.accent.fade(ca),Align::Right);
+    }
+    if a.todo_items().next().is_none() {
         g.text("暂无待办事项", Rect::new(PANEL_X, 132.0, PANEL_W, 34.0), &f.body, T2.fade(ca), Align::Center);
     }
 
-    let track=Rect::new(583.,52.,11.,215.);
+    let track=Rect::new(583.,48.,11.,185.);
     if let Some(thumb)=scroll_thumb(track,TODO_ROWS,a.todo_max(),a.todo_row){
         draw_scrollbar(a,ca,hits,Act::TodoScroll,track,thumb);
     }
-    for (slot,(i,t)) in a.todo_items().skip(a.todo_row).take(TODO_ROWS-usize::from(entering)).enumerate() {
-        let row = Rect::new(PANEL_X, 52.0 + slot as f32 * 43.0, PANEL_W, 37.0);
+    for (slot,(i,t)) in a.todo_items().skip(a.todo_row).take(TODO_ROWS).enumerate() {
+        let row = Rect::new(PANEL_X, 48.0 + slot as f32 * 37.0, PANEL_W, 34.0);
         let edit=Act::TodoEdit(i);
-        if !entering { hits.push(Hit{r:row,act:edit}); }
+        hits.push(Hit{r:row,act:edit});
         let cb = Rect::new(row.x + 4.0, row.y, 32.0, row.h);
         let del = Rect::new(row.x + row.w - 34.0, row.y, 30.0, row.h);
         let fb = Rect::new(del.x - 34.0, row.y, 30.0, row.h);
@@ -1885,16 +1905,131 @@ fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         }
         g.icon('\u{E711}', del, &f.icon14, (if hot(a, remove) { T1 } else { T3 }).fade(ca));
     }
-    if let (Some(buf), true) = (&a.entering, entering) {
-        let y = 52.0 + a.todo_items().count().saturating_sub(a.todo_row).min(TODO_ROWS - 1) as f32 * 43.0;
-        let r = Rect::new(PANEL_X, y, PANEL_W, 37.0);
-        hits.push(Hit { r, act: Act::TextEntry });
-        g.fill_rrect(r, 10.0, PANEL_FIELD.fade(ca));
-        g.edit_text(&String::from_utf16_lossy(buf), "",
-            Rect::new(r.x + 12.0, r.y, r.w - 24.0, r.h), &f.small, T1.fade(ca));
-        g.text("回车添加 · Esc 取消", Rect::new(PANEL_X, PANEL_FOOTER_Y, PANEL_W, 30.0),
-            &f.tiny, T2.fade(ca), Align::Left);
+}
+
+fn agenda_button(a: &App, hits: &mut Vec<Hit>, ca: f32, r: Rect, op: Agenda, label: &str, primary: bool) {
+    let act = Act::Agenda(op);
+    hits.push(Hit { r, act });
+    let c = if primary {
+        a.accent
+    } else if hot(a, act) {
+        HOVER
+    } else {
+        PANEL_FIELD
+    };
+    a.gfx.fill_rrect(r, 9., c.fade(ca));
+    a.gfx.text(label, r, &a.gfx.fonts.small, if primary { BLACK } else { T1 }.fade(ca), Align::Center);
+}
+
+fn draw_countdown(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    use Agenda::*;
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let c = &a.clock;
+    let y = 276.;
+    g.fill_rrect(Rect::new(PANEL_X, y - 6., PANEL_W, 42.), 12., PANEL_SURFACE.fade(ca));
+    g.icon(
+        if c.alarm.is_some() { '\u{E7E7}' } else { '\u{E916}' },
+        Rect::new(25., y, 26., 30.),
+        &f.icon14,
+        a.accent.fade(ca),
+    );
+    let title = if c.alarm.is_some() {
+        "时间到"
+    } else if c.editing.is_some() {
+        "自定义"
+    } else if c.active() && c.since.is_none() {
+        "已暂停"
+    } else {
+        "倒计时"
+    };
+    g.text(title, Rect::new(53., y, 58., 30.), &f.small, a.accent.fade(ca), Align::Left);
+    let mut button = |x, w, op, t, p| agenda_button(a, hits, ca, Rect::new(x, y, w, 30.), op, t, p);
+    if c.alarm.is_some() {
+        g.text("操作即停 · 最长 1 分钟", Rect::new(124., y, 310., 30.), &f.small, T2.fade(ca), Align::Center);
+        button(510., 62., Stop, "停止", true);
+    } else if let Some(active) = c.editing {
+        for (i, label) in ["时", "分", "秒"].iter().enumerate() {
+            let x = 131. + i as f32 * 88.;
+            let r = Rect::new(x, y, 53., 30.);
+            hits.push(Hit { r, act: Act::Agenda(Field(i)) });
+            g.fill_rrect(r, 7., PANEL_FIELD.fade(ca));
+            if i == active {
+                g.stroke_rrect(r, 7., a.accent.fade(ca), 1.)
+            }
+            g.text(&format!("{:02}", c.fields[i]), r, &f.body, T1.fade(ca), Align::Center);
+            g.text(label, Rect::new(x + 54., y, 25., 30.), &f.small, T2.fade(ca), Align::Center);
+        }
+        agenda_button(a, hits, ca, Rect::new(435., y, 63., 30.), Back, "取消", false);
+        agenda_button(a, hits, ca, Rect::new(508., y, 64., 30.), Confirm, "开始", true);
+    } else if c.active() {
+        g.text(&c.label(), Rect::new(186., y, 214., 30.), &f.body, T1.fade(ca), Align::Center);
+        button(397., 60., Pause, if c.since.is_some() { "暂停" } else { "继续" }, true);
+        button(463., 60., Reset, "重置", false);
+        let r = Rect::new(531., y, 40., 30.);
+        hits.push(Hit { r, act: Act::Collapse });
+        g.icon('\u{E70E}', r, &f.icon14, a.accent.fade(ca));
+    } else {
+        for (i, t) in ["1 分", "3 分", "5 分", "10 分", "15 分", "30 分"].iter().enumerate() {
+            button(114. + i as f32 * 63., 58., Start([1, 3, 5, 10, 15, 30][i] * 60), t, false);
+        }
+        button(492., 80., Custom, "自定义", false);
     }
+}
+
+fn draw_todo_editor(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    use Agenda::*;
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let d = &a.draft;
+    g.fill_rrect(
+        Rect::new(PANEL_X, 48., PANEL_W, if d.scheduled { 196. } else { 118. }),
+        13.,
+        PANEL_SURFACE.fade(ca),
+    );
+    let r = Rect::new(32., 61., 536., 36.);
+    hits.push(Hit { r, act: Act::TextEntry });
+    g.fill_rrect(r, 8., PANEL_FIELD.fade(ca));
+    g.stroke_rrect(r, 8., a.accent.fade(ca), 1.);
+    let content = String::from_utf16_lossy(a.entering.as_deref().unwrap_or_default());
+    let input = Rect::new(42., r.y, 512., r.h);
+    if content.is_empty() {
+        g.text("待办内容", Rect::new(48., r.y, 500., r.h), &f.body, T3.fade(ca), Align::Left);
+    }
+    g.edit_text(&content, "", input, &f.body, T1.fade(ca));
+    if d.scheduled {
+        for (name, y) in [("提醒时间", 107.), ("重复", 148.)] {
+            g.text(name, Rect::new(32., y, 74., 33.), &f.small, T1.fade(ca), Align::Left);
+        }
+        agenda_button(a, hits, ca, Rect::new(108., 107., 460., 33.), Date, &d.schedule.datetime(), false);
+        g.icon('\u{E787}', Rect::new(530., 107., 32., 33.), &f.icon14, a.accent.fade(ca));
+        for (i, s) in ["不重复", "每天", "工作日", "每周"].iter().enumerate() {
+            agenda_button(
+                a,
+                hits,
+                ca,
+                Rect::new(108. + 116. * i as f32, 148., 112., 32.),
+                Repeat(i as u8),
+                s,
+                d.schedule.repeat == i as u8,
+            );
+        }
+    }
+    let y = if d.scheduled { 198. } else { 116. };
+    agenda_button(
+        a,
+        hits,
+        ca,
+        Rect::new(32., y, 92., 30.),
+        Toggle,
+        if d.scheduled { "移除提醒" } else { "添加提醒" },
+        false,
+    );
+    if let Some(s) = d.error {
+        g.text(s, Rect::new(133., y, 270., 30.), &f.small, C_PINK.fade(ca), Align::Left);
+    }
+    agenda_button(a, hits, ca, Rect::new(429., y, 64., 30.), Cancel, "取消", false);
+    agenda_button(a, hits, ca, Rect::new(503., y, 65., 30.), Save, "保存", true);
 }
 
 fn draw_calendar(a: &App, ca: f32) {

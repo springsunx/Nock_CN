@@ -10,7 +10,6 @@ use windows::Win32::{Graphics::Gdi::InvalidateRect, UI::Input::KeyboardAndMouse:
 enum Accessory {
     File,
     Icon,
-    Reminder,
 }
 pub struct Field {
     toggle: bool,
@@ -30,10 +29,6 @@ impl Field {
     }
     pub fn icon_file(mut self) -> Self {
         self.accessory = Some(Accessory::Icon);
-        self
-    }
-    pub fn reminder(mut self) -> Self {
-        self.accessory = Some(Accessory::Reminder);
         self
     }
     pub fn enabled_for(mut self, field: usize, choice: usize) -> Self {
@@ -101,6 +96,12 @@ pub fn edit(
 ) -> Option<Vec<String>> {
     dialog(owner, title, icon, fields, hint, &validate, None)
 }
+pub(crate) fn pick_time(owner: HWND, value: &str) -> Option<String> {
+    let picker = style::Picker::new(value, crate::cal::now().0);
+    dialog(owner, "选择提醒时间", '\u{E787}', vec![], "", &|_| None, Some(Panel::Time(picker)))
+        .and_then(|mut v| v.pop())
+}
+
 fn dialog(
     owner: HWND,
     title: &str,
@@ -135,7 +136,6 @@ fn dialog(
                 match accessory {
                     Accessory::File => "浏览文件",
                     Accessory::Icon => "浏览图标文件",
-                    Accessory::Reminder => "选择日期和时间",
                 },
             );
         }
@@ -256,15 +256,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
             let _ = SetDlgItemTextW(h, 100, w!("在线监控"));
             let _ = SetDlgItemTextW(h, 101, w!("https://example.com/dashboard"));
         }
-        if form.title == "新建定时待办" {
-            let _ = SetDlgItemTextW(h, 100, w!("新建提醒"));
-            let _ = SetDlgItemTextW(h, 101, w!("2030-01-07 09:30"));
-        }
-        if matches!(form.title, "编辑待办" | "新建定时待办") {
-            if let Ok(button) = GetDlgItem(Some(h), 201) {
-                SendMessageW(button, BM_CLICK, None, None);
-            }
-        }
         if form.title == "编辑应用" && !value(h, 103).is_empty() {
             if let Ok(btn) = GetDlgItem(Some(h), 303) {
                 SendMessageW(btn, BM_CLICK, None, None);
@@ -375,11 +366,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
                         crate::icons::Location::parse(&path).map(|loc| loc.stored())
                     }
                 }),
-                Some(Accessory::Reminder) => {
-                    let picker = style::Picker::new(&value(h, id - 100), crate::cal::now().0);
-                    dialog(h, "选择提醒时间", '\u{E787}', vec![], "", &|_| None, Some(Panel::Time(picker)))
-                        .and_then(|mut v| v.pop())
-                }
                 None => None,
             };
             if let Some(text) = next {
@@ -465,22 +451,11 @@ fn native_fields_round_trip() {
     let h = HWND::default();
     let web = crate::extras::edit_app(h, None).unwrap();
     assert_eq!(web.name, "在线监控");
-    let t = crate::store::Todo {
-        done: false,
-        text: "确认本周项目进度".into(),
-        schedule: crate::extras::Schedule { due: 1894008600, repeat: 2, notified: false },
-    };
-    let edited = crate::extras::edit_todo(h, &t).unwrap();
-    assert_eq!(edited.text, t.text);
-    assert_eq!(edited.schedule.datetime(), "2030-01-08 10:31");
-    assert_eq!(edited.schedule.repeat, 2);
+    let original = "2030-01-07 09:30";
+    assert_eq!(pick_time(h, original).as_deref(), Some("2030-01-08 10:31"));
     CANCEL_PICKER.set(true);
-    assert_eq!(crate::extras::edit_todo(h, &t).unwrap().schedule, t.schedule);
+    assert_eq!(pick_time(h, original), None);
     CANCEL_PICKER.set(false);
-    let new = crate::store::Todo { done: false, text: String::new(), schedule: Default::default() };
-    let created = crate::extras::edit_todo(h, &new).unwrap();
-    assert_eq!(created.schedule.datetime(), "2030-01-08 10:31");
-    assert_eq!(created.schedule.repeat, 0);
     let app = crate::store::AppEntry {
         name: "记事本".into(),
         target: r"C:\Windows\notepad.exe".into(),
