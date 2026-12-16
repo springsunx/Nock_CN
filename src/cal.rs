@@ -69,10 +69,24 @@ fn meeting_link(text: &str) -> Option<String> {
         let tail = &rest[i..];
         let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '\\' | '<' | '>' | '"')).unwrap_or(tail.len());
         let url = &tail[..end];
-        if HOSTS.iter().any(|h| url.contains(h)) {
+        // Match only the HTTPS authority. Reject userinfo and malformed ports
+        // instead of treating a service name in a path or query as a host.
+        let authority = url[8..].split(['/', '?', '#']).next().unwrap_or("");
+        let host = match authority.split_once(':') {
+            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p != 0) => name,
+            Some(_) => "",
+            None => authority,
+        };
+        let valid = host.len() <= 253 && host.split('.').all(|label| {
+            (1..=63).contains(&label.len()) && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        let host = host.to_ascii_lowercase();
+        if valid && HOSTS.iter().any(|&h| host == h || host.strip_suffix(h).is_some_and(|s| s.ends_with('.'))) {
             return Some(url.to_string());
         }
-        rest = &tail[8..];
+        rest = &tail[end..];
     }
     None
 }
@@ -349,6 +363,28 @@ BEGIN:VEVENT\r\nUID:b\r\nDTSTART:20261019T090000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,T
 BEGIN:VEVENT\r\nUID:c\r\nDTSTART:20261019T110000Z\r\nSTATUS:CANCELLED\r\nSUMMARY:Gone\r\nEND:VEVENT\r\n\
 BEGIN:VEVENT\r\nUID:d\r\nDTSTART;VALUE=DATE:20261019\r\nSUMMARY:Holiday\r\nEND:VEVENT\r\n\
 END:VCALENDAR\r\n";
+
+    #[test]
+    fn meeting_urls_require_an_exact_host_or_subdomain() {
+        for url in [
+            "https://us02web.ZOOM.us:443/j/1", "https://meet.google.com/abc",
+            "https://teams.microsoft.com/l/meetup-join/abc", "https://teams.live.com/meet",
+            "https://example.webex.com/join/abc",
+        ] {
+            assert_eq!(meeting_link(url).as_deref(), Some(url));
+        }
+        for url in [
+            "https://example.org/?url=https://zoom.us/j/1",
+            "https://example.org/zoom.us", "https://example.org/?next=meet.google.com",
+            "https://zoom.us.example.org/", "https://notzoom.us/j/1", "https://zoom.us@example.org",
+            "https://zoom.us:443@example.org", "https://.zoom.us/", "https://zoom.us:invalid/",
+            "https://user@zoom.us/", "http://meet.google.com/abc",
+        ] {
+            assert_eq!(meeting_link(url), None, "{url}");
+        }
+        assert_eq!(meeting_link("https://other.example/zoom.us 后续 https://zoom.us/j/1").as_deref(),
+            Some("https://zoom.us/j/1"));
+    }
 
     #[test]
     fn parses_one_off_recurring_and_skips() {
