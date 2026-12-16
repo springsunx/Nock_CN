@@ -24,6 +24,9 @@ impl App {
         }
     }
     pub(super) fn close_preview(&mut self) {
+        if let Some(v) = &self.preview {
+            self.preview_rect = Some(v.compact_rect());
+        }
         let showing = self.preview.take().is_some();
         self.preview_hold = None;
         self.shell_session = None;
@@ -41,7 +44,10 @@ impl App {
         let Some(v) = self.preview.as_mut().filter(|v| v.hwnd == hwnd) else {
             return;
         };
-        match v.input(packed) {
+        let action = v.input(packed);
+        let rect = v.compact_rect();
+        self.preview_rect = Some(rect);
+        match action {
             Some(Action::Step(d)) => self.step_preview(d),
             Some(Action::Close) => self.close_preview(),
             _ => {}
@@ -96,7 +102,14 @@ impl App {
             return;
         };
         let full = self.prefer_full();
-        self.preview = Viewer::from_file(self.hwnd, session.monitor, data, full, (index, total));
+        self.preview = Viewer::from_file(
+            self.hwnd,
+            session.monitor,
+            data,
+            full,
+            (index, total),
+            self.preview_rect,
+        );
         if self.preview.is_none() {
             self.close_preview();
         }
@@ -122,6 +135,7 @@ impl App {
             path,
             self.prefer_full(),
             (at + 1, self.shelf_visible_count()),
+            self.preview_rect,
         ) else {
             return;
         };
@@ -153,6 +167,7 @@ impl App {
             p.frame.preview_bytes(),
             self.prefer_full(),
             (at + 1, count),
+            self.preview_rect,
         ) else {
             return;
         };
@@ -181,6 +196,9 @@ impl App {
         }
     }
     fn step_preview(&mut self, d: i32) {
+        if let Some(v) = &self.preview {
+            self.preview_rect = Some(v.compact_rect());
+        }
         if let Some(session) = &self.shell_session {
             let _ = session.command.send(d);
             return;

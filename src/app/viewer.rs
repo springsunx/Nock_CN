@@ -46,6 +46,102 @@ fn zoom(r: Rect, x: f32, y: f32, k: f32, w: f32, h: f32) -> Rect {
         h,
     )
 }
+
+/// Grab width around the window border, in logical pixels.
+const EDGE: f32 = 6.;
+/// Smallest user-chosen compact window, in logical pixels.
+const MIN_W: f32 = 420.;
+const MIN_H: f32 = 280.;
+
+fn monitor_size(m: RECT) -> (i32, i32) {
+    (m.right - m.left, m.bottom - m.top)
+}
+
+/// Border edges under a logical point: bit 1 left, 2 right, 4 top, 8 bottom.
+fn edge_zone(w: f32, h: f32, x: f32, y: f32) -> u8 {
+    let mut e = 0;
+    if x <= EDGE {
+        e |= 1;
+    } else if x >= w - EDGE {
+        e |= 2;
+    }
+    if y <= EDGE {
+        e |= 4;
+    } else if y >= h - EDGE {
+        e |= 8;
+    }
+    e
+}
+
+fn clamp_compact(
+    mon: RECT,
+    dpi: f32,
+    compact: (i32, i32),
+    place: (i32, i32),
+) -> ((i32, i32), (i32, i32)) {
+    let (mw, mh) = monitor_size(mon);
+    let min_w = ((MIN_W * dpi) as i32).min(mw);
+    let min_h = ((MIN_H * dpi) as i32).min(mh);
+    let w = compact.0.clamp(min_w, mw);
+    let h = compact.1.clamp(min_h, mh);
+    (
+        (w, h),
+        (
+            place.0.clamp(mon.left, (mon.right - w).max(mon.left)),
+            place.1.clamp(mon.top, (mon.bottom - h).max(mon.top)),
+        ),
+    )
+}
+
+/// Compact rect `(x, y, w, h)` after dragging a window by `(dx, dy)`.
+fn move_rect(mon: RECT, start: (i32, i32, i32, i32), dx: i32, dy: i32) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = start;
+    (
+        (x + dx).clamp(mon.left, (mon.right - w).max(mon.left)),
+        (y + dy).clamp(mon.top, (mon.bottom - h).max(mon.top)),
+        w,
+        h,
+    )
+}
+
+/// Compact rect `(x, y, w, h)` after dragging border `edges` by `(dx, dy)`.
+fn resize_rect(
+    mon: RECT,
+    dpi: f32,
+    start: (i32, i32, i32, i32),
+    edges: u8,
+    dx: i32,
+    dy: i32,
+) -> (i32, i32, i32, i32) {
+    let (mw, mh) = monitor_size(mon);
+    let min_w = ((MIN_W * dpi) as i32).min(mw);
+    let min_h = ((MIN_H * dpi) as i32).min(mh);
+    let (sx, sy, sw, sh) = start;
+    let (mut x0, mut y0) = (sx, sy);
+    let (mut x1, mut y1) = (sx + sw, sy + sh);
+    if edges & 1 != 0 {
+        x0 = (sx + dx).clamp(mon.left, (x1 - min_w).max(mon.left));
+    }
+    if edges & 2 != 0 {
+        x1 = (sx + sw + dx).clamp((x0 + min_w).min(mon.right), mon.right);
+    }
+    if edges & 4 != 0 {
+        y0 = (sy + dy).clamp(mon.top, (y1 - min_h).max(mon.top));
+    }
+    if edges & 8 != 0 {
+        y1 = (sy + sh + dy).clamp((y0 + min_h).min(mon.bottom), mon.bottom);
+    }
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// An in-progress window drag: `edges == 0` moves the window, otherwise it
+/// resizes the border bits (1 left, 2 right, 4 top, 8 bottom).
+#[derive(Clone, Copy)]
+struct Drag {
+    edges: u8,
+    start: (i32, i32),
+    rect: (i32, i32, i32, i32),
+}
 pub(super) fn read_image_bytes(path: &str) -> Option<Vec<u8>> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     read_limited(Path::new(path), LIMIT).filter(|v| v.len() <= LIMIT as usize)
@@ -338,9 +434,14 @@ pub(super) struct Viewer {
     size: (i32, i32),
     dpi: f32,
     origin: (i32, i32),
+    /// User-chosen compact window size and screen position (physical pixels);
+    /// full screen temporarily overrides them and restores them on exit.
+    compact: (i32, i32),
+    place: (i32, i32),
     hover: Option<Action>,
     pressed: Option<Action>,
     pan: Option<(f32, f32)>,
+    drag: Option<Drag>,
     visible: bool,
 }
 impl Drop for Viewer {
@@ -351,9 +452,58 @@ impl Drop for Viewer {
     }
 }
 
+/// Resize cursor when the pointer is over a resizable border of a compact
+/// preview. Full-screen previews fill the monitor and have no borders.
+unsafe fn resize_cursor(hwnd: HWND) -> Option<HCURSOR> {
+    let mut wr = RECT::default();
+    GetWindowRect(hwnd, &mut wr).ok()?;
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(mon, &mut mi).as_bool() || wr == mi.rcMonitor {
+        return None;
+    }
+    let mut pt = POINT::default();
+    GetCursorPos(&mut pt).ok()?;
+    let edge = EDGE * sys::scale_of(mon);
+    let (w, h) = ((wr.right - wr.left) as f32, (wr.bottom - wr.top) as f32);
+    let (x, y) = ((pt.x - wr.left) as f32, (pt.y - wr.top) as f32);
+    if x < 0. || y < 0. || x > w || y > h {
+        return None;
+    }
+    let mut e = 0;
+    if x <= edge {
+        e |= 1;
+    } else if x >= w - edge {
+        e |= 2;
+    }
+    if y <= edge {
+        e |= 4;
+    } else if y >= h - edge {
+        e |= 8;
+    }
+    let id = match e {
+        1 | 2 | 3 => IDC_SIZEWE,
+        4 | 8 | 12 => IDC_SIZENS,
+        5 | 10 => IDC_SIZENWSE,
+        6 | 9 => IDC_SIZENESW,
+        _ => return None,
+    };
+    LoadCursorW(None, id).ok()
+}
+
 // Route input through the owner's queue. No borrowed App pointer in a second
 // window procedure, even during synchronous capture/visibility changes.
 unsafe extern "system" fn viewer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_SETCURSOR {
+        if let Some(cursor) = resize_cursor(hwnd) {
+            SetCursor(Some(cursor));
+            return LRESULT(1);
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
@@ -412,8 +562,9 @@ impl Viewer {
         path: &str,
         full: bool,
         pos: (usize, usize),
+        rect: Option<(i32, i32, i32, i32)>,
     ) -> Option<Self> {
-        Self::from_file(owner, monitor, FileData::read(path), full, pos)
+        Self::from_file(owner, monitor, FileData::read(path), full, pos, rect)
     }
     pub fn picture(
         owner: HWND,
@@ -421,12 +572,13 @@ impl Viewer {
         bytes: &[u8],
         full: bool,
         pos: (usize, usize),
+        rect: Option<(i32, i32, i32, i32)>,
     ) -> Option<Self> {
         let data = FileData {
             title: "剪贴板图片".into(),
             ..Default::default()
         };
-        Self::new(owner, monitor, data, Some(bytes), full, pos)
+        Self::new(owner, monitor, data, Some(bytes), full, pos, rect)
     }
     pub fn from_file(
         owner: HWND,
@@ -434,9 +586,10 @@ impl Viewer {
         mut data: FileData,
         full: bool,
         pos: (usize, usize),
+        rect: Option<(i32, i32, i32, i32)>,
     ) -> Option<Self> {
         let bytes = data.image.take();
-        Self::new(owner, monitor, data, bytes.as_deref(), full, pos)
+        Self::new(owner, monitor, data, bytes.as_deref(), full, pos, rect)
     }
     fn new(
         owner: HWND,
@@ -445,6 +598,7 @@ impl Viewer {
         bytes: Option<&[u8]>,
         full: bool,
         pos: (usize, usize),
+        rect: Option<(i32, i32, i32, i32)>,
     ) -> Option<Self> {
         let (w, h) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
         if w <= 0 || h <= 0 {
@@ -452,6 +606,12 @@ impl Viewer {
         }
         let mon = unsafe { MonitorFromRect(&monitor, MONITOR_DEFAULTTONEAREST) };
         let dpi = sys::scale_of(mon).min(w as f32 / 420.).min(h as f32 / 260.);
+        let (dw, dh) = (w.min((800. * dpi) as i32), h.min((564. * dpi) as i32));
+        let (size, place) = match rect {
+            Some((x, y, rw, rh)) => ((rw, rh), (x, y)),
+            None => ((dw, dh), (monitor.left + (w - dw) / 2, monitor.top + (h - dh) / 2)),
+        };
+        let (compact, place) = clamp_compact(monitor, dpi, size, place);
         // The backing surface covers the whole monitor so any preview (text too)
         // can toggle full screen without reallocating.
         let (bw, bh) = (w, h);
@@ -521,12 +681,15 @@ impl Viewer {
             original,
             dest: Rect::new(0., 0., 1., 1.),
             position: pos,
-            size: (bw, bh),
+            size: compact,
             dpi,
-            origin: (0, 0),
+            origin: place,
+            compact,
+            place,
             hover: None,
             pressed: None,
             pan: None,
+            drag: None,
             visible: true,
         };
         v.layout();
@@ -546,27 +709,29 @@ impl Viewer {
         (self.size.0 as f32 / self.dpi, self.size.1 as f32 / self.dpi)
     }
     fn layout(&mut self) {
-        let (w, h) = (
-            self.monitor.right - self.monitor.left,
-            self.monitor.bottom - self.monitor.top,
-        );
-        self.size = if self.full {
-            (w, h)
+        if self.full {
+            let (mw, mh) = monitor_size(self.monitor);
+            self.size = (mw, mh);
+            self.origin = (self.monitor.left, self.monitor.top);
         } else {
-            (
-                w.min((800. * self.dpi) as i32),
-                h.min((564. * self.dpi) as i32),
-            )
-        };
-        self.origin = (
-            self.monitor.left + (w - self.size.0) / 2,
-            self.monitor.top + (h - self.size.1) / 2,
-        );
+            self.size = self.compact;
+            self.origin = self.place;
+        }
         let (w, h) = self.dims();
         self.dest = image_rect(w, h, self.original.0, self.original.1);
         if self.source.is_some() {
             self.refresh_image();
         }
+    }
+    /// Compact placement `(x, y, w, h)` in physical screen pixels.
+    pub fn compact_rect(&self) -> (i32, i32, i32, i32) {
+        (self.place.0, self.place.1, self.compact.0, self.compact.1)
+    }
+    /// True when the image is panned/zoomed beyond the window on some axis, so
+    /// dragging pans the picture instead of moving the window.
+    fn zoomed(&self) -> bool {
+        let (w, h) = self.dims();
+        self.dest.w > w + 0.5 || self.dest.h > h + 0.5
     }
     /// Re-create the bitmap at the destination's exact device-pixel size using
     /// the high-quality WIC filter, and snap the destination to whole pixels.
@@ -787,11 +952,17 @@ impl Viewer {
     pub fn input(&mut self, packed: isize) -> Option<Action> {
         let packed = packed as u64;
         let msg = packed as u16 as u32;
-        let x = (packed >> 32) as i16 as f32 / self.dpi;
-        let y = (packed >> 48) as i16 as f32 / self.dpi;
+        let px = (packed >> 32) as i16 as i32;
+        let py = (packed >> 48) as i16 as i32;
+        let x = px as f32 / self.dpi;
+        let y = py as f32 / self.dpi;
         let (w, h) = self.dims();
         if msg == WM_TIMER {
-            if self.pan.is_none() && self.pressed.is_none() && self.hover.is_none() {
+            if self.pan.is_none()
+                && self.drag.is_none()
+                && self.pressed.is_none()
+                && self.hover.is_none()
+            {
                 self.visible = false;
                 let _ = self.paint();
             }
@@ -807,6 +978,29 @@ impl Viewer {
             .map(|b| b.0);
         match msg {
             WM_MOUSEMOVE => {
+                if let Some(d) = self.drag {
+                    if unsafe { GetCapture() } != self.hwnd {
+                        self.drag = None;
+                    } else {
+                        // The client point is relative to the window as it is
+                        // now, so its screen position tracks the drag even as
+                        // the origin moves under the cursor.
+                        let (sx, sy) = (self.origin.0 + px, self.origin.1 + py);
+                        let (dx, dy) = (sx - d.start.0, sy - d.start.1);
+                        let rect = if d.edges == 0 {
+                            move_rect(self.monitor, d.rect, dx, dy)
+                        } else {
+                            resize_rect(self.monitor, self.dpi, d.rect, d.edges, dx, dy)
+                        };
+                        if rect != (self.place.0, self.place.1, self.compact.0, self.compact.1) {
+                            self.place = (rect.0, rect.1);
+                            self.compact = (rect.2, rect.3);
+                            self.layout();
+                            let _ = self.paint();
+                        }
+                        return None;
+                    }
+                }
                 if let Some((ox, oy)) = self.pan {
                     if unsafe { GetCapture() } != self.hwnd {
                         self.pan = None;
@@ -833,15 +1027,33 @@ impl Viewer {
             }
             WM_LBUTTONDOWN => {
                 self.pressed = self.hover;
-                if self.hover.is_none() && self.image.is_some() && !self.bar().contains(x, y) {
-                    self.pan = Some((x, y));
+                if self.hover.is_none() && !self.bar().contains(x, y) {
+                    let edge = if self.full { 0 } else { edge_zone(w, h, x, y) };
+                    let start = (self.origin.0 + px, self.origin.1 + py);
+                    let rect = self.compact_rect();
+                    if edge != 0 {
+                        self.drag = Some(Drag { edges: edge, start, rect });
+                    } else if self.image.is_some() {
+                        if self.zoomed() {
+                            self.pan = Some((x, y));
+                        } else if !self.full {
+                            self.drag = Some(Drag { edges: 0, start, rect });
+                        }
+                    } else if !self.full {
+                        self.drag = Some(Drag { edges: 0, start, rect });
+                    }
                 }
             }
-            WM_LBUTTONDBLCLK if self.image.is_some() && !self.bar().contains(x, y) => {
+            WM_LBUTTONDBLCLK
+                if self.image.is_some()
+                    && !self.bar().contains(x, y)
+                    && (self.full || edge_zone(w, h, x, y) == 0) =>
+            {
                 self.magnify(x, y, None)
             }
             WM_LBUTTONUP => {
                 self.pan = None;
+                self.drag = None;
                 if let Some(a) = self.pressed.take().filter(|a| Some(*a) == self.hover) {
                     match a {
                         Action::Zoom(d) => self.magnify(w / 2., h / 2., Some(1.2f32.powi(d))),
@@ -890,7 +1102,7 @@ mod tests {
                 bottom: 540,
             };
             let mut window =
-                Viewer::file(owner, bounds, "assets/icon256.png", true, (1, 2)).unwrap();
+                Viewer::file(owner, bounds, "assets/icon256.png", true, (1, 2), None).unwrap();
             if let Some(dir) = std::env::var_os("PREVIEW_DIR") {
                 let (_, _, buf) = window.gfx.snapshot();
                 std::fs::write(PathBuf::from(dir).join("preview960.raw"), buf).unwrap();
@@ -960,6 +1172,40 @@ mod tests {
             assert_eq!(msg.wParam.0, hwnd.0 as usize);
             drop(window);
             assert!(!IsWindow(Some(hwnd)).as_bool());
+
+            // Compact preview: drag to move, drag a border to resize.
+            let room = RECT {
+                left: 0,
+                top: 0,
+                right: 1200,
+                bottom: 800,
+            };
+            let mut compact =
+                Viewer::file(owner, room, "assets/icon256.png", false, (1, 1), None).unwrap();
+            assert_eq!(compact.compact_rect(), (200, 118, 800, 564));
+            let send = |v: &mut Viewer, msg: u32, x: i32, y: i32| {
+                let lp = LPARAM((x as isize) | ((y as isize) << 16));
+                SendMessageW(v.hwnd, msg, None, Some(lp));
+                let mut event = MSG::default();
+                assert!(PeekMessageW(
+                    &mut event,
+                    Some(owner),
+                    WM_VIEW_INPUT,
+                    WM_VIEW_INPUT,
+                    PM_REMOVE
+                )
+                .as_bool());
+                v.input(event.lParam.0);
+            };
+            send(&mut compact, WM_LBUTTONDOWN, 400, 250);
+            send(&mut compact, WM_MOUSEMOVE, 430, 270);
+            send(&mut compact, WM_LBUTTONUP, 430, 270);
+            assert_eq!(compact.compact_rect(), (230, 138, 800, 564));
+            send(&mut compact, WM_LBUTTONDOWN, 798, 300);
+            send(&mut compact, WM_MOUSEMOVE, 848, 300);
+            send(&mut compact, WM_LBUTTONUP, 848, 300);
+            assert_eq!(compact.compact_rect(), (230, 138, 850, 564));
+            drop(compact);
             DestroyWindow(owner).unwrap();
         }
     }
@@ -1028,5 +1274,55 @@ mod tests {
         );
         let wide = image_rect(1080., 1920., 800., 400.);
         assert_eq!((wide.x, wide.y, wide.w, wide.h), (0., 690., 1080., 540.));
+    }
+    #[test]
+    fn edge_zone_marks_borders_and_corners() {
+        let (w, h) = (800., 564.);
+        assert_eq!(edge_zone(w, h, 400., 300.), 0);
+        assert_eq!(edge_zone(w, h, 2., 300.), 1);
+        assert_eq!(edge_zone(w, h, 798., 300.), 2);
+        assert_eq!(edge_zone(w, h, 400., 3.), 4);
+        assert_eq!(edge_zone(w, h, 400., 562.), 8);
+        assert_eq!(edge_zone(w, h, 1., 1.), 5);
+        assert_eq!(edge_zone(w, h, 799., 563.), 10);
+        assert_eq!(edge_zone(w, h, 799., 1.), 6);
+        assert_eq!(edge_zone(w, h, 1., 563.), 9);
+    }
+    #[test]
+    fn dragging_moves_and_resizes_within_the_monitor() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let start = (560, 258, 800, 564);
+        assert_eq!(move_rect(mon, start, 40, -20), (600, 238, 800, 564));
+        // Stops at the monitor edges instead of leaving the screen.
+        assert_eq!(move_rect(mon, start, 5000, -5000), (1120, 0, 800, 564));
+        assert_eq!(move_rect(mon, start, -5000, 5000), (0, 516, 800, 564));
+        // Right/bottom edges grow and clamp to the monitor.
+        assert_eq!(
+            resize_rect(mon, 1., start, 2 | 8, 100, 50),
+            (560, 258, 900, 614)
+        );
+        assert_eq!(
+            resize_rect(mon, 1., start, 2 | 8, 5000, 5000),
+            (560, 258, 1360, 822)
+        );
+        // Left/top edges move the origin and stop at the minimum size.
+        assert_eq!(
+            resize_rect(mon, 1., start, 1 | 4, 60, 40),
+            (620, 298, 740, 524)
+        );
+        assert_eq!(
+            resize_rect(mon, 1., start, 1 | 4, 5000, 5000),
+            (940, 542, 420, 280)
+        );
+        // A saved placement on another monitor is clamped into this one.
+        assert_eq!(
+            clamp_compact(mon, 1., (300, 200), (-900, 40)),
+            ((420, 280), (0, 40))
+        );
     }
 }

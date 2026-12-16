@@ -601,6 +601,9 @@ pub struct App {
     preview: Option<viewer::Viewer>,
     preview_hold: Option<u32>,
     preview_clip: Option<String>,
+    /// Last user-chosen compact preview placement `(x, y, w, h)`, remembered
+    /// across previews in this session.
+    preview_rect: Option<(i32, i32, i32, i32)>,
     preview_hook: Option<shell_preview::Hook>,
     shell_session: Option<shell_preview::Session>,
     pub recycle_available: Option<bool>,
@@ -835,6 +838,7 @@ impl App {
             preview: None,
             preview_hold: None,
             preview_clip: None,
+            preview_rect: None,
             preview_hook: None,
             shell_session: None,
             recycle_available: None,
