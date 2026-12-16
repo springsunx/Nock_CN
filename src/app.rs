@@ -27,6 +27,7 @@ use crate::sys;
 use crate::text_input;
 mod panels;
 mod agenda;
+mod usage;
 pub use agenda::Agenda;
 
 // ------------------------------------------------------------------ layout
@@ -155,14 +156,16 @@ pub enum Page {
     Game,
     Power,
     Todo,
+    Usage,
 }
 
 // Page discriminants are persisted. PAGES is the default display order.
-pub const PAGES: [Page; 10] = [
+pub const PAGES: [Page; 11] = [
     Page::Media,
     Page::Controls,
     Page::Today,
     Page::Todo,
+    Page::Usage,
     Page::Stats,
     Page::Clipboard,
     Page::Shelf,
@@ -214,7 +217,7 @@ impl Page {
     }
 
     pub fn uses_tall_layout(self) -> bool {
-        matches!(self, Self::Todo | Self::Stats | Self::Clipboard | Self::Shelf | Self::Apps)
+        matches!(self, Self::Todo | Self::Usage | Self::Stats | Self::Clipboard | Self::Shelf | Self::Apps)
     }
 }
 
@@ -287,6 +290,8 @@ pub enum Act {
     TodoExpand,
     TodoSchedule,
     Agenda(Agenda),
+    UsageRange(usize),
+    UsagePause,
     TodoUndo,
     TodoScroll,
     AppWebsite,
@@ -553,6 +558,7 @@ pub struct App {
     pub todo_row: usize,
     pub draft: agenda::Draft,
     pub clock: agenda::Countdown,
+    pub usage: usage::Usage,
     pub show_done: bool,
     pub todo_undo: Option<(usize, Todo)>,
     pub grid_filter: String,
@@ -772,6 +778,7 @@ impl App {
             todos: store::load_todos(),
             todo_row: 0,
             draft: Default::default(),
+            usage: Default::default(),
             clock: agenda::Countdown { fields:[0,5,0], ..Default::default() },
             show_done: false,
             todo_undo: None,
@@ -1361,6 +1368,7 @@ impl App {
 
     pub fn on_timer(&mut self, id: usize) {
         match id {
+            usage::T_USAGE=>self.update_usage(),
             agenda::CLOCK | agenda::SOUND => self.clock_tick(id),
             T_ANIM => self.on_anim_tick(),
             T_EDGE => {
@@ -1541,6 +1549,7 @@ impl App {
         self.kill_timer(T_LEAVE);
         self.kill_timer(T_HOVER);
         if on {
+            if self.page == Page::Usage {self.update_usage();}
             if self.page == Page::Controls {
                 self.refresh_controls();
             } else if self.page == Page::Media {
@@ -2397,7 +2406,17 @@ impl App {
             } else {
                 self.select_page(self.first_visible_page());
             }
+        } else if self.page == Page::Usage {
+            let u=&mut self.usage;
+            u.scroll=if delta<0{(u.scroll+1).min(u.rows.len().saturating_sub(5))}else{u.scroll.saturating_sub(1)};
+            self.render();
         } else if self.page == Page::Todo {
+            if let Some(Act::Agenda(Agenda::Field(i)))=self.hit_at(x,y) {
+                let n=self.clock.fields[i] as i32+delta.signum();
+                self.clock.fields[i]=n.rem_euclid(if i==0{100}else{60}) as u32;
+                self.agenda(Agenda::Field(i));return;
+            }
+            if self.is_entering(){return}
             self.todo_row=if delta<0 {(self.todo_row+1).min(self.todo_max())}else{self.todo_row.saturating_sub(1)};
             self.render();
         } else if self.page == Page::Controls {
@@ -2599,6 +2618,7 @@ impl App {
         self.prev_page = self.page;
         self.page = p;
         self.page_t = if self.expanded { 0.0 } else { 1.0 };
+        if p == Page::Usage {self.usage.summary(crate::cal::now().0/86400);}
         if p == Page::Controls {
             self.refresh_controls();
         } else if p == Page::Media {
@@ -2841,6 +2861,8 @@ impl App {
                     store::save_todos(&self.todos);
                 }
             }
+            Act::UsageRange(i)=>{self.usage.period=i;self.usage.scroll=0;self.update_usage();}
+            Act::UsagePause=>self.toggle_usage(),
             Act::Agenda(op) => self.agenda(op),
             Act::TodoAdd => self.begin_todo(None,false),
             Act::TodoEdit(i) => self.edit_task(Some(i)),

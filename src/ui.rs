@@ -448,6 +448,7 @@ pub fn tab_label(page: Page) -> &'static str {
         Page::Controls => "控制",
         Page::Today => "今日",
         Page::Todo => "待办",
+        Page::Usage => "用时",
         Page::Stats => "状态",
         Page::Clipboard => "剪贴板",
         Page::Shelf => "暂存区",
@@ -465,7 +466,7 @@ pub fn tab_rects(cfg: &crate::store::Config) -> Vec<(Page, Rect)> {
     let total: f32 = widths.iter().map(|(_, w)| w).sum();
     let (left, right) = (46.0, EXP_W - 72.0);
     let gaps = widths.len().saturating_sub(1) as f32;
-    let gap = ((right - left - total) / gaps.max(1.0)).clamp(2.0, 12.0);
+    let gap = ((right - left - total) / gaps.max(1.0)).clamp(0.0, 12.0);
     let used = total + gap * gaps;
     let mut x = left + (right - left - used) / 2.0;
     widths
@@ -532,6 +533,7 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         Page::Shelf => page_shelf(a, ca, hits),
         Page::Today => page_today(a, ca, hits),
         Page::Todo => page_todo(a, ca, hits),
+        Page::Usage => page_usage(a, ca, hits),
         Page::Stats => page_stats(a, ca, hits),
         Page::Power => page_power(a, ca, hits),
         Page::Game => {
@@ -1828,6 +1830,103 @@ fn page_today(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     g.icon('\u{E72C}', rb, &f.icon14, T1.fade(ca));
 
     draw_calendar(a, ca);
+}
+
+fn page_usage(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let u = &a.usage;
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let fmt = |s: u64| {
+        if s < 60 {
+            format!("{s} 秒")
+        } else if s < 3600 {
+            format!("{} 分", s / 60)
+        } else {
+            format!("{} 时 {:02} 分", s / 3600, s / 60 % 60)
+        }
+    };
+    g.text("屏幕使用时间", PANEL_HEAD, &f.body, T1.fade(ca), Align::Left);
+    for (i, label) in ["今日", "昨日", "近 7 天", "近 30 天"].iter().enumerate() {
+        let act = Act::UsageRange(i);
+        let r = Rect::new(296. + i as f32 * 72., 11., 68., 29.);
+        hits.push(Hit { r, act });
+        let chosen = u.period == i;
+        g.fill_rrect(
+            r,
+            9.,
+            if chosen {
+                a.accent.fade(0.2 * ca)
+            } else if hot(a, act) {
+                HOVER.fade(ca)
+            } else {
+                PANEL_SURFACE.fade(ca)
+            },
+        );
+        g.text(label, r, &f.small, if chosen { a.accent } else { T1 }.fade(ca), Align::Center);
+    }
+    g.text(&fmt(u.total), Rect::new(20., 45., 285., 34.), &f.body, T1.fade(ca), Align::Left);
+    let extra = if u.period >= 2 {
+        format!("日均 {}", fmt(u.total / if u.period == 2 { 7 } else { 30 }))
+    } else if u.period == 0 && u.previous_day > 0 {
+        match u.total.cmp(&u.previous_day) {
+            std::cmp::Ordering::Equal => "与昨日持平".into(),
+            order => format!(
+                "比昨日{} {}",
+                if order.is_gt() { "多" } else { "少" },
+                fmt(u.total.abs_diff(u.previous_day))
+            ),
+        }
+    } else {
+        format!("{} 个应用", u.rows.len())
+    };
+    g.text(&extra, Rect::new(292., 45., 280., 34.), &f.small, T2.fade(ca), Align::Right);
+    for (x, w, label, align) in [
+        (30., 162., "应用", Align::Left),
+        (207., 130., "前台占比", Align::Left),
+        (345., 106., "前台用时", Align::Right),
+        (463., 104., "后台运行", Align::Right),
+    ] {
+        g.text(label, Rect::new(x, 77., w, 24.), &f.small, T2.fade(ca), align);
+    }
+    for (i, (name, fg, bg)) in u.rows.iter().skip(u.scroll).take(5).enumerate() {
+        let y = 103. + i as f32 * 33.;
+        g.fill_rrect(Rect::new(PANEL_X, y, PANEL_W, 30.), 7., PANEL_SURFACE.fade(ca));
+        g.text(name, Rect::new(30., y, 163., 30.), &f.small, T1.fade(ca), Align::Left);
+        let ratio = *fg as f32 / u.total.max(1) as f32;
+        g.fill_rrect(Rect::new(207., y + 13., 82., 4.), 2., T3.fade(ca * 0.5));
+        if ratio > 0. {
+            g.fill_rrect(Rect::new(207., y + 13., 82. * ratio, 4.), 2., a.accent.fade(ca));
+        }
+        g.text(&format!("{:.0}%", ratio * 100.), Rect::new(293., y, 43., 30.), &f.tiny, T2.fade(ca), Align::Right);
+        g.text(&fmt(*fg), Rect::new(345., y, 106., 30.), &f.small, T1.fade(ca), Align::Right);
+        g.text(&fmt(*bg), Rect::new(463., y, 104., 30.), &f.small, T2.fade(ca), Align::Right);
+    }
+    if u.rows.is_empty() {
+        g.text("暂无使用记录", Rect::new(20., 144., 560., 40.), &f.body, T2.fade(ca), Align::Center);
+    }
+    if let Some(r) = scroll_thumb(Rect::new(586., 103., 4., 162.), 5, u.rows.len().saturating_sub(5), u.scroll) {
+        g.fill_rrect(r, 2., T3.fade(ca));
+    }
+    panel_footer(g, ca);
+    let r = Rect::new(471., PANEL_FOOTER_Y, 109., 30.);
+    hits.push(Hit { r, act: Act::UsagePause });
+    g.text(
+        if u.failed {
+            "统计保存失败"
+        } else if u.paused {
+            "统计已暂停"
+        } else {
+            "仅保存在本机 · 空闲 5 分钟后暂停"
+        },
+        Rect::new(21., r.y, 410., 30.),
+        &f.small,
+        T2.fade(ca),
+        Align::Left,
+    );
+    if hot(a, Act::UsagePause) {
+        g.fill_rrect(r, 8., HOVER.fade(ca));
+    }
+    g.text(if u.paused { "继续统计" } else { "暂停统计" }, r, &f.small, a.accent.fade(ca), Align::Center);
 }
 
 fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {

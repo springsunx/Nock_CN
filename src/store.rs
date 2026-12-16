@@ -314,7 +314,17 @@ pub fn load_config() -> Config {
                     cfg.hidden_tabs = if mask == WINDOWS_TAB_MASK { 0 } else { mask };
                 }
                 #[cfg(windows)]
-                "tab_order" => cfg.tab_order = parse_order(v, &crate::app::PAGES, |page| page as u8),
+                "tab_order" => {
+                    use crate::app::Page;
+                    cfg.tab_order = parse_order(v, &crate::app::PAGES, |page| page as u8);
+                    // Place the new tab next to Todo when upgrading a saved layout.
+                    if !v.split(',').any(|s| s.trim().parse::<u8>() == Ok(Page::Usage as u8)) {
+                        cfg.tab_order.retain(|&p| p != Page::Usage);
+                        if let Some(i) = cfg.tab_order.iter().position(|&p| p == Page::Todo) {
+                            cfg.tab_order.insert(i+1, Page::Usage);
+                        }
+                    }
+                }
                 #[cfg(windows)]
                 "use_date_pattern" => cfg.use_date_pattern=on,
                 #[cfg(windows)]

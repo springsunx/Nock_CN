@@ -174,6 +174,7 @@ fn main() -> Result<()> {
 
         let _ = AddClipboardFormatListener(hwnd);
         if let Some(a) = app() {
+            a.start_usage();
             a.cfg.shortcuts.register(hwnd);
         }
         let _ = SetWinEventHook(
@@ -250,7 +251,10 @@ fn quit_now(hwnd: HWND) -> ! {
     unsafe {
         remove_tray(hwnd);
         let _ = RemoveClipboardFormatListener(hwnd);
-        if let Some(a) = app() { a.cfg.shortcuts.unregister(hwnd); }
+        if let Some(a) = app() {
+            a.usage.finish();
+            a.cfg.shortcuts.unregister(hwnd);
+        }
         let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
     std::process::exit(0)
@@ -266,6 +270,7 @@ unsafe extern "system" fn win_event(
     _time: u32,
 ) {
     if let Some(a) = app() {
+        if _event==EVENT_SYSTEM_FOREGROUND {a.usage_foreground();}
         sys::watch_foreground_location(a.hwnd);
         a.on_foreground();
     }
@@ -341,6 +346,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             options::display_changed(a);
         }
         WM_DESTROY => {
+            a.usage.finish();
             a.cfg.shortcuts.unregister(hwnd);
             sys::reserve_top(hwnd, &RECT::default(), 0);
             PostQuitMessage(0)
