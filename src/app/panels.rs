@@ -10,20 +10,7 @@ impl App {
         self.apps.iter().enumerate().filter(move |(_, e)| self.grid_filter.is_empty() || matches(&e.name))
     }
     pub(super) fn custom_icon(&self, path: &str) -> Option<ID2D1Bitmap> {
-        let location = crate::icons::Location::parse(path)?;
-        let path = location.path.as_str();
-        if location.library() {
-            return location.library_bitmap(&self.gfx);
-        }
-        if extras::extension(path) == "exe" {
-            let icon = sys::file_icon(Path::new(path))?;
-            let result = self.gfx.bitmap_from_hicon(icon).ok();
-            unsafe {
-                let _ = DestroyIcon(icon);
-            }
-            return result;
-        }
-        self.gfx.thumbnail(&viewer::read_image_bytes(path)?, 64).ok()
+        crate::icons::custom_bitmap(&self.gfx, path)
     }
     pub(super) fn edit_launcher(&mut self, index: Option<usize>) {
         if self.entry_search {

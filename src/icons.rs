@@ -4,6 +4,7 @@ use crate::{
     extras,
     gfx::{Bitmap, Gfx},
 };
+use std::io::Read;
 use std::path::{Component, Path};
 use windows::{
     core::HSTRING,
@@ -102,6 +103,29 @@ impl Location {
             _ => Err("请选择 ICO、PNG、EXE 或 ICL 文件"),
         }
     }
+}
+
+/// Decode a pinned app's custom icon (ICL / ICO / EXE / PNG) into a bitmap.
+pub fn custom_bitmap(gfx: &Gfx, spec: &str) -> Option<Bitmap> {
+    let loc = Location::parse(spec)?;
+    if loc.library() {
+        return loc.library_bitmap(gfx);
+    }
+    if extras::extension(&loc.path) == "exe" {
+        let icon = crate::sys::file_icon(Path::new(&loc.path))?;
+        let bmp = gfx.bitmap_from_hicon(icon).ok();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
+        }
+        return bmp;
+    }
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&loc.path).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > LIMIT as usize {
+        return None;
+    }
+    gfx.thumbnail(&bytes, 64).ok()
 }
 
 pub struct Icon(HICON);
