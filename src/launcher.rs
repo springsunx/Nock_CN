@@ -877,6 +877,36 @@ fn icon_path(p: &str) -> String {
     e
 }
 
+/// Where a result row's icon comes from.
+enum IconRequest {
+    /// A file, folder, shortcut or program path (expanded and looked up on PATH).
+    File(String),
+    /// A shell parse name such as `shell:AppsFolder\...` (Start-menu and Store apps).
+    Shell(String),
+    /// No bitmap of its own: drawn as a letter badge (websites, `ms-settings:` ...).
+    Badge,
+    /// No bitmap of its own: drawn as a keyboard glyph (`hotkey:` apps).
+    Hotkey,
+}
+
+/// How a pinned app's target should be turned into an icon, mirroring the Apps page.
+fn app_icon_request(target: &str) -> IconRequest {
+    let t = target.trim();
+    if t.is_empty() {
+        return IconRequest::Badge;
+    }
+    if crate::hotkey::Hotkey::is_target(t) {
+        return IconRequest::Hotkey;
+    }
+    if t.starts_with("shell:") {
+        return IconRequest::Shell(t.to_string());
+    }
+    match sys::resolve_path(&run::expand(t)) {
+        Some(path) => IconRequest::File(path.to_string_lossy().into_owned()),
+        None => IconRequest::Badge,
+    }
+}
+
 unsafe fn file_icon_handle(path: &str) -> isize {
     let w = HSTRING::from(path);
     let mut sfi = SHFILEINFOW::default();
@@ -975,6 +1005,14 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// Reload pinned apps from disk, dropping cached app icons so edits made on
+    /// the Apps page (new target or custom icon) show up in Run mode.
+    fn reload_apps(&mut self) {
+        self.apps = store::load_apps();
+        let names: Vec<String> = self.apps.iter().map(|a| a.name.clone()).collect();
+        self.icons.retain(|k, _| !names.contains(k));
+    }
+
     pub fn new(hwnd: HWND) -> Self {
         Self {
             hwnd,
@@ -1126,6 +1164,20 @@ struct RowDraw {
     sub: String,
     glyph: Option<char>,
     icon: Option<ID2D1Bitmap>,
+    fallback: RowFallback,
+}
+
+/// What to draw in the icon slot when a row has no bitmap.
+#[derive(Clone, Copy)]
+enum RowFallback {
+    /// Generic document glyph (file rows without an icon).
+    Generic,
+    /// App icon still loading: leave the slot empty to avoid a flash.
+    Blank,
+    /// Accent circle with a keyboard glyph (`hotkey:` apps).
+    Hotkey,
+    /// Letter badge in a stable color, like the Apps page.
+    Badge(char, Color),
 }
 
 impl App {
@@ -1209,7 +1261,7 @@ impl App {
         l.tracking = false;
         if run {
             l.programs = run::programs();
-            l.apps = store::load_apps();
+            l.reload_apps();
         }
         let (res, src): (Vec<_>, Vec<_>) = if run {
             run::suggest("", &run::history(), &[], &l.apps).into_iter().unzip()
@@ -1339,7 +1391,7 @@ impl App {
         }
         if run {
             l.programs = run::programs();
-            l.apps = store::load_apps();
+            l.reload_apps();
             let (res, src): (Vec<_>, Vec<_>) = run::suggest("", &run::history(), &[], &l.apps).into_iter().unzip();
             l.results = res;
             l.run_src = src;
@@ -1515,7 +1567,8 @@ impl App {
             l.icons.clear();
             l.icon_pending.clear();
         }
-        let mut need: Vec<(String, String)> = Vec::new();
+        let mut need: Vec<(String, IconRequest)> = Vec::new();
+        let mut settled: Vec<String> = Vec::new();
         for (i, p) in l.results.iter().enumerate().skip(l.top).take(MAX_ROWS) {
             if quick::split(p).is_some() {
                 continue;
@@ -1523,13 +1576,36 @@ impl App {
             if l.icons.contains_key(p) || l.icon_pending.contains(p) {
                 continue;
             }
-            // A pinned app row is the app's name: its icon comes from its target.
-            let path = match l.run.then(|| l.run_src.get(i)).flatten() {
-                Some(run::Src::App(j)) => l.apps.get(*j).map_or_else(|| icon_path(p), |a| icon_path(&a.target)),
-                _ => icon_path(p),
+            // A pinned app row is the app's name: its icon comes from its custom
+            // icon or, failing that, from its target.
+            let app = match l.run.then(|| l.run_src.get(i)).flatten() {
+                Some(run::Src::App(j)) => l.apps.get(*j),
+                _ => None,
             };
-            l.icon_pending.insert(p.clone());
-            need.push((p.clone(), path));
+            if let Some(a) = app {
+                if !a.icon.is_empty() {
+                    let bmp = l.gfx.as_ref().and_then(|g| crate::icons::custom_bitmap(g, &a.icon));
+                    if let Some(bmp) = bmp {
+                        l.icons.insert(p.clone(), Some(bmp));
+                        continue;
+                    }
+                }
+            }
+            let req = match app {
+                Some(a) => app_icon_request(&a.target),
+                None => IconRequest::File(icon_path(p)),
+            };
+            match req {
+                // Drawn as a badge or glyph, no bitmap to extract.
+                IconRequest::Badge | IconRequest::Hotkey => settled.push(p.clone()),
+                req => {
+                    l.icon_pending.insert(p.clone());
+                    need.push((p.clone(), req));
+                }
+            }
+        }
+        for p in settled {
+            l.icons.insert(p, None);
         }
         if need.is_empty() {
             return;
@@ -1539,8 +1615,16 @@ impl App {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
-            for (p, path) in need {
-                let icon = unsafe { file_icon_handle(&path) };
+            for (p, req) in need {
+                let icon = unsafe {
+                    match req {
+                        IconRequest::File(path) => file_icon_handle(&path),
+                        // SHGetFileInfoW on a bare `shell:...` string only yields the
+                        // generic document icon; resolve it through the shell namespace.
+                        IconRequest::Shell(name) => sys::shell_icon(&name).map_or(0, |i| i.0 as isize),
+                        _ => 0,
+                    }
+                };
                 ICONS_DONE.lock().unwrap().push((p, icon));
                 unsafe {
                     let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_ICONS, WPARAM(0), LPARAM(0));
@@ -1574,7 +1658,7 @@ impl App {
             l.history_pending = false;
             l.history.set_prefill(false);
             l.programs = run::programs();
-            l.apps = store::load_apps();
+            l.reload_apps();
             l.results.clear();
             l.run_src.clear();
             l.top = 0;
@@ -2386,8 +2470,27 @@ impl App {
             .map(|(i, p)| {
                 let (a, b) = if run { run_labels(p, l.run_src.get(i).copied(), &l.apps) } else { labels(p) };
                 let glyph = quick::split(p).and_then(|q| q.2.chars().next());
-                let icon = if glyph.is_some() { None } else { l.icons.get(p).and_then(|o| o.clone()) };
-                RowDraw { name: a, sub: b, glyph, icon }
+                let loaded = l.icons.get(p);
+                let icon = if glyph.is_some() { None } else { loaded.and_then(|o| o.clone()) };
+                let app = match (run, l.run_src.get(i)) {
+                    (true, Some(run::Src::App(j))) => l.apps.get(*j),
+                    _ => None,
+                };
+                let fallback = if glyph.is_some() || icon.is_some() {
+                    RowFallback::Generic
+                } else if let Some(app) = app {
+                    if loaded.is_none() {
+                        RowFallback::Blank
+                    } else if crate::hotkey::Hotkey::is_target(&app.target) {
+                        RowFallback::Hotkey
+                    } else {
+                        let ch = app.name.chars().next().and_then(|c| c.to_uppercase().next()).unwrap_or('?');
+                        RowFallback::Badge(ch, crate::gfx::name_color(&app.name))
+                    }
+                } else {
+                    RowFallback::Generic
+                };
+                RowDraw { name: a, sub: b, glyph, icon, fallback }
             })
             .collect();
         let caret = {
@@ -2478,7 +2581,19 @@ impl App {
                             } else if let Some(bmp) = &row.icon {
                                 g.draw_bitmap(bmp, icon_rect, 4.0, 1.0);
                             } else {
-                                g.icon('\u{E7C3}', icon_rect, &g.fonts.icon18, T3);
+                                match row.fallback {
+                                    RowFallback::Generic => g.icon('\u{E7C3}', icon_rect, &g.fonts.icon18, T3),
+                                    RowFallback::Blank => {}
+                                    RowFallback::Hotkey => {
+                                        g.fill_circle(icon_rect.cx(), icon_rect.cy(), 14.0, accent.fade(0.20));
+                                        g.icon('\u{E765}', icon_rect, &g.fonts.icon18, accent);
+                                    }
+                                    RowFallback::Badge(ch, color) => {
+                                        g.fill_circle(icon_rect.cx(), icon_rect.cy(), 14.0, color);
+                                        let s = ch.to_string();
+                                        g.text(&s, icon_rect, &g.fonts.small, Color(0.0, 0.0, 0.0, 0.75), Align::Center);
+                                    }
+                                }
                             }
                             let left = PAD + 16.0 + 28.0 + 14.0;
                             let width = W - left - (PAD + 14.0);
@@ -2784,6 +2899,23 @@ mod tests {
         assert!(run::forget_in(&mut h, "文件管理"));
         let rows = run::suggest("", &h, &[], &[]);
         assert!(!rows.iter().any(|r| r.0 == "文件管理"), "{rows:?}");
+    }
+
+    #[test]
+    fn app_icons_follow_target_kind() {
+        // Store / Start-menu apps resolve through the shell namespace, not as file paths.
+        assert!(matches!(app_icon_request(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), IconRequest::Shell(_)));
+        // Websites, ms-settings: and other protocol targets have no icon of their own.
+        assert!(matches!(app_icon_request("https://zen.yearnx.example/"), IconRequest::Badge));
+        assert!(matches!(app_icon_request("ms-settings:"), IconRequest::Badge));
+        assert!(matches!(app_icon_request("  "), IconRequest::Badge));
+        // Hotkey apps show the keyboard glyph.
+        assert!(matches!(app_icon_request("hotkey:ctrl+alt+n"), IconRequest::Hotkey));
+        // Real programs and folders still get their file icon.
+        let exe = std::env::current_exe().unwrap();
+        assert!(matches!(app_icon_request(&exe.to_string_lossy()), IconRequest::File(_)));
+        let dir = std::env::temp_dir();
+        assert!(matches!(app_icon_request(&dir.to_string_lossy()), IconRequest::File(_)));
     }
 
     #[test]
