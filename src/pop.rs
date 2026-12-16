@@ -38,6 +38,14 @@ pub struct PwEntry {
     pub auth: String,
     pub buf: Vec<u16>,
     pub show: bool,
+    pub cursor: Option<usize>,
+}
+
+impl PwEntry {
+    /// Caret index in `buf` (UTF-16 units); None keeps it at the end.
+    pub(crate) fn cursor(&self) -> usize {
+        self.cursor.unwrap_or(self.buf.len()).min(self.buf.len())
+    }
 }
 
 /// Eight dots chasing each other, the usual "working" indicator.
@@ -402,6 +410,7 @@ impl App {
             auth,
             buf: Vec::new(),
             show: false,
+            cursor: None,
         });
         self.pop_activatable(true);
         self.kill_timer(T_POPLEAVE);
@@ -658,9 +667,15 @@ impl App {
                         y += 26.0;
                         let password = String::from_utf16_lossy(&entry.buf);
                         let shown = if entry.show {
-                            password
+                            password.clone()
                         } else {
                             "\u{2022}".repeat(password.chars().count())
+                        };
+                        let caret = if entry.show {
+                            entry.cursor()
+                        } else {
+                            let cur = entry.cursor().min(entry.buf.len());
+                            String::from_utf16_lossy(&entry.buf[..cur]).chars().count()
                         };
                         let empty = entry.buf.is_empty();
                         let field = Rect::new(16.0, y, w - 32.0, 32.0);
@@ -673,7 +688,7 @@ impl App {
                                 let hint = Rect::new(input.x + 6.0, input.y, input.w - 6.0, input.h);
                                 g.text("输入密码", hint, &g.fonts.small, th.t2, Align::Left);
                             }
-                            g.edit_text(&shown, "", input, &g.fonts.small, th.t1);
+                            g.edit_text_at(&shown, "", input, &g.fonts.small, th.t1, Some(caret));
                         }));
                         y += 42.0;
                         let ready = entry.buf.len() >= 8;
@@ -1115,6 +1130,37 @@ impl App {
                     .pop
                     .as_ref()
                     .and_then(|p| p.hits.iter().find(|(r, _)| r.contains(x, y)).map(|h| h.1));
+                if let Some(PopAct::PwField) = act {
+                    let field = self.pop.as_ref().and_then(|p| {
+                        p.hits.iter().find(|(_, a)| matches!(a, PopAct::PwField)).map(|(r, _)| *r)
+                    });
+                    let new_cursor = field.and_then(|field| {
+                        let pw = self.pw.as_ref()?;
+                        let input = Rect::new(field.x + 10.0, field.y, field.w - 20.0, field.h);
+                        let password = String::from_utf16_lossy(&pw.buf);
+                        let shown = if pw.show {
+                            password.clone()
+                        } else {
+                            "\u{2022}".repeat(password.chars().count())
+                        };
+                        let cur = if pw.show {
+                            pw.cursor()
+                        } else {
+                            String::from_utf16_lossy(&pw.buf[..pw.cursor()]).chars().count()
+                        };
+                        let hit = self.gfx.text_index_at(&shown, input, &self.gfx.fonts.small, x, cur);
+                        Some(if pw.show {
+                            hit
+                        } else {
+                            password.chars().take(hit).map(char::len_utf16).sum::<usize>().min(pw.buf.len())
+                        })
+                    });
+                    if let (Some(pw), Some(at)) = (self.pw.as_mut(), new_cursor) {
+                        pw.cursor = Some(at);
+                        self.render_pop();
+                    }
+                    return LRESULT(0);
+                }
                 if let Some(PopAct::Vol(r)) | Some(PopAct::Bri(r)) = act {
                     if let Some(p) = self.pop.as_mut() {
                         p.drag = Some(r);
@@ -1235,6 +1281,10 @@ impl App {
                 let r = if self.pw.is_some() { MA_ACTIVATE } else { MA_NOACTIVATE };
                 LRESULT(r as isize)
             }
+            WM_KEYDOWN if self.pw.is_some() => {
+                self.pw_key(wp.0 as u16);
+                LRESULT(0)
+            }
             WM_CHAR => {
                 if self.pw.is_some() {
                     let c = wp.0 as u16;
@@ -1249,13 +1299,23 @@ impl App {
                         }
                         0x08 => {
                             if let Some(pw) = self.pw.as_mut() {
-                                pw.buf.pop();
+                                let cur = pw.cursor();
+                                pw.cursor = Some(text_input::delete_before(&mut pw.buf, cur));
                             }
                         }
+                        0x7F => {
+                            if let Some(pw) = self.pw.as_mut() {
+                                let cur = pw.cursor();
+                                pw.cursor = Some(text_input::delete_word_before(&mut pw.buf, cur));
+                            }
+                        }
+                        c if (0xD800..=0xDBFF).contains(&c) && self.pw.as_ref().is_some_and(|pw| pw.buf.len() + 2 > 63) => {}
                         c if c >= 0x20 => {
                             if let Some(pw) = self.pw.as_mut() {
                                 if pw.buf.len() < 63 {
-                                    pw.buf.push(c);
+                                    let cur = pw.cursor();
+                                    pw.buf.insert(cur, c);
+                                    pw.cursor = Some(cur + 1);
                                 }
                             }
                         }
@@ -1274,6 +1334,43 @@ impl App {
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         }
+    }
+
+    fn pw_key(&mut self, vk: u16) -> bool {
+        let is_move = vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_HOME.0 || vk == VK_END.0;
+        if !is_move && vk != VK_DELETE.0 {
+            return false;
+        }
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let changed = {
+            let Some(pw) = self.pw.as_mut() else { return false };
+            let cur = pw.cursor();
+            if vk == VK_DELETE.0 {
+                let at = text_input::delete_after(&mut pw.buf, cur);
+                pw.cursor = Some(at);
+                true
+            } else {
+                let next = if vk == VK_LEFT.0 {
+                    if ctrl { text_input::prev_word(&pw.buf, cur) } else { text_input::prev_char(&pw.buf, cur) }
+                } else if vk == VK_RIGHT.0 {
+                    if ctrl { text_input::next_word(&pw.buf, cur) } else { text_input::next_char(&pw.buf, cur) }
+                } else if vk == VK_HOME.0 {
+                    0
+                } else {
+                    pw.buf.len()
+                };
+                if next != cur {
+                    pw.cursor = Some(next);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            self.render_pop();
+        }
+        true
     }
 
     fn set_vol_from(&mut self, r: Rect, x: f32) {

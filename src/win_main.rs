@@ -324,6 +324,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYUP if wp.0 == VK_SPACE.0 as usize => a.release_preview_key(),
         WM_KEYDOWN if wp.0 == VK_SPACE.0 as usize && lp.0 & (1 << 30) != 0 && !a.is_entering() => {}
+        WM_KEYDOWN if a.on_entry_key(wp.0 as u16) => {}
         WM_KEYDOWN if a.on_shelf_key(wp.0 as u16) => {}
         WM_CHAR => a.on_char(wp.0 as u16),
         WM_KILLFOCUS => a.on_kill_focus(),

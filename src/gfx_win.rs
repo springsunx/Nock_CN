@@ -320,13 +320,16 @@ impl Gfx {
     }
 
     /// Draw an active single-line field and remember its caret in window coordinates.
-    /// The text scrolls when it runs out of room, keeping the insertion point visible.
-    pub fn edit_text(&self, text: &str, suffix: &str, r: Rect, f: &IDWriteTextFormat, c: Color) {
+    /// The caret sits at a UTF-16 index into `text` (`None` = end); the text scrolls
+    /// when it runs out of room, keeping the insertion point visible.
+    pub fn edit_text_at(
+        &self, text: &str, suffix: &str, r: Rect, f: &IDWriteTextFormat, c: Color, cursor: Option<usize>,
+    ) {
         if c.3 <= 0.003 || r.w < 2.0 {
             return;
         }
         let mut utf16: Vec<_> = text.encode_utf16().collect();
-        let cursor = utf16.len() as u32;
+        let cursor = cursor.unwrap_or(utf16.len()).min(utf16.len()) as u32;
         utf16.extend(suffix.encode_utf16());
 
         let mut x = 0.0f32;
@@ -362,6 +365,42 @@ impl Gfx {
         let (x0, y0) = transform(caret.x, caret.y);
         let (x1, y1) = transform(caret.x + caret.w, caret.y + caret.h);
         self.caret.set(Some(Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())));
+    }
+
+    /// UTF-16 caret index nearest to a logical x coordinate in an active field.
+    /// Uses the same scroll offset as `edit_text_at` so clicking matches what is shown.
+    pub fn text_index_at(&self, text: &str, r: Rect, f: &IDWriteTextFormat, x: f32, cursor: usize) -> usize {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        if utf16.is_empty() {
+            return 0;
+        }
+        let cursor = cursor.min(utf16.len());
+        unsafe {
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let Ok(layout) = self.dw.CreateTextLayout(&utf16, f, 4096.0, r.h) else {
+                return cursor;
+            };
+            let mut caret_x = 0.0f32;
+            let mut hit_y = 0.0f32;
+            let mut hit = DWRITE_HIT_TEST_METRICS::default();
+            let c = cursor as u32;
+            let _ = layout.HitTestTextPosition(c.saturating_sub(1), c != 0, &mut caret_x, &mut hit_y, &mut hit);
+            let scroll = (caret_x - r.w + 2.0).max(0.0);
+            let local_x = (x - r.x + scroll).max(0.0);
+            let mut trailing = BOOL(0);
+            let mut inside = BOOL(0);
+            let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+            if layout.HitTestPoint(local_x, r.h * 0.5, &mut trailing, &mut inside, &mut metrics).is_ok() {
+                let at = if trailing.as_bool() {
+                    metrics.textPosition.saturating_add(metrics.length)
+                } else {
+                    metrics.textPosition
+                } as usize;
+                at.min(utf16.len())
+            } else {
+                cursor
+            }
+        }
     }
 
     pub fn text(&self, s: &str, r: Rect, f: &IDWriteTextFormat, c: Color, align: Align) {

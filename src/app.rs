@@ -392,7 +392,16 @@ struct ShelfBox {
 pub struct HotkeyEditor {
     pub fields: [Vec<u16>; 2],
     pub active: usize,
+    pub cursor: Option<usize>,
     pub error: Option<&'static str>,
+}
+
+impl HotkeyEditor {
+    /// Caret index in the active field (UTF-16 units); None keeps it at the end.
+    pub(crate) fn cursor(&self) -> usize {
+        let len = self.fields[self.active].len();
+        self.cursor.unwrap_or(len).min(len)
+    }
 }
 
 // ------------------------------------------------------------------ spring
@@ -597,6 +606,8 @@ pub struct App {
     pub recycle_available: Option<bool>,
     pub traffic: crate::extras::Traffic,
     pub entering: Option<Vec<u16>>,
+    /// Caret index in `entering` (UTF-16 units); None keeps it at the end.
+    entry_cursor: Option<usize>,
     /// the text being typed is a timer length in minutes, not a task
     pub entry_timer: bool,
     /// the notch was opened by the quick-add hotkey, so close it again afterwards
@@ -829,6 +840,7 @@ impl App {
             recycle_available: None,
             traffic: Default::default(),
             entering: None,
+            entry_cursor: None,
             entry_timer: false,
             capture_open: false,
             level: 0.0,
@@ -2736,7 +2748,29 @@ impl App {
     pub(crate) fn do_act(&mut self, act: Act, x: f32) {
         match act {
             Act::Options => crate::options::request_open(self.hwnd),
-            Act::TextEntry => {}
+            Act::TextEntry => {
+                if self.is_entering() && self.hotkey_editor.is_none() && self.clock.editing.is_none() {
+                    let hit = self.rect_of(Act::TextEntry);
+                    let buf = self.entering.as_ref();
+                    if let (Some(hit), Some(buf)) = (hit, buf) {
+                        let field = if self.entry_timer {
+                            Some((hit, &self.gfx.fonts.big))
+                        } else if self.entry_search {
+                            Some((Rect::new(hit.x + 31.0, hit.y, hit.w - 41.0, hit.h), &self.gfx.fonts.small))
+                        } else if self.page == Page::Todo {
+                            Some((Rect::new(hit.x + 10.0, hit.y, hit.w - 24.0, hit.h), &self.gfx.fonts.body))
+                        } else {
+                            None
+                        };
+                        if let Some((field, font)) = field {
+                            let text = String::from_utf16_lossy(buf);
+                            let at = self.gfx.text_index_at(&text, field, font, x, self.entry_cursor());
+                            self.entry_cursor = Some(at);
+                            self.render();
+                        }
+                    }
+                }
+            }
             Act::Collapse => {
                 self.pinned = false;
                 self.set_expanded(false);
@@ -3069,8 +3103,24 @@ impl App {
                 self.hotkey_editor = Some(HotkeyEditor::default());
             }
             Act::HotkeyField(i) => {
+                let hit = self.rect_of(Act::HotkeyField(i));
+                let mut render = false;
                 if let Some(form) = &mut self.hotkey_editor {
-                    form.active = i.min(form.fields.len() - 1);
+                    let i = i.min(form.fields.len() - 1);
+                    if form.active != i {
+                        form.active = i;
+                        form.cursor = None;
+                    } else if let Some(hit) = hit {
+                        let input = Rect::new(hit.x + 12.0, hit.y, hit.w - 24.0, hit.h);
+                        let text = String::from_utf16_lossy(&form.fields[i]);
+                        let cur = form.cursor();
+                        let at = self.gfx.text_index_at(&text, input, &self.gfx.fonts.body, x, cur);
+                        form.cursor = Some(at);
+                        render = true;
+                    }
+                }
+                if render {
+                    self.render();
                 }
             }
             Act::SaveHotkey => self.finish_entry(true, true),
@@ -3335,6 +3385,53 @@ impl App {
         self.entering.is_some()
     }
 
+    /// Caret position in `entering` (UTF-16 units); defaults to the end.
+    pub(crate) fn entry_cursor(&self) -> usize {
+        let len = self.entering.as_ref().map_or(0, Vec::len);
+        self.entry_cursor.unwrap_or(len).min(len)
+    }
+
+    /// Move the caret or delete forward while typing in the inline editor.
+    pub fn on_entry_key(&mut self, vk: u16) -> bool {
+        if self.hotkey_editor.is_some() {
+            return self.on_hotkey_key(vk);
+        }
+        if !self.is_entering() || self.clock.editing.is_some() {
+            return false;
+        }
+        let cur = self.entry_cursor();
+        let len = self.entering.as_ref().map_or(0, Vec::len);
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        if vk == VK_DELETE.0 {
+            let at = {
+                let buf = self.entering.as_mut().unwrap();
+                text_input::delete_after(buf, cur)
+            };
+            self.entry_cursor = Some(at);
+            self.refresh_entry_search();
+            self.render();
+            return true;
+        }
+        let next = match vk {
+            k if k == VK_LEFT.0 => {
+                let buf = self.entering.as_deref().unwrap_or_default();
+                if ctrl { text_input::prev_word(buf, cur) } else { text_input::prev_char(buf, cur) }
+            }
+            k if k == VK_RIGHT.0 => {
+                let buf = self.entering.as_deref().unwrap_or_default();
+                if ctrl { text_input::next_word(buf, cur) } else { text_input::next_char(buf, cur) }
+            }
+            k if k == VK_HOME.0 => 0,
+            k if k == VK_END.0 => len,
+            _ => return false,
+        };
+        if next != cur {
+            self.entry_cursor = Some(next);
+            self.render();
+        }
+        true
+    }
+
     pub(crate) fn is_editing_window(&self, hwnd: HWND) -> bool {
         (hwnd == self.hwnd && self.is_entering()) || (self.is_pop(hwnd) && self.pw.is_some())
     }
@@ -3384,19 +3481,32 @@ impl App {
         if hwnd != self.hwnd {
             if self.is_pop(hwnd) {
                 if let Some(password) = &mut self.pw {
-                    text_input::append(&mut password.buf, text, 63, false);
+                    let at = password.cursor();
+                    let after = text_input::insert(&mut password.buf, at, text, 63, false);
+                    password.cursor = Some(after);
                     self.render_pop();
                 }
             }
             return;
         }
-        let Some(buf) = &mut self.entering else { return };
+        if self.entering.is_none() { return; }
         if let Some(form) = &mut self.hotkey_editor {
-            text_input::append(&mut form.fields[form.active], text, 80, false);
+            let at = {
+                let len = form.fields[form.active].len();
+                form.cursor.unwrap_or(len).min(len)
+            };
+            let field = &mut form.fields[form.active];
+            let after = text_input::insert(field, at, text, 80, false);
+            form.cursor = Some(after);
             form.error = None;
         } else {
             let limit = if self.entry_timer { 3 } else { 80 };
-            text_input::append(buf, text, limit, self.entry_timer);
+            let at = self.entry_cursor();
+            let after = {
+                let buf = self.entering.as_mut().unwrap();
+                text_input::insert(buf, at, text, limit, self.entry_timer)
+            };
+            self.entry_cursor = Some(after);
             self.refresh_entry_search();
         }
         self.render();
@@ -3409,6 +3519,7 @@ impl App {
             self.prev_fg = GetForegroundWindow();
         }
         self.entering = Some(Vec::new());
+        self.entry_cursor = None;
         self.make_activatable(true);
         unsafe {
             let _ = SetForegroundWindow(self.hwnd);
@@ -3428,6 +3539,7 @@ impl App {
         let Some(buf) = self.entering.take() else {
             return;
         };
+        self.entry_cursor = None;
         self.ime.clear(self.hwnd);
         self.make_activatable(self.panel_prev_fg.is_some());
         self.hotkey_editor.take();
@@ -3489,29 +3601,36 @@ impl App {
             Cancel,
             Redraw,
         }
+        let at = self.entry_cursor();
         let d = {
             let Some(buf) = self.entering.as_mut() else {
                 return;
             };
-            match c {
+            let mut cursor = at.min(buf.len());
+            let limit = if self.entry_timer { 3 } else { 80 };
+            let d = match c {
                 0x0D => Do::Commit,
                 0x1B => Do::Cancel,
                 0x08 => {
-                    buf.pop();
+                    cursor = text_input::delete_before(buf, cursor);
                     Do::Redraw
                 }
                 // Ctrl+Backspace arrives as DEL: delete the word before the cursor
                 0x7F => {
-                    delete_word(buf);
+                    cursor = text_input::delete_word_before(buf, cursor);
                     Do::Redraw
                 }
                 c if self.entry_timer && !(0x30..=0x39).contains(&c) && c >= 0x20 => Do::Redraw,
-                c if c >= 0x20 && buf.len() < if self.entry_timer { 3 } else { 80 } => {
-                    buf.push(c);
+                c if (0xD800..=0xDBFF).contains(&c) && buf.len() + 2 > limit => Do::Redraw,
+                c if c >= 0x20 && buf.len() < limit => {
+                    buf.insert(cursor, c);
+                    cursor += 1;
                     Do::Redraw
                 }
                 _ => Do::Redraw,
-            }
+            };
+            self.entry_cursor = Some(cursor.min(buf.len()));
+            d
         };
         self.refresh_entry_search();
         match d {
@@ -3736,21 +3855,69 @@ impl App {
         apps.len() > self.apps.len() && self.update_apps(apps)
     }
 
+    fn on_hotkey_key(&mut self, vk: u16) -> bool {
+        let is_move = vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_HOME.0 || vk == VK_END.0;
+        if !is_move && vk != VK_DELETE.0 {
+            return false;
+        }
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let changed = {
+            let Some(form) = self.hotkey_editor.as_mut() else { return false };
+            let field = &mut form.fields[form.active];
+            let cur = form.cursor.unwrap_or(field.len()).min(field.len());
+            if vk == VK_DELETE.0 {
+                let at = text_input::delete_after(field, cur);
+                form.cursor = Some(at);
+                true
+            } else {
+                let next = if vk == VK_LEFT.0 {
+                    if ctrl { text_input::prev_word(field, cur) } else { text_input::prev_char(field, cur) }
+                } else if vk == VK_RIGHT.0 {
+                    if ctrl { text_input::next_word(field, cur) } else { text_input::next_char(field, cur) }
+                } else if vk == VK_HOME.0 {
+                    0
+                } else {
+                    field.len()
+                };
+                if next != cur {
+                    form.cursor = Some(next);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            self.render();
+        }
+        true
+    }
+
     fn on_hotkey_char(&mut self, c: u16) {
         match c {
             0x0d => self.finish_entry(true, true),
             0x1b => self.finish_entry(false, true),
             c => {
                 let Some(form) = &mut self.hotkey_editor else { return };
-                let field = &mut form.fields[form.active];
-                match c {
-                    0x08 => { field.pop(); }
-                    0x09 => form.active = (form.active + 1) % form.fields.len(),
-                    0x7f => delete_word(field),
-                    c if c >= 0x20 && field.len() < 80 => field.push(c),
-                    _ => {}
+                if c == 0x09 {
+                    form.active = (form.active + 1) % form.fields.len();
+                    form.cursor = None;
+                } else {
+                    let field = &mut form.fields[form.active];
+                    let mut cursor = form.cursor.unwrap_or(field.len()).min(field.len());
+                    match c {
+                        0x08 => cursor = text_input::delete_before(field, cursor),
+                        0x7f => cursor = text_input::delete_word_before(field, cursor),
+                        c if (0xD800..=0xDBFF).contains(&c) && field.len() + 2 > 80 => {}
+                        c if c >= 0x20 && field.len() < 80 => {
+                            field.insert(cursor, c);
+                            cursor += 1;
+                        }
+                        _ => {}
+                    }
+                    form.cursor = Some(cursor.min(field.len()));
+                    form.error = None;
                 }
-                form.error = None;
             }
         }
         self.render();
@@ -3777,6 +3944,7 @@ impl App {
         if let Some(form) = &mut self.hotkey_editor {
             form.error = Some(error);
             form.active = 0;
+            form.cursor = None;
         }
         false
     }
@@ -4856,15 +5024,6 @@ fn alarm_sound() {
 /// Renders the open panel's pages to raw files for eyeballing (run with --ignored and
 /// PREVIEW_DIR set). Test-only: it builds the real app state without a window.
 /// Ctrl+Backspace in a text box: drop trailing spaces, then the word before them.
-fn delete_word(buf: &mut Vec<u16>) {
-    while buf.last() == Some(&0x20) {
-        buf.pop();
-    }
-    while buf.last().is_some_and(|c| *c != 0x20) {
-        buf.pop();
-    }
-}
-
 #[cfg(test)]
 mod smart_tests {
     use super::*;
@@ -4890,7 +5049,8 @@ mod smart_tests {
     fn ctrl_backspace_deletes_a_word() {
         let run = |s: &str| {
             let mut b: Vec<u16> = s.encode_utf16().collect();
-            delete_word(&mut b);
+            let at = b.len();
+            text_input::delete_word_before(&mut b, at);
             String::from_utf16_lossy(&b)
         };
         assert_eq!(run("Terminal"), "");
@@ -5519,7 +5679,7 @@ mod preview {
         app.pop.as_mut().unwrap().kind = Some(crate::bar::BarAct::Wifi);
         app.radios.wifi = Some(true);
         app.pw = Some(crate::pop::PwEntry {
-            ssid: "测试网络".into(), auth: String::new(), buf: Vec::new(), show: false,
+            ssid: "测试网络".into(), auth: String::new(), buf: Vec::new(), show: false, cursor: None,
         });
         app.render_pop();
         let anchor = app.editor_menu_point(popup.0, None).unwrap();
@@ -6792,7 +6952,7 @@ mod preview {
         a.pop.as_mut().unwrap().kind = Some(BarAct::Wifi);
         a.pw = Some(crate::pop::PwEntry {
             ssid: "Home-5G".into(), auth: "WPA2-Personal".into(),
-            buf: Vec::new(), show: false,
+            buf: Vec::new(), show: false, cursor: None,
         });
         a.render_pop();
         let empty_caret = a.pop.as_ref().unwrap().demo_caret_rect().unwrap();

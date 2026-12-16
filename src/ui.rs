@@ -1177,7 +1177,7 @@ fn draw_panel_search(a: &App, r: Rect, search: PanelSearch<'_>, ca: f32, hits: &
     let field = Rect::new(r.x + 31.0, r.y, r.w - 31.0 - right_pad, r.h);
     if search.editing {
         hits.push(Hit { r, act: Act::TextEntry });
-        g.edit_text(search.value, "", field, &f.small, T1.fade(ca));
+        g.edit_text_at(search.value, "", field, &f.small, T1.fade(ca), Some(a.entry_cursor()));
         return;
     }
     hits.push(Hit { r, act: search.activate });
@@ -1576,7 +1576,7 @@ fn page_hotkey_editor(a: &App, form: &HotkeyEditor, ca: f32, hits: &mut Vec<Hit>
             g.text(placeholder, hint, &f.body, T3.fade(ca), Align::Left);
         }
         if active {
-            g.edit_text(&text, "", input, &f.body, T1.fade(ca));
+            g.edit_text_at(&text, "", input, &f.body, T1.fade(ca), Some(form.cursor()));
         } else if !text.is_empty() {
             g.text(&text, input, &f.body, T1.fade(ca), Align::Left);
         }
@@ -1868,7 +1868,7 @@ fn page_today(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let face = Rect::new(32.0, 34.0, 236.0, 52.0);
     if let (Some(buf), true) = (&a.entering, a.page == Page::Today && a.entry_timer) {
         hits.push(Hit { r: face, act: Act::TextEntry });
-        g.edit_text(&String::from_utf16_lossy(buf), " 分钟", face, &f.big, T1.fade(ca));
+        g.edit_text_at(&String::from_utf16_lossy(buf), " 分钟", face, &f.big, T1.fade(ca), Some(a.entry_cursor()));
         g.text(
             "回车开始 · Esc 取消",
             Rect::new(32.0, 76.0, 236.0, 16.0),
@@ -2209,7 +2209,7 @@ fn draw_todo_editor(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     if content.is_empty() {
         g.text("待办内容", Rect::new(48., r.y, 500., r.h), &f.body, T3.fade(ca), Align::Left);
     }
-    g.edit_text(&content, "", input, &f.body, T1.fade(ca));
+    g.edit_text_at(&content, "", input, &f.body, T1.fade(ca), Some(a.entry_cursor()));
     if d.scheduled {
         for (name, y) in [("提醒时间", 107.), ("重复", 148.)] {
             g.text(name, Rect::new(32., y, 74., 33.), &f.small, T1.fade(ca), Align::Left);
