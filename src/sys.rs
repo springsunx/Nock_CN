@@ -260,7 +260,7 @@ fn media_source_matches_only_the_expected_desktop_app() {
     assert!(!desktop_source_matches("308046B0AF4A39CB", r"C:\Browsers\Chrome.exe"));
 }
 
-fn process_image(process: HANDLE) -> Option<String> {
+pub(crate) fn process_image(process: HANDLE) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
@@ -1090,6 +1090,7 @@ fn wifi_profile_xml(ssid: &str, auth: &str, key: Option<&str>) -> String {
         (true, "wpa-personal") => ("WPAPSK", "TKIP"),
         _ => ("WPA2PSK", "AES"),
     };
+    let hex: String = ssid.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
     let ssid = xml_escape(ssid);
     let shared = match key {
         Some(k) => format!(
@@ -1100,39 +1101,26 @@ fn wifi_profile_xml(ssid: &str, auth: &str, key: Option<&str>) -> String {
     };
     format!(
         "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\
-<name>{ssid}</name><SSIDConfig><SSID><name>{ssid}</name></SSID></SSIDConfig>\
+<name>{ssid}</name><SSIDConfig><SSID><hex>{hex}</hex><name>{ssid}</name></SSID></SSIDConfig>\
 <connectionType>ESS</connectionType><connectionMode>auto</connectionMode>\
 <MSM><security><authEncryption><authentication>{authn}</authentication><encryption>{enc}</encryption><useOneX>false</useOneX></authEncryption>{shared}</security></MSM></WLANProfile>"
     )
 }
 
-/// Join a network that has no saved profile (open, or with a password the user
-/// just typed). The profile is kept only if the connection works; the temporary
-/// file holding the password is deleted straight away.
+mod wifi_join;
+
 pub fn wifi_join_new_async(hwnd: isize, ssid: String, auth: String, key: Option<String>) {
+    use wifi_join::Join;
     WIFI.lock().unwrap().busy = Some(ssid.clone());
     wifi_post(hwnd);
     std::thread::spawn(move || {
-        let xml = wifi_profile_xml(&ssid, &auth, key.as_deref());
-        let path = std::env::temp_dir().join(format!("nock-wlan-{}.xml", std::process::id()));
-        let wrote = std::fs::write(&path, xml).is_ok();
-        let mut ok = false;
-        if wrote {
-            netsh(&format!("wlan add profile filename=\"{}\" user=current", path.display()));
-            let _ = std::fs::remove_file(&path);
-            netsh(&format!("wlan connect name=\"{ssid}\" ssid=\"{ssid}\""));
-            ok = wifi_wait_connected(&ssid);
-            if !ok {
-                // do not keep a profile with a wrong password
-                netsh(&format!("wlan delete profile name=\"{ssid}\""));
-            }
-        }
-        let text = if ok {
-            format!("已连接到 {ssid}")
-        } else if key.is_some() {
-            format!("无法加入 {ssid}，请检查密码")
-        } else {
-            format!("无法连接到 {ssid}")
+        let result = wifi_join::join(&ssid, &auth, key.as_deref());
+        let ok = result != Join::Failed;
+        let text = match result {
+            Join::Connected => format!("已连接到 {ssid}"),
+            Join::NotSaved => format!("已连接到 {ssid}，未保存新配置"),
+            Join::Failed if key.is_some() => format!("无法加入 {ssid}，请检查网络或密码"),
+            Join::Failed => format!("无法连接到 {ssid}"),
         };
         wifi_finish(hwnd, text, ok);
     });
