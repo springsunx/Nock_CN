@@ -680,6 +680,7 @@ pub struct App {
     pub pw_prev_fg: HWND,
     pub buddy: Option<crate::buddy::Buddy>,
     pub stage: Option<crate::scene::Stage>,
+    pub(crate) launcher: Option<crate::launcher::Launcher>,
     pub scene_seen: bool,
     /// Set when the focus timer finishes: the pill pulses and shows "Time's up".
     alert_until: Option<Instant>,
@@ -897,6 +898,7 @@ impl App {
             pw_prev_fg: HWND::default(),
             buddy: None,
             stage: None,
+            launcher: None,
             scene_seen: false,
             alert_until: None,
             batt_warned: false,
@@ -1447,6 +1449,9 @@ impl App {
             T_EDGE => {
                 self.kill_timer(T_EDGE);
                 if self.fs_peekable && !self.peek && self.cursor_in_edge_zone() {
+                    if self.launcher_open() {
+                        self.close_launcher();
+                    }
                     self.peek = true;
                     if crate::tray_menu_open() {
                         // The native menu holds mouse input. Release it before
@@ -1564,6 +1569,9 @@ impl App {
             T_HOVER => {
                 self.kill_timer(T_HOVER);
                 if !self.expanded && self.hot != Some(Act::AutoHide) && self.cursor_inside() {
+                    if self.launcher_open() {
+                        self.close_launcher();
+                    }
                     self.set_expanded(true);
                 }
             }
@@ -1656,6 +1664,9 @@ impl App {
     }
 
     fn reveal_for_shortcut(&mut self) {
+        if self.launcher_open() {
+            self.close_launcher();
+        }
         self.tucked = false;
         if self.fs_peekable || self.cfg.auto_hide || self.smart_hit {
             self.peek = true;
@@ -1673,10 +1684,20 @@ impl App {
         self.render();
     }
 
+    /// Launch a pinned app's `hotkey:` target once the card has handed the
+    /// foreground back (same delay as the Apps tab's shortcut tile).
+    pub(crate) fn launch_app_hotkey(&mut self, hotkey: Hotkey) {
+        self.pending_hotkey = Some(hotkey);
+        self.set_timer(T_LAUNCH_HOTKEY, 120);
+    }
+
     /// Open the notch straight into the to-do box. Enter saves, Esc
     /// cancels, and the notch closes again if the hotkey was what opened it.
     pub fn quick_capture(&mut self) {
         if self.modal_open { return; }
+        if self.launcher_open() {
+            self.close_launcher();
+        }
         let was_open = self.expanded;
         if !was_open || self.hidden { self.reveal_for_shortcut(); }
         self.set_expanded(true);
@@ -1717,6 +1738,9 @@ impl App {
     }
 
     pub fn toggle_tucked(&mut self) {
+        if self.launcher_open() {
+            self.close_launcher();
+        }
         self.tucked = !self.tucked;
         if self.tucked {
             self.pinned = false;
@@ -1983,6 +2007,9 @@ impl App {
     }
 
     pub(crate) fn toggle_panel(&mut self, pin_on_open: bool) {
+        if self.launcher_open() {
+            self.close_launcher();
+        }
         if self.expanded {
             self.pinned = false;
             self.set_expanded(false);
@@ -2210,6 +2237,11 @@ impl App {
     }
 
     pub fn on_lbutton_down(&mut self, px: i32, py: i32) {
+        // The notch and panel are no-activate windows: a click there never
+        // takes the foreground from the search card, so dismiss it explicitly.
+        if self.launcher_open() {
+            self.close_launcher();
+        }
         if self.clock.alarm.is_some(){self.stop_alarm();return;}
         // WM_INPUT may have stopped the alarm just before the same click reaches the panel.
         if self.clock.dismiss_click.take().is_some_and(|at| at.elapsed().as_millis()<100) {return;}
@@ -2302,6 +2334,9 @@ impl App {
 
     pub fn on_lbutton_double_click(&mut self, px: i32, py: i32) {
         if self.preview.is_some() { return; }
+        if self.launcher_open() {
+            self.close_launcher();
+        }
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         // The first click may have moved a different item under the pointer.
         if matches!(self.hit_at(x, y), Some(Act::ClipPin(_) | Act::ClipDel(_) | Act::ClipLocate(_) | Act::ClipSave(_) | Act::ShelfPin(_) | Act::ShelfDel(_))) {
@@ -2477,6 +2512,9 @@ impl App {
     pub fn on_wheel(&mut self, delta: i32, px: i32, py: i32) {
         if delta == 0 {
             return;
+        }
+        if self.launcher_open() {
+            self.close_launcher();
         }
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         if !self.expanded {
@@ -3437,7 +3475,7 @@ impl App {
     }
 
     pub(crate) fn is_editing_window(&self, hwnd: HWND) -> bool {
-        (hwnd == self.hwnd && self.is_entering()) || (self.is_pop(hwnd) && self.pw.is_some())
+        (hwnd == self.hwnd && self.is_entering()) || (self.is_pop(hwnd) && self.pw.is_some()) || self.is_launcher(hwnd)
     }
 
     pub(crate) fn editor_menu_point(&mut self, hwnd: HWND, mouse: Option<POINT>) -> Option<POINT> {
@@ -3482,6 +3520,10 @@ impl App {
     }
 
     fn paste_editor_text(&mut self, hwnd: HWND, text: &str) {
+        if self.is_launcher(hwnd) {
+            self.launcher_paste(text);
+            return;
+        }
         if hwnd != self.hwnd {
             if self.is_pop(hwnd) {
                 if let Some(password) = &mut self.pw {
@@ -3837,6 +3879,12 @@ impl App {
         if store::save_apps(&apps).is_err() {
             self.buddy_say("无法保存固定的应用", 4000);
             return false;
+        }
+        // A removed (or renamed) pinned app must not linger in the Run history.
+        for old in &self.apps {
+            if !apps.iter().any(|a| a.name.eq_ignore_ascii_case(&old.name)) {
+                crate::launcher::forget_run_history(&old.name);
+            }
         }
         let added = apps.len() > self.apps.len();
         self.apps = apps;
@@ -4340,7 +4388,7 @@ impl App {
         added
     }
 
-    fn shelf_add(&mut self, paths: Vec<String>) -> bool {
+    pub(crate) fn shelf_add(&mut self, paths: Vec<String>) -> bool {
         let before = self.shelf.len();
         let mut seen: HashSet<_> = self.shelf.iter().map(|path| path.to_ascii_lowercase()).collect();
         for path in paths {
@@ -4748,12 +4796,20 @@ impl App {
     pub fn on_foreground(&mut self) {
         self.preview_focus_changed();
         if self.modal_open || text_input::menu_open() || crate::tray_menu_open() { return; }
+        // Safety net for a missed WM_KILLFOCUS (e.g. focus handed to a popup
+        // menu or a no-activate window): the card closes once it is no longer
+        // the foreground window.
+        let fg = unsafe { GetForegroundWindow() };
+        if self.launcher_foreground_lost(fg) {
+            self.close_launcher();
+        }
         self.update_call();
-        self.update_foreground_visibility(unsafe { GetForegroundWindow() });
+        self.update_foreground_visibility(fg);
     }
 
     fn update_foreground_visibility(&mut self, fgw: HWND) {
-        let ours = fgw == self.hwnd || self.pop.as_ref().map(|p| p.hwnd) == Some(fgw);
+        let own_restore = self.take_launcher_restore(fgw);
+        let ours = fgw == self.hwnd || self.pop.as_ref().map(|p| p.hwnd) == Some(fgw) || self.launcher.as_ref().map(|l| l.hwnd) == Some(fgw);
         self.smart_hit = self.overlaps_notch(fgw);
         let editing = self.entering.is_some() || self.pw.is_some();
         // Keep an auto-hide reveal above the existing work area even when the
@@ -4794,7 +4850,7 @@ impl App {
         self.fs_hidden = fs_all;
         sys::edge_watch(self.fs_peekable, self.hwnd, self.edge_zone());
         // Clicking into any other window closes an open dropdown / unpinned panel.
-        if !ours && !editing {
+        if !ours && !editing && !own_restore {
             self.close_pop();
             let tray_handoff = self.tray_opened_at.is_some_and(|t| t.elapsed().as_millis() < 350);
             if !tray_handoff && self.can_auto_close() && !self.cursor_inside() {
@@ -4840,6 +4896,9 @@ impl App {
         self.rebuild_pop();
         self.rebuild_buddy();
         self.rebuild_stage();
+        if let Some(l) = self.launcher.as_mut() {
+            l.reset();
+        }
         self.update_reserve();
         self.render();
         self.render_bar();

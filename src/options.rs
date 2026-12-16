@@ -690,6 +690,9 @@ pub(crate) fn visible_window(app: &App) -> Option<HWND> {
 }
 
 pub(crate) fn open(app: &mut App) {
+    if app.launcher_open() {
+        app.close_launcher();
+    }
     if app.options.is_none() {
         app.options = Options::new(sys::pick_monitor(app.cfg.monitor)).ok();
     }

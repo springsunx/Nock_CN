@@ -156,6 +156,9 @@ impl App {
     /// Open the dropdown for `kind` under `anchor_px` (screen x of the icon's centre);
     /// opening the one that is already open closes it.
     pub fn open_pop(&mut self, kind: BarAct, anchor_px: i32) {
+        if self.launcher_open() {
+            self.close_launcher();
+        }
         self.kill_timer(T_TIP);
         if self.pop_kind() == Some(kind) && !self.pop_is_tip() {
             self.close_pop();
@@ -1126,6 +1129,9 @@ impl App {
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
+                if self.launcher_open() {
+                    self.close_launcher();
+                }
                 let act = self
                     .pop
                     .as_ref()

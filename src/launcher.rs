@@ -1,0 +1,2941 @@
+//! Global search card (Alt+Space): files through the rs.exe services, instant
+//! rows (calculator, Windows tools), Run mode and the search history.
+//!
+//! The card is a separate layered window of the notch window class; its input
+//! is routed here by `wndproc` (`App::launcher_msg`). It borrows the notch's
+//! palette and drawing backend, and adds results to the Shelf page directly.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{
+    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app::App;
+use crate::gfx::{Align, Color, Gfx, Rect};
+use crate::store;
+use crate::sys;
+use crate::text_input;
+
+/// Posted by the search worker when the newest query's rows are ready.
+pub(crate) const WM_RESULTS: u32 = WM_APP + 43;
+/// Posted by the icon worker after each file icon has been extracted.
+pub(crate) const WM_ICONS: u32 = WM_APP + 44;
+
+// logical pixels; multiplied by the monitor scale when used
+const W: f32 = 680.0;
+const INPUT_H: f32 = 64.0;
+const ROW_H: f32 = 52.0;
+const PAD: f32 = 8.0;
+const FOOT_H: f32 = 34.0;
+const MAX_ROWS: usize = 7;
+const RADIUS: f32 = 14.0;
+const HISTORY_ROW_H: f32 = 28.0;
+const MAX_H: f32 = INPUT_H + PAD + ROW_H * MAX_ROWS as f32 + FOOT_H;
+const SLIDE: f32 = 16.0;
+
+const T_DEBOUNCE: usize = 1;
+const T_ANIM: usize = 2;
+const T_NOTICE: usize = 3;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const BG: Color = Color(0.098, 0.094, 0.082, 0.97);
+const BORDER: Color = Color::white(0.12);
+const T1: Color = Color::white(0.96);
+const T2: Color = Color::white(0.62);
+const T3: Color = Color::white(0.38);
+const SEL: Color = Color::white(0.10);
+const BTN: Color = Color::white(0.08);
+const BTN_HOT: Color = Color::white(0.15);
+
+const SEARCH_HINT: &str = "搜索文件、应用或命令  ·  输入 > 运行";
+const RUN_HINT: &str = "键入程序、文件夹、文档或网站";
+
+static QUERY_SEQ: AtomicU64 = AtomicU64::new(0);
+static ANSWER: Mutex<Option<(u64, Vec<String>)>> = Mutex::new(None);
+static ICONS_DONE: Mutex<Vec<(String, isize)>> = Mutex::new(Vec::new());
+
+// ------------------------------------------------------------------ input
+
+const MAX_INPUT_UNITS: usize = 200;
+
+/// Single-line search field, edited on character boundaries.
+#[derive(Clone, Default)]
+struct InputText {
+    units: Vec<u16>,
+    cursor: usize,
+    pending_high: Option<u16>,
+}
+
+impl InputText {
+    fn new(text: &str) -> Self {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        Self { cursor: units.len(), units, pending_high: None }
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        self.cursor = at.min(self.units.len());
+        self.pending_high = None;
+    }
+
+    fn previous(&self, word: bool) -> usize {
+        let before = &self.units[..self.cursor];
+        if word {
+            let end = before.iter().rposition(|&unit| !space(unit)).map_or(0, |i| i + 1);
+            return before[..end].iter().rposition(|&unit| space(unit)).map_or(0, |i| i + 1);
+        }
+        let at = self.cursor.saturating_sub(1);
+        at.saturating_sub(usize::from(self.units.get(at).is_some_and(|&unit| low(unit))))
+    }
+
+    fn next(&self, word: bool) -> usize {
+        let after = &self.units[self.cursor..];
+        if word {
+            let end = after.iter().position(|&unit| space(unit)).unwrap_or(after.len());
+            return self.cursor + end + after[end..].iter().position(|&unit| !space(unit)).unwrap_or(after.len() - end);
+        }
+        let at = (self.cursor + 1).min(self.units.len());
+        at + usize::from(self.units.get(at).is_some_and(|&unit| low(unit)))
+    }
+
+    fn erase(&mut self, backwards: bool, word: bool, all: bool) -> bool {
+        let (start, end) = if all {
+            (0, self.units.len())
+        } else if backwards {
+            (self.previous(word), self.cursor)
+        } else {
+            (self.cursor, self.next(word))
+        };
+        self.units.drain(start..end);
+        self.set_cursor(start);
+        start != end
+    }
+
+    fn type_unit(&mut self, unit: u16, replace: bool) -> bool {
+        if (0xd800..=0xdbff).contains(&unit) {
+            self.pending_high = Some(unit);
+            return false;
+        }
+        let high = self.pending_high.take();
+        if low(unit) {
+            return high.is_some_and(|high| self.insert(&[high, unit], replace));
+        }
+        self.insert(&[unit], replace)
+    }
+
+    fn insert(&mut self, units: &[u16], replace: bool) -> bool {
+        let remaining = if replace { MAX_INPUT_UNITS } else { MAX_INPUT_UNITS.saturating_sub(self.units.len()) };
+        let mut end = remaining.min(units.len());
+        if end > 0 && units.get(end).is_some_and(|&unit| low(unit)) {
+            end -= 1;
+        }
+        if end == 0 {
+            return false;
+        }
+        if replace {
+            self.units.clear();
+            self.cursor = 0;
+        }
+        self.units.splice(self.cursor..self.cursor, units[..end].iter().copied());
+        self.set_cursor(self.cursor + end);
+        true
+    }
+}
+
+fn low(unit: u16) -> bool {
+    (0xdc00..=0xdfff).contains(&unit)
+}
+
+fn space(unit: u16) -> bool {
+    char::from_u32(u32::from(unit)).is_some_and(char::is_whitespace)
+}
+
+// ------------------------------------------------------------- search pipe
+
+/// Client of the rust-search service (rs.exe --serve): one named pipe per drive.
+mod pipe {
+    use std::fs::OpenOptions;
+    use std::io::{self, Read, Write};
+
+    pub fn pipe_name(d: char) -> String {
+        format!("\\\\.\\pipe\\rs-search-{d}")
+    }
+
+    /// Letters of all mounted drives (no volume is touched).
+    pub fn drive_letters() -> Vec<char> {
+        let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char).collect()
+    }
+
+    /// Asks drive `d`'s service. None = no service for that drive (pipe missing).
+    pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
+        let mut p = match OpenOptions::new().read(true).write(true).open(pipe_name(d)) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        Some((|| {
+            p.write_all(q.as_bytes())?;
+            let (mut out, mut chunk) = (Vec::new(), [0u8; 1 << 16]);
+            loop {
+                match p.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&chunk[..n]),
+                    // the server ends its reply by hanging up: BROKEN_PIPE (109) / NOT_CONNECTED (233) is EOF
+                    Err(e) if matches!(e.raw_os_error(), Some(109 | 233)) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        })())
+    }
+
+    /// Result paths from every drive's service (the "... N more" line dropped).
+    pub fn ask_all(q: &str) -> Vec<String> {
+        drive_letters()
+            .into_iter()
+            .filter_map(|d| ask(d, q)?.ok())
+            .flat_map(|s| s.lines().filter(|l| !l.is_empty() && !l.starts_with("... ")).map(String::from).collect::<Vec<_>>())
+            .collect()
+    }
+}
+
+// --------------------------------------------------------------- Run mode
+
+/// What the Run mode does with a typed line: Windows Run box semantics, its
+/// history and suggestions while typing.
+mod run {
+    use std::path::PathBuf;
+
+    use crate::store::AppEntry;
+
+    const HISTORY_MAX: usize = 50;
+
+    /// Splits a typed line into (file, arguments) the way the Windows Run box
+    /// does: a quoted first part is the file; an existing path, a URL or a
+    /// `shell:` / `ms-settings:` address is taken whole; otherwise the first
+    /// word is the program and the rest its arguments.
+    pub fn split_cmd(line: &str, exists: impl Fn(&str) -> bool) -> (String, String) {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix('"') {
+            let (file, args) = rest.split_once('"').unwrap_or((rest, ""));
+            return (file.to_string(), args.trim().to_string());
+        }
+        let scheme = line
+            .split_once(':')
+            .is_some_and(|(s, _)| s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || "-+.".contains(c)));
+        if scheme || exists(line) {
+            return (line.to_string(), String::new());
+        }
+        let (file, args) = line.split_once(' ').unwrap_or((line, ""));
+        (file.to_string(), args.trim().to_string())
+    }
+
+    /// A bare Control Panel applet ("mmsys.cpl") goes through control.exe.
+    pub fn control_applet(file: String, args: String) -> (String, String) {
+        if file.len() > 4 && file.to_ascii_lowercase().ends_with(".cpl") && !file.contains(['\\', '/', ':']) {
+            let args = if args.is_empty() { file } else { format!("{file} {args}") };
+            return ("control.exe".into(), args);
+        }
+        (file, args)
+    }
+
+    /// Expands %VARIABLES% (unknown ones stay as typed).
+    pub fn expand(s: &str) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(a) = rest.find('%') {
+            out.push_str(&rest[..a]);
+            let after = &rest[a + 1..];
+            match after.find('%') {
+                Some(b) if b > 0 && std::env::var(&after[..b]).is_ok() => {
+                    out.push_str(&std::env::var(&after[..b]).unwrap());
+                    rest = &after[b + 1..];
+                }
+                _ => {
+                    out.push('%');
+                    rest = after;
+                }
+            }
+        }
+        out + rest
+    }
+
+    fn history_file() -> Option<PathBuf> {
+        Some(crate::store::data_dir().join("run_history.txt"))
+    }
+
+    pub fn history() -> Vec<String> {
+        history_file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .unwrap_or_default()
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(String::from)
+            .collect()
+    }
+
+    /// `line` moved to the top of `list` (no duplicates, any case), at most HISTORY_MAX kept.
+    pub fn remember_in(list: &mut Vec<String>, line: &str) {
+        let line = line.trim();
+        list.retain(|l| !l.eq_ignore_ascii_case(line));
+        list.insert(0, line.to_string());
+        list.truncate(HISTORY_MAX);
+    }
+
+    pub fn remember(line: &str) {
+        let mut h = history();
+        remember_in(&mut h, line);
+        if let Some(f) = history_file() {
+            let _ = std::fs::write(f, h.join("\n"));
+        }
+    }
+
+    /// Drops `line` from `list` (trimmed, any case); true when it was there.
+    pub fn forget_in(list: &mut Vec<String>, line: &str) -> bool {
+        let before = list.len();
+        list.retain(|l| !l.trim().eq_ignore_ascii_case(line.trim()));
+        list.len() != before
+    }
+
+    /// Drops `line` from the saved history, e.g. a pinned app that was removed.
+    pub fn forget(line: &str) {
+        let mut h = history();
+        if forget_in(&mut h, line) {
+            if let Some(f) = history_file() {
+                let _ = std::fs::write(f, h.join("\n"));
+            }
+        }
+    }
+
+    /// Commands people type into Run, with what they open: (command, 说明).
+    pub const KNOWN: &[(&str, &str)] = &[
+        ("cmd", "命令提示符"),
+        ("powershell", "Windows PowerShell"),
+        ("regedit", "注册表编辑器"),
+        ("taskmgr", "任务管理器"),
+        ("control", "控制面板"),
+        ("msconfig", "系统配置、启动"),
+        ("services.msc", "服务"),
+        ("devmgmt.msc", "设备管理器"),
+        ("wt", "Windows 终端"),
+        ("notepad", "记事本"),
+        ("calc", "计算器"),
+        ("mspaint", "画图"),
+        ("diskmgmt.msc", "磁盘管理、分区"),
+        ("compmgmt.msc", "计算机管理"),
+        ("eventvwr.msc", "事件查看器、日志"),
+        ("gpedit.msc", "本地组策略编辑器"),
+        ("taskschd.msc", "任务计划程序"),
+        ("lusrmgr.msc", "本地用户和组"),
+        ("perfmon", "性能监视器"),
+        ("resmon", "资源监视器"),
+        ("appwiz.cpl", "程序和功能、卸载程序"),
+        ("optionalfeatures", "Windows 功能"),
+        ("ncpa.cpl", "网络连接、适配器"),
+        ("sysdm.cpl", "系统属性、计算机名、环境变量"),
+        ("powercfg.cpl", "电源选项"),
+        ("mmsys.cpl", "声音、播放设备"),
+        ("main.cpl", "鼠标"),
+        ("desk.cpl", "显示、分辨率"),
+        ("timedate.cpl", "日期和时间"),
+        ("inetcpl.cpl", "Internet 选项、代理"),
+        ("firewall.cpl", "Windows Defender 防火墙"),
+        ("cleanmgr", "磁盘清理"),
+        ("dfrgui", "优化驱动器、碎片整理"),
+        ("msinfo32", "系统信息"),
+        ("dxdiag", "DirectX 诊断工具、显卡"),
+        ("winver", "关于 Windows、版本"),
+        ("mstsc", "远程桌面连接"),
+        ("osk", "屏幕键盘"),
+        ("magnify", "放大镜"),
+        ("charmap", "字符映射表"),
+        ("snippingtool", "截图工具、屏幕截图"),
+        ("mrt", "恶意软件删除工具"),
+        ("%temp%", "临时文件"),
+        ("%appdata%", "AppData 文件夹 (Roaming)"),
+        ("%localappdata%", "AppData 文件夹 (Local)"),
+        ("shell:startup", "启动文件夹"),
+        ("shell:downloads", "下载"),
+        ("shell:appsfolder", "所有应用"),
+        ("ms-settings:", "Windows 设置"),
+        ("ms-settings:windowsupdate", "Windows 更新"),
+        ("ms-settings:display", "设置：显示"),
+        ("ms-settings:bluetooth", "设置：蓝牙和设备"),
+        ("ms-settings:network", "设置：网络和 Internet"),
+        ("ms-settings:appsfeatures", "设置：已安装的应用"),
+        ("ms-settings:personalization", "设置：个性化"),
+        ("ms-settings:sound", "设置：声音"),
+    ];
+    const POPULAR: usize = 8;
+
+    /// The KNOWN entry for exactly this command, any case.
+    pub fn describe(line: &str) -> Option<usize> {
+        KNOWN.iter().position(|k| k.0.eq_ignore_ascii_case(line.trim()))
+    }
+
+    /// Program names Run can start by name: the .exe files on PATH and the App
+    /// Paths entries (chrome, winword...). Sorted, no duplicates, without ".exe".
+    pub fn programs() -> Vec<String> {
+        let mut v: Vec<String> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|d| std::fs::read_dir(d).ok())
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .chain(app_paths())
+            .filter_map(|n| n.to_lowercase().ends_with(".exe").then(|| n[..n.len() - 4].to_string()))
+            .collect();
+        v.sort_by_key(|s| s.to_lowercase());
+        v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        v
+    }
+
+    fn app_paths() -> Vec<String> {
+        use windows::core::{HSTRING, PWSTR};
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+        };
+        let p = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths");
+        let mut out = vec![];
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            let mut k = HKEY::default();
+            unsafe {
+                if RegOpenKeyExW(root, &p, None, KEY_READ, &mut k) != ERROR_SUCCESS {
+                    continue;
+                }
+                for i in 0.. {
+                    let mut buf = [0u16; 260];
+                    let mut n = buf.len() as u32;
+                    if RegEnumKeyExW(k, i, Some(PWSTR(buf.as_mut_ptr())), &mut n, None, None, None, None) != ERROR_SUCCESS {
+                        break;
+                    }
+                    out.push(String::from_utf16_lossy(&buf[..n as usize]));
+                }
+                let _ = RegCloseKey(k);
+            }
+        }
+        out
+    }
+
+    /// Where a suggestion row comes from (it decides the row's subtitle).
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum Src {
+        Typed,
+        History,
+        Folder,
+        Known(usize), // index into KNOWN
+        Program,
+        App(usize), // index into the pinned apps (apps.txt)
+    }
+
+    /// Rows for the typed text, best first: an app named exactly so, or a name
+    /// prefix's app above the text itself (Enter runs the selected row); history
+    /// lines and pinned apps that start with it; pinned apps whose name or
+    /// target contains it; known commands and programs that start with it;
+    /// history lines and known commands that contain it; the entries of a typed
+    /// folder. Empty text: the recent history, every pinned app, then the
+    /// common commands (the list scrolls past seven rows).
+    pub fn suggest(text: &str, history: &[String], programs: &[String], apps: &[AppEntry]) -> Vec<(String, Src)> {
+        let t = text.trim();
+        let add = |s: &str, src: Src, out: &mut Vec<(String, Src)>| {
+            if out.len() < 30 && !out.iter().any(|o| o.0.eq_ignore_ascii_case(s)) {
+                out.push((s.to_string(), src));
+            }
+        };
+        // A line that is exactly an app's name stands for that app, wherever it came from.
+        let app_named = |line: &str| apps.iter().position(|a| a.name.eq_ignore_ascii_case(line.trim()));
+        if t.is_empty() {
+            let mut out = vec![];
+            for h in history.iter().take(20) {
+                add(h, app_named(h).map_or(Src::History, Src::App), &mut out);
+            }
+            for (i, a) in apps.iter().enumerate() {
+                add(&a.name, Src::App(i), &mut out);
+            }
+            for (i, k) in KNOWN.iter().enumerate().take(POPULAR) {
+                add(k.0, Src::Known(i), &mut out);
+            }
+            return out;
+        }
+        let low = t.to_lowercase();
+        let mut out = vec![];
+        let prefix = |a: &&AppEntry| a.name.to_lowercase().starts_with(&low);
+        match app_named(t) {
+            Some(i) => out.push((apps[i].name.clone(), Src::App(i))),
+            None => {
+                // A name prefix picks the app first; the literal text stays one row below.
+                for (i, a) in apps.iter().enumerate().filter(|(_, a)| prefix(a)) {
+                    add(&a.name, Src::App(i), &mut out);
+                }
+                add(t, Src::Typed, &mut out);
+            }
+        }
+        for h in history.iter().filter(|h| h.to_lowercase().starts_with(&low)) {
+            add(h, app_named(h).map_or(Src::History, Src::App), &mut out);
+        }
+        for (i, a) in apps.iter().enumerate().filter(|(_, a)| a.name.to_lowercase().starts_with(&low)) {
+            add(&a.name, Src::App(i), &mut out);
+        }
+        // Pinned apps matching by name or target rank above generic commands.
+        for (i, a) in apps.iter().enumerate() {
+            if a.name.to_lowercase().contains(&low) || a.target.to_lowercase().contains(&low) {
+                add(&a.name, Src::App(i), &mut out);
+            }
+        }
+        for (i, k) in KNOWN.iter().enumerate().filter(|(_, k)| k.0.starts_with(&low)) {
+            add(k.0, Src::Known(i), &mut out);
+        }
+        for p in programs.iter().filter(|p| p.to_lowercase().starts_with(&low)).take(8) {
+            add(p, Src::Program, &mut out);
+        }
+        for h in history.iter().filter(|h| h.to_lowercase().contains(&low)) {
+            add(h, app_named(h).map_or(Src::History, Src::App), &mut out);
+        }
+        if low.chars().count() >= 3 {
+            for (i, k) in KNOWN
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| k.0.contains(&low) || k.1.to_lowercase().contains(&low))
+            {
+                add(k.0, Src::Known(i), &mut out);
+            }
+        }
+        if let Some((dir, prefix)) = t.trim_start_matches('"').rsplit_once('\\') {
+            let real = expand(&format!("{dir}\\"));
+            if let Ok(rd) = std::fs::read_dir(&real) {
+                let pl = prefix.to_lowercase();
+                let mut v: Vec<(bool, String)> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        let d = e.file_type().is_ok_and(|t| t.is_dir());
+                        n.to_lowercase().starts_with(&pl).then(|| (!d, format!("{dir}\\{n}{}", if d { "\\" } else { "" })))
+                    })
+                    .collect();
+                v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))); // folders first
+                for (_, s) in v {
+                    add(&s, Src::Folder, &mut out);
+                }
+            }
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------- quick rows
+
+/// Removes a removed pinned app's name from the Run history, so a deleted app
+/// does not keep showing up under "最近" in `>`.
+pub(crate) fn forget_run_history(name: &str) {
+    run::forget(name);
+}
+
+/// Instant rows of the search card, shown above the file results: a calculator
+/// and Windows tools/settings by name. A row is one string
+/// "\u{1}title\u{1}subtitle\u{1}glyph\u{1}action" so it travels in the same
+/// list as the file paths.
+mod quick {
+    pub const TAG: char = '\u{1}';
+
+    pub fn row(title: &str, sub: &str, glyph: &str, act: &str) -> String {
+        format!("{TAG}{title}{TAG}{sub}{TAG}{glyph}{TAG}{act}")
+    }
+
+    /// (title, subtitle, glyph, action) of an instant row; None for a file path.
+    pub fn split(r: &str) -> Option<(&str, &str, &str, &str)> {
+        let mut it = r.strip_prefix(TAG)?.splitn(4, TAG);
+        Some((it.next()?, it.next()?, it.next()?, it.next()?))
+    }
+
+    pub fn answers(q: &str) -> Vec<String> {
+        let q = q.trim();
+        let ql = q.to_lowercase();
+        let mut v = vec![];
+        if let Some(x) = calc(q) {
+            let s = num(x);
+            v.push(row(
+                &format!("= {s}"),
+                "计算器  ·  ↵ 复制",
+                "\u{E8EF}",
+                &format!("copy:{s}"),
+            ));
+        }
+        if ql.chars().count() < 3 {
+            return v;
+        }
+        let known = super::run::KNOWN
+            .iter()
+            .filter(|k| k.1.to_lowercase().contains(&ql) || k.0.to_lowercase().starts_with(&ql));
+        for k in known.take(3) {
+            v.push(row(k.1, k.0, "\u{E756}", &format!("run:{}", k.0)));
+        }
+        v
+    }
+
+    /// The text as arithmetic (+ - * / % ^, parentheses, decimal point or
+    /// comma), when it has at least one operator.
+    pub fn calc(s: &str) -> Option<f64> {
+        let t: Vec<char> = s
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| match c {
+                ',' => '.',
+                '×' | 'x' => '*',
+                '÷' => '/',
+                c => c,
+            })
+            .collect();
+        let ops = t.iter().skip(1).any(|c| "+-*/%^".contains(*c));
+        if !ops || !t.iter().any(char::is_ascii_digit) || !t.iter().all(|c| c.is_ascii_digit() || "+-*/%^().".contains(*c)) {
+            return None;
+        }
+        let mut p = Parser { t: &t, i: 0 };
+        let v = p.sum()?;
+        (p.i == t.len() && v.is_finite()).then_some(v)
+    }
+
+    struct Parser<'a> {
+        t: &'a [char],
+        i: usize,
+    }
+
+    impl Parser<'_> {
+        fn peek(&self) -> Option<char> {
+            self.t.get(self.i).copied()
+        }
+        fn sum(&mut self) -> Option<f64> {
+            let mut v = self.product()?;
+            while let Some(c @ ('+' | '-')) = self.peek() {
+                self.i += 1;
+                let r = self.product()?;
+                v = if c == '+' { v + r } else { v - r };
+            }
+            Some(v)
+        }
+        fn product(&mut self) -> Option<f64> {
+            let mut v = self.power()?;
+            while let Some(c @ ('*' | '/' | '%')) = self.peek() {
+                self.i += 1;
+                let r = self.power()?;
+                v = match c {
+                    '*' => v * r,
+                    '/' => v / r,
+                    _ => v % r,
+                };
+            }
+            Some(v)
+        }
+        fn power(&mut self) -> Option<f64> {
+            let b = self.unary()?;
+            if self.peek() == Some('^') {
+                self.i += 1;
+                return Some(b.powf(self.power()?)); // right-associative
+            }
+            Some(b)
+        }
+        fn unary(&mut self) -> Option<f64> {
+            match self.peek()? {
+                '-' => {
+                    self.i += 1;
+                    Some(-self.unary()?)
+                }
+                '+' => {
+                    self.i += 1;
+                    self.unary()
+                }
+                '(' => {
+                    self.i += 1;
+                    let v = self.sum()?;
+                    (self.peek() == Some(')')).then(|| self.i += 1)?;
+                    Some(v)
+                }
+                _ => {
+                    let st = self.i;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+                        self.i += 1;
+                    }
+                    self.t[st..self.i].iter().collect::<String>().parse().ok()
+                }
+            }
+        }
+    }
+
+    /// 4 → "4", 0.1+0.2 → "0.3": at most 10 decimals, trailing zeros dropped.
+    fn num(x: f64) -> String {
+        let s = format!("{x:.10}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s == "-0" { "0".into() } else { s.into() }
+    }
+}
+
+// ----------------------------------------------------------- search history
+
+/// The last ten searches, persisted in %APPDATA%\Nock\search_history.txt.
+struct SearchHistory {
+    entries: Vec<String>,
+    file: Option<PathBuf>,
+    /// Whether the next opened card prefills the newest search. Cleared when
+    /// the search bar is emptied or the card closes in Run mode; persisted as
+    /// a leading empty line in the history file.
+    prefill: bool,
+}
+
+const HISTORY_LIMIT: usize = 10;
+
+impl SearchHistory {
+    fn load() -> Self {
+        Self::from_file(Some(store::data_dir().join("search_history.txt")))
+    }
+
+    fn from_file(file: Option<PathBuf>) -> Self {
+        let text = file.as_ref().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+        let text = text.trim_start_matches('\u{feff}');
+        let prefill = !(text.starts_with('\n') || text.starts_with("\r\n"));
+        let mut history = Self { entries: Vec::new(), file, prefill };
+        for query in text.lines().rev() {
+            history.insert(query);
+        }
+        history
+    }
+
+    fn entries(&self) -> &[String] {
+        &self.entries
+    }
+
+    fn insert(&mut self, query: &str) -> bool {
+        let query = query.trim();
+        if query.is_empty() || self.entries.first().is_some_and(|first| first == query) {
+            return false;
+        }
+        let folded = query.to_lowercase();
+        self.entries.retain(|entry| entry.to_lowercase() != folded);
+        self.entries.insert(0, query.to_owned());
+        self.entries.truncate(HISTORY_LIMIT);
+        true
+    }
+
+    fn remember(&mut self, query: &str) {
+        if query.trim().is_empty() {
+            return;
+        }
+        let changed = self.insert(query);
+        let was_off = !self.prefill;
+        self.prefill = true;
+        if changed || was_off {
+            self.persist();
+        }
+    }
+
+    fn set_prefill(&mut self, on: bool) {
+        if self.prefill != on {
+            self.prefill = on;
+            self.persist();
+        }
+    }
+
+    fn remove(&mut self, row: usize) {
+        if row < self.entries.len() {
+            self.entries.remove(row);
+            self.persist();
+        }
+    }
+
+    fn persist(&self) {
+        let Some(path) = &self.file else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let body = if self.prefill {
+            self.entries.join("\n")
+        } else {
+            format!("\n{}", self.entries.join("\n"))
+        };
+        let result = std::fs::write(&temp, body).and_then(|_| std::fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
+// ------------------------------------------------------------------- card
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Button {
+    History,
+    Clear,
+}
+
+fn button_rect(b: Button) -> Rect {
+    match b {
+        Button::History => Rect::new(W - 164.0, 16.0, 78.0, 32.0),
+        Button::Clear => Rect::new(W - 80.0, 16.0, 64.0, 32.0),
+    }
+}
+
+fn button_at(x: f32, y: f32) -> Option<Button> {
+    [Button::History, Button::Clear].into_iter().find(|b| button_rect(*b).contains(x, y))
+}
+
+fn input_area() -> Rect {
+    Rect::new(58.0, INPUT_H / 2.0 - 18.0, 450.0, 36.0)
+}
+
+fn history_row_rect(row: usize) -> Rect {
+    Rect::new(PAD + 8.0, INPUT_H + PAD + row as f32 * HISTORY_ROW_H, W - 2.0 * (PAD + 8.0), HISTORY_ROW_H)
+}
+
+fn history_delete_rect(row: Rect) -> Rect {
+    Rect::new(row.x + row.w - 36.0, row.y + 2.0, 30.0, row.h - 4.0)
+}
+
+fn is_app(path: &str) -> bool {
+    let l = path.to_lowercase();
+    l.ends_with(".lnk") && l.contains("\\start menu\\programs\\")
+}
+
+/// (title, subtitle) for a search result row.
+fn labels(path: &str) -> (String, String) {
+    if let Some((a, b, ..)) = quick::split(path) {
+        return (a.into(), b.into());
+    }
+    let (dir, file) = path.rsplit_once('\\').unwrap_or(("", path));
+    if is_app(path) {
+        (file.trim_end_matches(".lnk").trim_end_matches(".LNK").to_string(), "应用".into())
+    } else {
+        (file.to_string(), dir.to_string())
+    }
+}
+
+/// (title, subtitle) for a Run mode row.
+fn run_labels(line: &str, src: Option<run::Src>, apps: &[store::AppEntry]) -> (String, String) {
+    let desc = |i: usize| run::KNOWN[i].1;
+    let known = run::describe(line).map(desc); // a typed or recent command we know gets its description too
+    match src {
+        Some(run::Src::Typed) => (line.to_string(), known.unwrap_or("运行").into()),
+        Some(run::Src::Folder) => {
+            let (dir, name) = line.trim_end_matches('\\').rsplit_once('\\').unwrap_or(("", line));
+            (format!("{name}{}", if line.ends_with('\\') { "\\" } else { "" }), dir.to_string())
+        }
+        Some(run::Src::Known(i)) => (line.to_string(), desc(i).into()),
+        Some(run::Src::Program) => (line.to_string(), "程序".into()),
+        Some(run::Src::App(i)) => {
+            let target = apps.get(i).map_or("", |a| a.target.as_str());
+            let sub = if target.is_empty() { "应用".to_string() } else { format!("应用  ·  {target}") };
+            (line.to_string(), sub)
+        }
+        _ => (
+            line.to_string(),
+            known.map_or("最近".into(), |d| format!("最近  ·  {d}")),
+        ),
+    }
+}
+
+fn launcher_activatable(hwnd: HWND, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_NOACTIVATE.0 as isize;
+        let new = if on { ex & !flag } else { ex | flag };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+    }
+}
+
+fn icon_path(p: &str) -> String {
+    let e = run::expand(p);
+    if e.contains(['\\', '/', ':']) {
+        return e;
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        let names = [format!("{e}.exe"), e.clone()];
+        for dir in std::env::split_paths(&paths) {
+            for n in &names {
+                let cand = dir.join(n);
+                if cand.is_file() {
+                    return cand.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    e
+}
+
+unsafe fn file_icon_handle(path: &str) -> isize {
+    let w = HSTRING::from(path);
+    let mut sfi = SHFILEINFOW::default();
+    let size = std::mem::size_of::<SHFILEINFOW>() as u32;
+    let mut r = SHGetFileInfoW(&w, FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut sfi), size, SHGFI_ICON | SHGFI_LARGEICON);
+    if r == 0 || sfi.hIcon.is_invalid() {
+        // no icon of its own (unregistered type, vanished file): the generic one for that extension
+        sfi = SHFILEINFOW::default();
+        r = SHGetFileInfoW(
+            &w,
+            FILE_FLAGS_AND_ATTRIBUTES(0x80),
+            Some(&mut sfi),
+            size,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        );
+    }
+    if r == 0 || sfi.hIcon.is_invalid() {
+        0
+    } else {
+        sfi.hIcon.0 as isize
+    }
+}
+
+fn start_cmd(owner: HWND, line: &str, admin: bool) -> bool {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+    let (file, args) = run::split_cmd(&run::expand(line), |p| std::path::Path::new(p).exists());
+    let (file, args) = run::control_applet(file, args);
+    let verb = HSTRING::from(if admin { "runas" } else { "open" });
+    let file_w = HSTRING::from(file.as_str());
+    let args_w = HSTRING::from(args.as_str());
+    let dir = HSTRING::from(std::env::var("USERPROFILE").unwrap_or_default());
+    let mut ei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: if args.is_empty() { PCWSTR::null() } else { PCWSTR(args_w.as_ptr()) },
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    let ok = unsafe { ShellExecuteExW(&mut ei).is_ok() };
+    if !ok && unsafe { GetLastError() } != ERROR_CANCELLED {
+        crate::forms::warn(owner, &format!("Windows 找不到“{line}”。请检查名称拼写是否正确，然后重试。"));
+    }
+    ok
+}
+
+pub struct Launcher {
+    pub hwnd: HWND,
+    gfx: Option<Gfx>,
+    scale: f32,
+    open: bool,
+    run: bool,
+    input: InputText,
+    all: bool,
+    results: Vec<String>,
+    run_src: Vec<run::Src>,
+    top: usize,
+    sel: usize,
+    result_focused: bool,
+    history: SearchHistory,
+    history_hot: Option<usize>,
+    history_pending: bool,
+    programs: Vec<String>,
+    apps: Vec<store::AppEntry>,
+    icons: HashMap<String, Option<ID2D1Bitmap>>,
+    icon_pending: HashSet<String>,
+    notice: Option<String>,
+    // geometry and animation (height/slide in physical pixels)
+    x: i32,
+    y: i32,
+    width_px: i32,
+    height: f32,
+    target_h: f32,
+    alpha: f32,
+    alpha_to: f32,
+    slide: f32,
+    sel_f: f32,
+    last: Option<Instant>,
+    prev_fg: HWND,
+    /// Set when closing hands the foreground back to `prev_fg`, so the
+    /// resulting foreground event is not mistaken for the user switching apps.
+    restored_fg: Option<HWND>,
+    mouse: (i32, i32),
+    hover_btn: Option<Button>,
+    press_btn: Option<Button>,
+    press_row: Option<usize>,
+    /// Pointer position (logical, client) where the pressed row went down.
+    press_pos: Option<(f32, f32)>,
+    /// True while an OLE drag of a result is in flight; auto-close waits for it.
+    dragging: bool,
+    history_delete_press: Option<usize>,
+    tracking: bool,
+    menu_open: bool,
+}
+
+impl Launcher {
+    pub fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            gfx: None,
+            scale: 1.0,
+            open: false,
+            run: false,
+            input: InputText::default(),
+            all: false,
+            results: Vec::new(),
+            run_src: Vec::new(),
+            top: 0,
+            sel: 0,
+            result_focused: false,
+            history: SearchHistory::load(),
+            history_hot: None,
+            history_pending: false,
+            programs: Vec::new(),
+            apps: Vec::new(),
+            icons: HashMap::new(),
+            icon_pending: HashSet::new(),
+            notice: None,
+            x: 0,
+            y: 0,
+            width_px: 0,
+            height: 0.0,
+            target_h: 0.0,
+            alpha: 0.0,
+            alpha_to: 0.0,
+            slide: 0.0,
+            sel_f: 0.0,
+            last: None,
+            prev_fg: HWND::default(),
+            restored_fg: None,
+            mouse: (0, 0),
+            hover_btn: None,
+            press_btn: None,
+            press_row: None,
+            press_pos: None,
+            dragging: false,
+            history_delete_press: None,
+            tracking: false,
+            menu_open: false,
+        }
+    }
+
+    fn ensure_gfx(&mut self, scale: f32) -> bool {
+        if self.gfx.is_some() && (self.scale - scale).abs() < 0.01 {
+            return true;
+        }
+        let pw = (W * scale).ceil() as i32 + 2;
+        let ph = (MAX_H * scale).ceil() as i32 + 2;
+        match Gfx::new(pw, ph, scale) {
+            Ok(g) => {
+                self.gfx = Some(g);
+                self.scale = scale;
+                self.icons.clear();
+                self.icon_pending.clear();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn height_logical(&self) -> f32 {
+        let rows = self.results.len().min(MAX_ROWS).max(1) as f32;
+        let base = if self.input.units.is_empty() && self.results.is_empty() {
+            INPUT_H
+        } else {
+            INPUT_H + PAD + rows * ROW_H + if self.results.is_empty() { PAD } else { FOOT_H }
+        };
+        if self.history_hot.is_some() {
+            INPUT_H + PAD * 2.0 + self.history.entries().len().max(1) as f32 * HISTORY_ROW_H
+        } else {
+            base
+        }
+    }
+
+    fn target_height(&self) -> f32 {
+        self.height_logical() * self.scale
+    }
+
+    fn file_result(&self, row: usize) -> Option<&str> {
+        if self.run || self.history_hot.is_some() {
+            return None;
+        }
+        self.results.get(row).map(String::as_str).filter(|path| {
+            quick::split(path).is_none() && std::path::Path::new(path).is_absolute()
+        })
+    }
+
+    /// Drop the drawing surface and icon cache (display/DPI changed).
+    pub fn reset(&mut self) {
+        self.open = false;
+        self.alpha = 0.0;
+        self.alpha_to = 0.0;
+        self.restored_fg = None;
+        self.gfx = None;
+        self.icons.clear();
+        self.icon_pending.clear();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_DEBOUNCE);
+            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+            let _ = KillTimer(Some(self.hwnd), T_NOTICE);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        launcher_activatable(self.hwnd, false);
+    }
+}
+
+fn row_at(l: &Launcher, y: f32) -> Option<usize> {
+    if l.history_hot.is_some() {
+        return None;
+    }
+    let rel = y - (INPUT_H + PAD);
+    if rel < 0.0 {
+        return None;
+    }
+    let row = (rel / ROW_H).floor() as usize;
+    (row < MAX_ROWS && l.top + row < l.results.len()).then(|| l.top + row)
+}
+
+fn history_row_at(l: &Launcher, y: f32) -> Option<usize> {
+    let rel = y - (INPUT_H + PAD);
+    if rel < 0.0 {
+        return None;
+    }
+    let row = (rel / HISTORY_ROW_H).floor() as usize;
+    (row < l.history.entries().len()).then_some(row)
+}
+
+fn history_delete_hit(l: &Launcher, row: usize, x: f32, y: f32) -> bool {
+    let r = history_row_rect(row);
+    let del = history_delete_rect(r);
+    del.contains(x, y) && l.history_hot.is_some()
+}
+
+/// The file path a result row stands for, when it can be dragged out (search
+/// mode only; quick rows and Run rows are not files).
+fn draggable_result(run: bool, results: &[String], row: usize) -> Option<String> {
+    if run {
+        return None;
+    }
+    results.get(row).filter(|p| quick::split(p).is_none()).cloned()
+}
+
+struct RowDraw {
+    name: String,
+    sub: String,
+    glyph: Option<char>,
+    icon: Option<ID2D1Bitmap>,
+}
+
+impl App {
+    pub fn is_launcher(&self, hwnd: HWND) -> bool {
+        self.launcher.as_ref().is_some_and(|l| l.hwnd == hwnd)
+    }
+
+    pub fn launcher_open(&self) -> bool {
+        self.launcher.as_ref().is_some_and(|l| l.open)
+    }
+
+    /// The card is open, not showing a popup menu, and another window owns the foreground.
+    pub(crate) fn launcher_foreground_lost(&self, fg: HWND) -> bool {
+        self.launcher.as_ref().is_some_and(|l| l.open && !l.menu_open && !l.dragging && fg != l.hwnd)
+    }
+
+    /// Foreground just went back to the app the card was opened over. That
+    /// change came from closing the card, not from the user switching apps, so
+    /// it must not close a pop or panel that the same click was opening.
+    pub(crate) fn take_launcher_restore(&mut self, fg: HWND) -> bool {
+        match self.launcher.as_mut().and_then(|l| l.restored_fg.take()) {
+            Some(restored) => restored == fg,
+            None => false,
+        }
+    }
+
+    /// Global hotkey entry: open the card in search mode, or close it.
+    pub fn toggle_launcher(&mut self, run: bool) {
+        let state = self.launcher.as_ref().map(|l| (l.open, l.run));
+        match state {
+            Some((true, r)) => {
+                if r == run {
+                    self.close_launcher();
+                } else {
+                    self.launcher_set_mode(run);
+                }
+            }
+            _ => self.show_launcher(run),
+        }
+    }
+
+    fn show_launcher(&mut self, run: bool) {
+        let scale = self.scale;
+        let mon = self.mon;
+        let center = POINT { x: (mon.left + mon.right) / 2, y: (mon.top + mon.bottom) / 2 };
+        let work = unsafe {
+            let hm = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(hm, &mut mi).as_bool() && mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top {
+                mi.rcWork
+            } else {
+                mon
+            }
+        };
+        let mut cursor = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut cursor);
+        }
+        let prev = unsafe { GetForegroundWindow() };
+        let Some(l) = self.launcher.as_mut() else { return };
+        if !l.ensure_gfx(scale) {
+            return;
+        }
+        l.run = run;
+        l.input = if run || !l.history.prefill {
+            InputText::default()
+        } else {
+            InputText::new(l.history.entries().first().map_or("", String::as_str))
+        };
+        l.all = !l.input.units.is_empty();
+        l.result_focused = false;
+        l.history_hot = None;
+        l.history_pending = false;
+        l.history_delete_press = None;
+        l.press_row = None;
+        l.press_pos = None;
+        l.press_btn = None;
+        l.hover_btn = None;
+        l.notice = None;
+        l.menu_open = false;
+        l.tracking = false;
+        if run {
+            l.programs = run::programs();
+            l.apps = store::load_apps();
+        }
+        let (res, src): (Vec<_>, Vec<_>) = if run {
+            run::suggest("", &run::history(), &[], &l.apps).into_iter().unzip()
+        } else {
+            (vec![], vec![])
+        };
+        l.results = res;
+        l.run_src = src;
+        l.top = 0;
+        l.sel = 0;
+        l.sel_f = 0.0;
+        l.mouse = (cursor.x, cursor.y);
+        l.prev_fg = prev;
+        l.restored_fg = None;
+        let target = l.target_height();
+        l.target_h = target;
+        l.height = target;
+        l.alpha = 0.0;
+        l.alpha_to = 1.0;
+        l.slide = SLIDE * scale;
+        l.last = None;
+        l.width_px = (W * scale).round() as i32;
+        l.x = work.left + (work.right - work.left - l.width_px) / 2;
+        l.y = work.top + (work.bottom - work.top) / 5;
+        l.open = true;
+        let hwnd = l.hwnd;
+        launcher_activatable(hwnd, true);
+        self.render_launcher();
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetForegroundWindow(hwnd);
+            SetTimer(Some(hwnd), T_ANIM, 15, None);
+        }
+        self.render_launcher();
+        if !run && self.launcher.as_ref().is_some_and(|l| !l.input.units.is_empty()) {
+            self.refresh_launcher();
+        }
+    }
+
+    /// Close the card at once, without the fade-out, so it cannot show up in a
+    /// screen capture taken right after.
+    pub fn close_launcher_now(&mut self) {
+        self.close_launcher();
+        let Some(l) = self.launcher.as_mut() else { return };
+        l.open = false;
+        l.alpha = 0.0;
+        l.alpha_to = 0.0;
+        l.slide = 0.0;
+        l.restored_fg = None;
+        l.icons.clear();
+        l.icon_pending.clear();
+        l.gfx = None;
+        let hwnd = l.hwnd;
+        unsafe {
+            let _ = KillTimer(Some(hwnd), T_ANIM);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    pub fn close_launcher(&mut self) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        if !l.open {
+            return;
+        }
+        let hwnd = l.hwnd;
+        let prev = l.prev_fg;
+        self.remember_search();
+        let Some(l) = self.launcher.as_mut() else { return };
+        // Closing with an empty bar or from Run mode leaves the next search empty.
+        if l.run || l.input.units.is_empty() {
+            l.history.set_prefill(false);
+        }
+        l.open = false;
+        l.alpha_to = 0.0;
+        l.history_hot = None;
+        l.history_delete_press = None;
+        l.press_row = None;
+        l.press_pos = None;
+        l.press_btn = None;
+        l.notice = None;
+        l.hover_btn = None;
+        l.last = None;
+        launcher_activatable(hwnd, false);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), T_DEBOUNCE);
+            let _ = KillTimer(Some(hwnd), T_NOTICE);
+        }
+        self.ime.clear(hwnd);
+        unsafe {
+            // Only hand the foreground back when the card still owns it. If focus
+            // already moved to another window (clicked elsewhere, Nock's panel
+            // taking focus), restoring `prev` would steal that focus.
+            let _ = ReleaseCapture();
+            let fg = GetForegroundWindow();
+            if fg == hwnd && !prev.0.is_null() && prev != hwnd && IsWindow(Some(prev)).as_bool() {
+                if SetForegroundWindow(prev).as_bool() {
+                    l.restored_fg = Some(prev);
+                }
+            }
+            SetTimer(Some(hwnd), T_ANIM, 15, None);
+        }
+    }
+
+    fn launcher_set_mode(&mut self, run: bool) {
+        self.remember_search();
+        let Some(l) = self.launcher.as_mut() else { return };
+        if l.run == run {
+            return;
+        }
+        l.run = run;
+        l.input = InputText::default();
+        l.history.set_prefill(false);
+        l.all = false;
+        l.result_focused = false;
+        l.history_hot = None;
+        l.history_pending = false;
+        l.notice = None;
+        l.history_delete_press = None;
+        l.press_row = None;
+        l.press_pos = None;
+        l.top = 0;
+        l.sel = 0;
+        l.sel_f = 0.0;
+        QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            let _ = KillTimer(Some(l.hwnd), T_DEBOUNCE);
+        }
+        if run {
+            l.programs = run::programs();
+            l.apps = store::load_apps();
+            let (res, src): (Vec<_>, Vec<_>) = run::suggest("", &run::history(), &[], &l.apps).into_iter().unzip();
+            l.results = res;
+            l.run_src = src;
+        } else {
+            l.results.clear();
+            l.run_src.clear();
+        }
+        let h = l.target_height();
+        l.target_h = h;
+        self.start_launcher_anim();
+        self.render_launcher();
+    }
+
+    fn start_launcher_anim(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        if l.last.is_none() {
+            l.last = Some(Instant::now());
+        }
+        unsafe {
+            SetTimer(Some(l.hwnd), T_ANIM, 15, None);
+        }
+    }
+
+    fn step_launcher(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        let now = Instant::now();
+        let dt = l.last.map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
+        l.last = Some(now);
+        let k = 1.0 - (-dt * 20.0).exp();
+        let ks = 1.0 - (-dt * 32.0).exp();
+        let mut moving = false;
+        {
+            let ease = |v: &mut f32, target: f32, kk: f32, eps: f32, moving: &mut bool| {
+                *v += (target - *v) * kk;
+                if (*v - target).abs() < eps {
+                    *v = target;
+                } else {
+                    *moving = true;
+                }
+            };
+            ease(&mut l.alpha, l.alpha_to, k, 0.004, &mut moving);
+            ease(&mut l.height, l.target_h, k, 0.6, &mut moving);
+            ease(&mut l.slide, 0.0, k, 0.6, &mut moving);
+            let want = if l.results.is_empty() || l.history_hot.is_some() {
+                0.0
+            } else {
+                l.sel.saturating_sub(l.top) as f32
+            };
+            ease(&mut l.sel_f, want, ks, 0.01, &mut moving);
+        }
+        let hwnd = l.hwnd;
+        if !l.open && l.alpha == 0.0 {
+            // The card is transient: release the drawing surface and icon cache
+            // while it is hidden so an idle Nock pays nothing for it.
+            l.icons.clear();
+            l.icon_pending.clear();
+            l.gfx = None;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), T_ANIM);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            return;
+        }
+        if !moving {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), T_ANIM);
+            }
+        }
+        self.render_launcher();
+    }
+
+    fn remember_search(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        if l.run || !l.open {
+            return;
+        }
+        if !std::mem::take(&mut l.history_pending) {
+            return;
+        }
+        let text = String::from_utf16_lossy(&l.input.units);
+        l.history.remember(&text);
+    }
+
+    fn refresh_launcher(&mut self) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        if !l.open || l.run {
+            return;
+        }
+        let q = String::from_utf16_lossy(&l.input.units);
+        let hw = l.hwnd.0 as isize;
+        let seq = QUERY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        if q.trim().is_empty() {
+            self.apply_launcher_results(seq, vec![]);
+            return;
+        }
+        std::thread::spawn(move || {
+            let mut res = quick::answers(&q);
+            res.extend(pipe::ask_all(&q));
+            if QUERY_SEQ.load(Ordering::SeqCst) == seq {
+                *ANSWER.lock().unwrap() = Some((seq, res));
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_RESULTS, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    fn apply_launcher_results(&mut self, seq: u64, res: Vec<String>) {
+        if seq != QUERY_SEQ.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(l) = self.launcher.as_mut() else { return };
+        if !l.open {
+            return;
+        }
+        l.results = res;
+        l.top = 0;
+        l.sel = 0;
+        l.sel_f = 0.0;
+        l.result_focused = false;
+        let h = l.target_height();
+        l.target_h = h;
+        self.start_launcher_anim();
+        self.render_launcher();
+    }
+
+    fn on_launcher_results(&mut self) {
+        let a = ANSWER.lock().unwrap().take();
+        if let Some((seq, res)) = a {
+            if self.launcher.as_ref().is_some_and(|l| l.open) {
+                self.apply_launcher_results(seq, res);
+            }
+        }
+    }
+
+    fn on_launcher_icons(&mut self) {
+        let done = std::mem::take(&mut *ICONS_DONE.lock().unwrap());
+        if done.is_empty() {
+            return;
+        }
+        let Some(l) = self.launcher.as_mut() else { return };
+        l.icon_pending.retain(|p| !done.iter().any(|(d, _)| d == p));
+        let Launcher { gfx, icons, .. } = l;
+        if let Some(g) = gfx.as_ref() {
+            for (p, h) in done {
+                let bmp = if h != 0 {
+                    let icon = HICON(h as *mut _);
+                    let b = g.bitmap_from_hicon(icon).ok();
+                    unsafe {
+                        let _ = DestroyIcon(icon);
+                    }
+                    b
+                } else {
+                    None
+                };
+                icons.insert(p, bmp);
+            }
+        } else {
+            for (_, h) in done {
+                if h != 0 {
+                    unsafe {
+                        let _ = DestroyIcon(HICON(h as *mut _));
+                    }
+                }
+            }
+        }
+        self.render_launcher();
+    }
+
+    fn ensure_icons(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        if l.icons.len() > 300 {
+            l.icons.clear();
+            l.icon_pending.clear();
+        }
+        let mut need: Vec<(String, String)> = Vec::new();
+        for (i, p) in l.results.iter().enumerate().skip(l.top).take(MAX_ROWS) {
+            if quick::split(p).is_some() {
+                continue;
+            }
+            if l.icons.contains_key(p) || l.icon_pending.contains(p) {
+                continue;
+            }
+            // A pinned app row is the app's name: its icon comes from its target.
+            let path = match l.run.then(|| l.run_src.get(i)).flatten() {
+                Some(run::Src::App(j)) => l.apps.get(*j).map_or_else(|| icon_path(p), |a| icon_path(&a.target)),
+                _ => icon_path(p),
+            };
+            l.icon_pending.insert(p.clone());
+            need.push((p.clone(), path));
+        }
+        if need.is_empty() {
+            return;
+        }
+        let hw = l.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            for (p, path) in need {
+                let icon = unsafe { file_icon_handle(&path) };
+                ICONS_DONE.lock().unwrap().push((p, icon));
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_ICONS, WPARAM(0), LPARAM(0));
+                }
+            }
+            unsafe {
+                CoUninitialize();
+            }
+        });
+    }
+
+    fn launcher_text_changed(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        l.all = false;
+        l.result_focused = false;
+        l.history_delete_press = None;
+        l.press_row = None;
+        l.press_pos = None;
+        l.notice = None;
+        l.history_hot = None;
+        let text = String::from_utf16_lossy(&l.input.units);
+        if !l.run {
+            l.history_pending = !l.input.units.is_empty();
+            // Typing a search prefills it next time; emptying the bar forgets it.
+            l.history.set_prefill(!l.input.units.is_empty());
+        }
+        if !l.run && text.starts_with('>') {
+            let rest = text[1..].trim_start().to_string();
+            l.run = true;
+            l.input = InputText::new(&rest);
+            l.history_pending = false;
+            l.history.set_prefill(false);
+            l.programs = run::programs();
+            l.apps = store::load_apps();
+            l.results.clear();
+            l.run_src.clear();
+            l.top = 0;
+            l.sel = 0;
+            l.sel_f = 0.0;
+        }
+        if l.run {
+            l.history.set_prefill(false);
+            let query = String::from_utf16_lossy(&l.input.units);
+            let (res, src): (Vec<_>, Vec<_>) = run::suggest(&query, &run::history(), &l.programs, &l.apps).into_iter().unzip();
+            l.results = res;
+            l.run_src = src;
+            l.top = 0;
+            l.sel = 0;
+            l.sel_f = 0.0;
+            l.result_focused = false;
+            let h = l.target_height();
+            l.target_h = h;
+        } else if l.input.units.is_empty() {
+            unsafe {
+                let _ = KillTimer(Some(l.hwnd), T_DEBOUNCE);
+            }
+            QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
+            l.results.clear();
+            l.run_src.clear();
+            l.top = 0;
+            l.sel = 0;
+            l.sel_f = 0.0;
+            let h = l.target_height();
+            l.target_h = h;
+        } else {
+            QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
+            unsafe {
+                SetTimer(Some(l.hwnd), T_DEBOUNCE, 70, None);
+            }
+            let h = l.target_height();
+            l.target_h = h;
+        }
+        self.start_launcher_anim();
+        self.render_launcher();
+    }
+
+    fn launcher_char(&mut self, c: u16) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        if c >= 0x20 && c != 0x7f && l.input.type_unit(c, l.all) {
+            self.launcher_text_changed();
+        }
+    }
+
+    pub(crate) fn launcher_paste(&mut self, text: &str) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        let pasted: Vec<u16> = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .encode_utf16()
+            .filter(|&c| c >= 0x20 && c != 0x7f)
+            .collect();
+        if !pasted.is_empty() && l.input.insert(&pasted, l.all) {
+            self.launcher_text_changed();
+        }
+    }
+
+    fn launcher_erase(&mut self, backwards: bool, word: bool) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        let all = l.all;
+        if l.input.erase(backwards, word, all) {
+            self.launcher_text_changed();
+        }
+    }
+
+    fn launcher_move_sel(&mut self, delta: isize) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        if l.results.is_empty() {
+            return;
+        }
+        l.sel = (l.sel as isize + delta).clamp(0, l.results.len() as isize - 1) as usize;
+        l.all = false;
+        l.result_focused = true;
+        if l.sel >= l.top + MAX_ROWS {
+            l.top = l.sel + 1 - MAX_ROWS;
+        }
+        if l.sel < l.top {
+            l.top = l.sel;
+        }
+        self.start_launcher_anim();
+        self.render_launcher();
+    }
+
+    fn launcher_key(&mut self, vk: u16, repeat: bool) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        if !l.open {
+            return;
+        }
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+        let history_open = l.history_hot.is_some();
+        if let Some(hot) = l.history_hot {
+            match VIRTUAL_KEY(vk) {
+                VK_ESCAPE => {
+                    self.show_launcher_history(false);
+                    return;
+                }
+                VK_RETURN => {
+                    if !repeat {
+                        self.launcher_choose_history(hot);
+                    }
+                    return;
+                }
+                VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
+                    let delta = match VIRTUAL_KEY(vk) {
+                        VK_UP => -1,
+                        VK_DOWN => 1,
+                        VK_PRIOR => -10,
+                        _ => 10,
+                    };
+                    if let Some(l) = self.launcher.as_mut() {
+                        if let Some(h) = l.history_hot.as_mut() {
+                            let last = l.history.entries().len().saturating_sub(1) as isize;
+                            *h = (*h as isize + delta).clamp(0, last) as usize;
+                        }
+                    }
+                    self.render_launcher();
+                    return;
+                }
+                VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_BACK | VK_DELETE => self.show_launcher_history(false),
+                _ => {}
+            }
+        }
+        match VIRTUAL_KEY(vk) {
+            VK_ESCAPE => self.close_launcher(),
+            VK_RETURN => {
+                if repeat {
+                    return;
+                }
+                let run = self.launcher.as_ref().is_some_and(|l| l.run);
+                if run {
+                    self.launcher_run_selected(ctrl && shift);
+                } else {
+                    self.launcher_open_selected(ctrl);
+                }
+            }
+            VK_DOWN => self.launcher_move_sel(1),
+            VK_UP => self.launcher_move_sel(-1),
+            VK_NEXT => self.launcher_move_sel(MAX_ROWS as isize),
+            VK_PRIOR => self.launcher_move_sel(-(MAX_ROWS as isize)),
+            VK_LEFT | VK_RIGHT | VK_HOME | VK_END => {
+                let Some(l) = self.launcher.as_mut() else { return };
+                let at = match VIRTUAL_KEY(vk) {
+                    VK_HOME => 0,
+                    VK_END => l.input.units.len(),
+                    VK_LEFT if l.all => 0,
+                    VK_RIGHT if l.all => l.input.units.len(),
+                    VK_LEFT => l.input.previous(ctrl),
+                    _ => l.input.next(ctrl),
+                };
+                l.input.set_cursor(at);
+                l.all = false;
+                l.result_focused = false;
+                self.render_launcher();
+            }
+            VK_BACK => {
+                let empty_run = self.launcher.as_ref().is_some_and(|l| l.run && l.input.units.is_empty());
+                if empty_run {
+                    self.launcher_set_mode(false);
+                } else {
+                    self.launcher_erase(true, ctrl);
+                }
+            }
+            VK_DELETE => {
+                if !self.launcher_forget_selected() {
+                    self.launcher_erase(false, ctrl);
+                }
+            }
+            VIRTUAL_KEY(0x41) if ctrl => {
+                self.remember_search();
+                if let Some(l) = self.launcher.as_mut() {
+                    let end = l.input.units.len();
+                    l.input.set_cursor(end);
+                    l.all = end > 0;
+                    l.result_focused = false;
+                }
+                self.render_launcher();
+            }
+            VIRTUAL_KEY(0x43) if ctrl => self.launcher_copy(),
+            VIRTUAL_KEY(0x58) if ctrl => {
+                let text = self.launcher.as_ref().map(|l| String::from_utf16_lossy(&l.input.units)).unwrap_or_default();
+                if sys::set_clipboard_text(self.hwnd, &text) {
+                    if let Some(l) = self.launcher.as_mut() {
+                        l.input = InputText::default();
+                    }
+                    self.launcher_text_changed();
+                }
+            }
+            VIRTUAL_KEY(0x53) if ctrl => self.launcher_add_shelf(),
+            VK_TAB if self.launcher.as_ref().is_some_and(|l| l.run) => {
+                let line = self.launcher.as_ref().and_then(|l| l.results.get(l.sel).cloned());
+                if let Some(line) = line {
+                    if let Some(l) = self.launcher.as_mut() {
+                        l.input = InputText::new(&line);
+                    }
+                    self.launcher_text_changed();
+                }
+            }
+            VK_F4 if !self.launcher.as_ref().is_some_and(|l| l.run) => {
+                self.show_launcher_history(!history_open);
+            }
+            _ => {}
+        }
+    }
+
+    fn launcher_open_selected(&mut self, reveal: bool) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        if l.run {
+            self.launcher_run_selected(false);
+            return;
+        }
+        if l.history_hot.is_some() {
+            return;
+        }
+        let Some(p) = l.results.get(l.sel).cloned() else { return };
+        self.remember_search();
+        self.close_launcher();
+        if let Some((.., act)) = quick::split(&p) {
+            self.launcher_quick_act(act);
+            return;
+        }
+        if reveal {
+            sys::open("explorer.exe", &format!("/select,\"{p}\""));
+        } else {
+            sys::open(&p, "");
+        }
+    }
+
+    fn launcher_quick_act(&mut self, act: &str) {
+        if let Some(text) = act.strip_prefix("copy:") {
+            sys::set_clipboard_text(self.hwnd, text);
+        } else if let Some(cmd) = act.strip_prefix("run:") {
+            let cmd = cmd.to_string();
+            start_cmd(self.hwnd, &cmd, false);
+        }
+    }
+
+    fn launcher_run_selected(&mut self, admin: bool) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        let Some(line) = l.results.get(l.sel).cloned() else { return };
+        let src = l.run_src.get(l.sel).copied();
+        // Pinned apps run the way the Apps tab does: target + arguments, or a `hotkey:` target.
+        let app = match src {
+            Some(run::Src::App(i)) => l.apps.get(i).cloned(),
+            _ => l.apps.iter().find(|a| a.name.eq_ignore_ascii_case(line.trim())).cloned(),
+        };
+        if let Some(app) = app {
+            if crate::hotkey::Hotkey::is_target(&app.target) {
+                let Some(hotkey) = crate::hotkey::Hotkey::from_target(&app.target) else {
+                    self.launcher_notice("快捷键格式无效");
+                    return;
+                };
+                self.close_launcher();
+                self.launch_app_hotkey(hotkey);
+            } else {
+                self.close_launcher();
+                sys::open_app(&app.target, &app.args);
+            }
+            // Pinned apps are always listed; keep the run history for typed commands.
+            return;
+        }
+        self.close_launcher();
+        if start_cmd(self.hwnd, &line, admin) {
+            run::remember(&line);
+        }
+    }
+
+    fn launcher_notice(&mut self, text: &str) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        l.notice = Some(text.to_string());
+        unsafe {
+            SetTimer(Some(l.hwnd), T_NOTICE, 1800, None);
+        }
+        self.render_launcher();
+    }
+
+    fn launcher_copy(&mut self) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        let file = if l.result_focused && l.history_hot.is_none() {
+            l.file_result(l.sel).map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some(file) = file {
+            if crate::shelf::copy_files(&[file]) {
+                self.launcher_notice("已复制文件");
+            } else {
+                let _ = unsafe { MessageBeep(MB_ICONWARNING) };
+            }
+        } else {
+            let text = String::from_utf16_lossy(&l.input.units);
+            if !text.is_empty() && sys::set_clipboard_text(self.hwnd, &text) {
+                self.launcher_notice("已复制");
+            }
+        }
+    }
+
+    fn launcher_add_shelf(&mut self) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        if l.history_hot.is_some() {
+            return;
+        }
+        let Some(path) = l.file_result(l.sel).map(str::to_owned) else { return };
+        let before = self.shelf.len();
+        let added = self.shelf_add(vec![path]);
+        if self.expanded {
+            self.render();
+        }
+        if added {
+            self.launcher_notice("已添加到暂存区");
+        } else if self.shelf.len() == before {
+            self.launcher_notice("已在暂存区中");
+        }
+    }
+
+    fn show_launcher_history(&mut self, open: bool) {
+        if open {
+            self.remember_search();
+        }
+        let Some(l) = self.launcher.as_mut() else { return };
+        if l.run {
+            return;
+        }
+        l.history_hot = open.then_some(0);
+        l.history_delete_press = None;
+        l.press_row = None;
+        let h = l.target_height();
+        l.target_h = h;
+        self.start_launcher_anim();
+        self.render_launcher();
+    }
+
+    fn launcher_choose_history(&mut self, row: usize) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        let Some(query) = l.history.entries().get(row).cloned() else { return };
+        l.input = InputText::new(&query);
+        l.all = true;
+        l.history_hot = None;
+        l.history_delete_press = None;
+        l.results.clear();
+        l.run_src.clear();
+        l.top = 0;
+        l.sel = 0;
+        l.sel_f = 0.0;
+        l.history.remember(&query);
+        self.launcher_text_changed();
+        if let Some(l) = self.launcher.as_mut() {
+            l.all = true;
+        }
+        self.render_launcher();
+    }
+
+    fn launcher_delete_history(&mut self, row: usize) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        l.history.remove(row);
+        if let Some(hot) = l.history_hot {
+            let previous = hot - usize::from(row < hot);
+            l.history_hot = Some(previous.min(l.history.entries().len().saturating_sub(1)));
+        }
+        let h = l.target_height();
+        l.target_h = h;
+        self.start_launcher_anim();
+        self.render_launcher();
+    }
+
+    fn launcher_clear(&mut self) {
+        if let Some(l) = self.launcher.as_mut() {
+            l.input = InputText::default();
+            l.all = false;
+        }
+        self.launcher_text_changed();
+    }
+
+    /// In Run mode with an empty input, Delete drops the selected history entry.
+    fn launcher_forget_selected(&mut self) -> bool {
+        let Some(l) = self.launcher.as_mut() else { return false };
+        if !l.run || !l.input.units.is_empty() {
+            return false;
+        }
+        if !matches!(l.run_src.get(l.sel), Some(run::Src::History)) {
+            return false;
+        }
+        let Some(line) = l.results.get(l.sel).cloned() else { return false };
+        run::forget(&line);
+        let (res, src): (Vec<_>, Vec<_>) = run::suggest("", &run::history(), &l.programs, &l.apps).into_iter().unzip();
+        l.results = res;
+        l.run_src = src;
+        l.sel = l.sel.min(l.results.len().saturating_sub(1));
+        l.top = l.top.min(l.sel);
+        if l.sel >= l.top + MAX_ROWS {
+            l.top = l.sel + 1 - MAX_ROWS;
+        }
+        l.sel_f = l.sel.saturating_sub(l.top) as f32;
+        let h = l.target_height();
+        l.target_h = h;
+        self.start_launcher_anim();
+        self.render_launcher();
+        true
+    }
+
+    fn launcher_mouse_move(&mut self, hwnd: HWND, lp: LPARAM) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        if !l.open {
+            return;
+        }
+        let scale = l.scale;
+        let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
+        // Pressing a file result and moving past a small threshold drags it out
+        // (CF_HDROP) into Explorer, another app or the desktop.
+        let drag_path = {
+            let Some(l) = self.launcher.as_mut() else { return };
+            match (l.press_row, l.press_pos) {
+                (Some(row), Some((px, py))) if (x - px).hypot(y - py) > 6.0 => {
+                    draggable_result(l.run, &l.results, row)
+                }
+                _ => None,
+            }
+        };
+        if let Some(path) = drag_path {
+            if let Some(l) = self.launcher.as_mut() {
+                l.press_row = None;
+                l.press_pos = None;
+                l.dragging = true;
+            }
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            // Dragging over the notch counts as a normal file drop, so a search
+            // result can be dropped onto the notch/panel to add it to the Shelf
+            // (or the Apps page for .exe files).
+            let dropped = crate::shelf::drag_out_effect(hwnd, &[path]);
+            if let Some(l) = self.launcher.as_mut() {
+                l.dragging = false;
+            }
+            if self.launcher.as_ref().is_some_and(|l| l.open) {
+                if dropped.is_some() {
+                    self.close_launcher();
+                } else {
+                    self.render_launcher();
+                }
+            }
+            return;
+        }
+        let mut screen = POINT { x: crate::lo(lp), y: crate::hi(lp) };
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut screen);
+        }
+        let mut changed = false;
+        let mut need_track = false;
+        {
+            let Some(l) = self.launcher.as_mut() else { return };
+            if !l.tracking {
+                need_track = true;
+            }
+            let hover = if (0.0..INPUT_H).contains(&y) { button_at(x, y) } else { None };
+            if hover != l.hover_btn {
+                l.hover_btn = hover;
+                changed = true;
+            }
+            if l.history_hot.is_some() {
+                if let Some(row) = history_row_at(l, y) {
+                    if l.history_hot != Some(row) {
+                        l.history_hot = Some(row);
+                        changed = true;
+                    }
+                }
+            } else {
+                let far = (screen.x - l.mouse.0).abs() + (screen.y - l.mouse.1).abs() >= 8;
+                if far {
+                    l.mouse = (screen.x, screen.y);
+                    // While the prefilled query is fully selected, moving the
+                    // pointer must not drop that selection; a click still picks a row.
+                    if !l.all {
+                        if let Some(row) = row_at(l, y) {
+                            if l.sel != row || !l.result_focused {
+                                l.sel = row;
+                                l.result_focused = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if need_track {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                if TrackMouseEvent(&mut t).is_ok() {
+                    if let Some(l) = self.launcher.as_mut() {
+                        l.tracking = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.start_launcher_anim();
+            self.render_launcher();
+        }
+    }
+
+    fn launcher_lbutton_down(&mut self, hwnd: HWND, lp: LPARAM) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        if !l.open {
+            return;
+        }
+        let scale = l.scale;
+        let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
+        let btn = if (0.0..INPUT_H).contains(&y) { button_at(x, y) } else { None };
+        let history_open = l.history_hot.is_some();
+        let hist_row = if history_open { history_row_at(l, y) } else { None };
+        let row = if !history_open { row_at(l, y) } else { None };
+        if (0.0..INPUT_H).contains(&y) && btn.is_none() {
+            let (text, cursor, area) = {
+                let Some(l) = self.launcher.as_ref() else { return };
+                (String::from_utf16_lossy(&l.input.units), l.input.cursor, input_area())
+            };
+            let idx = self
+                .launcher
+                .as_ref()
+                .and_then(|l| l.gfx.as_ref())
+                .map(|g| g.text_index_at(&text, area, &g.fonts.input, x, cursor));
+            let Some(l) = self.launcher.as_mut() else { return };
+            l.history_hot = None;
+            l.history_delete_press = None;
+            l.press_btn = None;
+            l.press_row = None;
+            l.press_pos = None;
+            if let Some(idx) = idx {
+                let len = l.input.units.len();
+                l.input.set_cursor(idx.min(len));
+            }
+            l.all = false;
+            l.result_focused = false;
+            let h = l.target_height();
+            l.target_h = h;
+            self.start_launcher_anim();
+            self.render_launcher();
+            return;
+        }
+        let Some(l) = self.launcher.as_mut() else { return };
+        if btn.is_some() {
+            l.press_btn = btn;
+            l.press_row = None;
+            l.history_delete_press = None;
+            return;
+        }
+        if history_open {
+            if let Some(r) = hist_row {
+                if history_delete_hit(l, r, x, y) {
+                    l.history_delete_press = Some(r);
+                    l.press_row = None;
+                } else {
+                    l.history_delete_press = None;
+                    l.press_row = Some(r);
+                }
+            } else {
+                l.history_hot = None;
+                l.history_delete_press = None;
+                l.press_row = None;
+                let h = l.target_height();
+                l.target_h = h;
+                self.start_launcher_anim();
+                self.render_launcher();
+            }
+            return;
+        }
+        if let Some(r) = row {
+            l.sel = r;
+            l.result_focused = true;
+            l.all = false;
+            l.press_row = Some(r);
+            l.press_pos = Some((x, y));
+            l.press_btn = None;
+            // Capture so a drag that leaves the card still starts and ends cleanly.
+            unsafe {
+                let _ = SetCapture(hwnd);
+            }
+            self.start_launcher_anim();
+            self.render_launcher();
+        }
+    }
+
+    fn launcher_lbutton_up(&mut self, _hwnd: HWND, lp: LPARAM) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        if !l.open {
+            return;
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        let scale = l.scale;
+        let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
+        let press_btn = l.press_btn;
+        let press_row = l.press_row;
+        let del_press = l.history_delete_press;
+        let history_open = l.history_hot.is_some();
+        let run = l.run;
+        if let Some(b) = press_btn {
+            if let Some(l) = self.launcher.as_mut() {
+                l.press_btn = None;
+            }
+            if button_at(x, y) == Some(b) {
+                match b {
+                    Button::History => {
+                        if run {
+                            self.launcher_set_mode(false);
+                        } else {
+                            let open = !self.launcher.as_ref().is_some_and(|l| l.history_hot.is_some());
+                            self.show_launcher_history(open);
+                        }
+                    }
+                    Button::Clear => self.launcher_clear(),
+                }
+            }
+            return;
+        }
+        if let Some(row) = del_press {
+            if let Some(l) = self.launcher.as_mut() {
+                l.history_delete_press = None;
+            }
+            let hit = self.launcher.as_ref().is_some_and(|l| history_delete_hit(l, row, x, y));
+            if hit {
+                self.launcher_delete_history(row);
+            }
+            return;
+        }
+        let Some(row) = press_row else { return };
+        if let Some(l) = self.launcher.as_mut() {
+            l.press_row = None;
+            l.press_pos = None;
+        }
+        if history_open {
+            let same = self.launcher.as_ref().is_some_and(|l| history_row_at(l, y) == Some(row));
+            if same {
+                self.launcher_choose_history(row);
+            } else {
+                self.show_launcher_history(false);
+            }
+            return;
+        }
+        let same = self.launcher.as_ref().is_some_and(|l| row_at(l, y) == Some(row));
+        if same {
+            if let Some(l) = self.launcher.as_mut() {
+                l.sel = row;
+            }
+            self.launcher_open_selected(false);
+        }
+    }
+
+    fn launcher_wheel(&mut self, wp: WPARAM) {
+        let up = ((wp.0 >> 16) & 0xffff) as u16 as i16 > 0;
+        let history_open = self.launcher.as_ref().is_some_and(|l| l.history_hot.is_some());
+        if history_open {
+            let Some(l) = self.launcher.as_mut() else { return };
+            if let Some(h) = l.history_hot.as_mut() {
+                let last = l.history.entries().len().saturating_sub(1) as isize;
+                let delta = if up { -1 } else { 1 };
+                *h = (*h as isize + delta).clamp(0, last) as usize;
+            }
+            self.render_launcher();
+        } else {
+            self.launcher_move_sel(if up { -1 } else { 1 });
+        }
+    }
+
+    fn launcher_row_menu(&mut self, hwnd: HWND, at: POINT) -> usize {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return 0 };
+            let _ = AppendMenuW(menu, MF_STRING, 1, w!("打开"));
+            let _ = AppendMenuW(menu, MF_STRING, 2, w!("在文件夹中显示"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, 3, w!("添加到暂存区"));
+            let _ = AppendMenuW(menu, MF_STRING, 4, w!("复制文件"));
+            if let Some(l) = self.launcher.as_mut() {
+                l.menu_open = true;
+            }
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                at.x,
+                at.y,
+                None,
+                hwnd,
+                None,
+            );
+            if let Some(l) = self.launcher.as_mut() {
+                l.menu_open = false;
+            }
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            cmd.0 as usize
+        }
+    }
+
+    fn launcher_paste_menu(&mut self, hwnd: HWND) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        let area = input_area();
+        let at = POINT {
+            x: l.x + (area.x * l.scale) as i32,
+            y: l.y + l.slide.round() as i32 + (INPUT_H * l.scale) as i32,
+        };
+        let paste = text_input::show_paste_menu(hwnd, at);
+        if paste {
+            self.paste_editor(hwnd);
+        }
+        if unsafe { GetForegroundWindow() } != hwnd {
+            self.close_launcher();
+        }
+    }
+
+    fn launcher_rbutton(&mut self, hwnd: HWND, lp: LPARAM) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        if !l.open {
+            return;
+        }
+        let scale = l.scale;
+        let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
+        let mut screen = POINT { x: crate::lo(lp), y: crate::hi(lp) };
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut screen);
+        }
+        if (0.0..INPUT_H).contains(&y) && button_at(x, y).is_none() {
+            let paste = text_input::show_paste_menu(hwnd, screen);
+            if paste {
+                self.paste_editor(hwnd);
+            }
+            if unsafe { GetForegroundWindow() } != hwnd {
+                self.close_launcher();
+            }
+            return;
+        }
+        if self.launcher.as_ref().is_some_and(|l| l.history_hot.is_some()) {
+            self.show_launcher_history(false);
+            return;
+        }
+        let Some(row) = self.launcher.as_ref().and_then(|l| row_at(l, y)) else { return };
+        let file = self
+            .launcher
+            .as_ref()
+            .and_then(|l| l.file_result(row).map(str::to_owned));
+        if let Some(l) = self.launcher.as_mut() {
+            l.sel = row;
+            l.result_focused = true;
+            l.all = false;
+        }
+        self.start_launcher_anim();
+        self.render_launcher();
+        let Some(file) = file else { return };
+        match self.launcher_row_menu(hwnd, screen) {
+            1 => self.launcher_open_selected(false),
+            2 => self.launcher_open_selected(true),
+            3 => self.launcher_add_shelf(),
+            4 => {
+                if crate::shelf::copy_files(&[file]) {
+                    self.launcher_notice("已复制文件");
+                } else {
+                    let _ = unsafe { MessageBeep(MB_ICONWARNING) };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_launcher(&mut self) {
+        self.ensure_icons();
+        let accent = self.accent;
+        let Some(l) = self.launcher.as_mut() else { return };
+        if l.gfx.is_none() {
+            return;
+        }
+        let scale = l.scale;
+        let hwnd = l.hwnd;
+        let run = l.run;
+        let run_del = run
+            && l.input.units.is_empty()
+            && matches!(l.run_src.get(l.sel), Some(run::Src::History));
+        let input = l.input.clone();
+        let all = l.all;
+        let results_len = l.results.len();
+        let sel_f = l.sel_f;
+        let history_open = l.history_hot.is_some();
+        let history: Option<(Vec<String>, usize)> = l.history_hot.map(|hot| (l.history.entries().to_vec(), hot));
+        let notice = l.notice.clone();
+        let hover_btn = l.hover_btn;
+        let alpha = l.alpha;
+        let slide = l.slide.round() as i32;
+        let height = l.height.max(1.0);
+        let x = l.x;
+        let y = l.y;
+        let pw = l.width_px;
+        let ph = height.round() as i32;
+        let rows: Vec<RowDraw> = l
+            .results
+            .iter()
+            .enumerate()
+            .skip(l.top)
+            .take(MAX_ROWS)
+            .map(|(i, p)| {
+                let (a, b) = if run { run_labels(p, l.run_src.get(i).copied(), &l.apps) } else { labels(p) };
+                let glyph = quick::split(p).and_then(|q| q.2.chars().next());
+                let icon = if glyph.is_some() { None } else { l.icons.get(p).and_then(|o| o.clone()) };
+                RowDraw { name: a, sub: b, glyph, icon }
+            })
+            .collect();
+        let caret = {
+            let g = l.gfx.as_ref().unwrap();
+            let h_logical = (height / scale).min(MAX_H);
+            let card = Rect::new(0.5, 0.5, W - 1.0, h_logical - 1.0);
+            if g.begin(pw, ph).is_err() {
+                return;
+            }
+            g.fill_rrect(card, RADIUS, BG);
+            g.clipped_rrect(card, RADIUS, || {
+                let mid = INPUT_H / 2.0;
+                let (glyph, gc) = if run { ('\u{E756}', accent) } else { ('\u{E721}', T2) };
+                g.icon(glyph, Rect::new(22.0, mid - 14.0, 30.0, 28.0), &g.fonts.icon18, gc);
+                let area = input_area();
+                let shown = String::from_utf16_lossy(&input.units);
+                if shown.is_empty() {
+                    let hint = if run { RUN_HINT } else { SEARCH_HINT };
+                    g.text(hint, area, &g.fonts.body, T3, Align::Left);
+                } else if all {
+                    let w = g.text_width(&shown, &g.fonts.input).min(area.w);
+                    g.fill_rrect(Rect::new(area.x, mid - 11.0, w, 22.0), 4.0, Color::white(0.16));
+                }
+                g.edit_text_at(&shown, "", area, &g.fonts.input, T1, Some(input.cursor.min(input.units.len())));
+                for b in [Button::History, Button::Clear] {
+                    let r = button_rect(b);
+                    let active = matches!(b, Button::History) && history_open;
+                    let bg = if active {
+                        SEL
+                    } else if hover_btn == Some(b) {
+                        BTN_HOT
+                    } else {
+                        BTN
+                    };
+                    g.fill_rrect(r, 6.0, bg);
+                    let label = match b {
+                        Button::History => {
+                            if run {
+                                "搜索"
+                            } else {
+                                "历史 ▾"
+                            }
+                        }
+                        Button::Clear => "清除",
+                    };
+                    let ink = match b {
+                        Button::Clear if shown.is_empty() => T3,
+                        _ => T1,
+                    };
+                    g.text(label, r, &g.fonts.small, ink, Align::Center);
+                }
+                if !shown.is_empty() || history_open || results_len > 0 {
+                    g.fill_rrect(Rect::new(PAD + 6.0, INPUT_H - 1.0, W - 2.0 * (PAD + 6.0), 1.0), 0.0, BORDER);
+                }
+                let rows_top = INPUT_H + PAD;
+                if let Some((entries, hot)) = &history {
+                    if entries.is_empty() {
+                        g.text("暂无搜索历史", history_row_rect(0), &g.fonts.small, T2, Align::Center);
+                    }
+                    for (i, entry) in entries.iter().enumerate() {
+                        let r = history_row_rect(i);
+                        if i == *hot {
+                            g.fill_rrect(r, 8.0, SEL);
+                        }
+                        let del = history_delete_rect(r);
+                        g.fill_rrect(del, 6.0, if i == *hot { BTN_HOT } else { BTN });
+                        g.text("×", del, &g.fonts.small, T1, Align::Center);
+                        let label = Rect::new(r.x + 12.0, r.y, r.w - 12.0 - 40.0, r.h);
+                        g.text(entry, label, &g.fonts.small, T1, Align::Left);
+                    }
+                } else {
+                    let nrows = results_len.min(MAX_ROWS);
+                    if nrows > 0 && !history_open {
+                        let sel_y = rows_top + sel_f * ROW_H;
+                        g.fill_rrect(Rect::new(PAD, sel_y + 2.0, W - 2.0 * PAD, ROW_H - 4.0), 10.0, SEL);
+                        g.fill_rrect(Rect::new(PAD + 4.0, sel_y + ROW_H / 2.0 - 10.0, 3.0, 20.0), 1.5, accent);
+                    }
+                    if nrows == 0 {
+                        if !shown.is_empty() {
+                            g.text("无结果", Rect::new(0.0, rows_top, W, ROW_H), &g.fonts.small, T2, Align::Center);
+                        }
+                    } else {
+                        for (i, row) in rows.iter().enumerate() {
+                            let y0 = rows_top + i as f32 * ROW_H;
+                            let icon_rect = Rect::new(PAD + 16.0, y0 + (ROW_H - 28.0) / 2.0, 28.0, 28.0);
+                            if let Some(ch) = row.glyph {
+                                g.icon(ch, icon_rect, &g.fonts.icon18, accent);
+                            } else if let Some(bmp) = &row.icon {
+                                g.draw_bitmap(bmp, icon_rect, 4.0, 1.0);
+                            } else {
+                                g.icon('\u{E7C3}', icon_rect, &g.fonts.icon18, T3);
+                            }
+                            let left = PAD + 16.0 + 28.0 + 14.0;
+                            let width = W - left - (PAD + 14.0);
+                            g.text(&row.name, Rect::new(left, y0 + 7.0, width, 22.0), &g.fonts.body, T1, Align::Left);
+                            g.text(&row.sub, Rect::new(left, y0 + 29.0, width, 18.0), &g.fonts.tiny, T2, Align::Left);
+                        }
+                        let foot_y = rows_top + nrows as f32 * ROW_H;
+                        let (hint, color) = if let Some(n) = &notice {
+                            (n.clone(), accent)
+                        } else if run {
+                            let more = if results_len > nrows {
+                                format!("   •   共 {results_len} 项")
+                            } else {
+                                String::new()
+                            };
+                            let del = if run_del { "     Del 删除记录" } else { "" };
+                            (
+                                format!("↑↓ 选择     ↵ 运行     Ctrl+Shift+↵ 管理员     Tab 补全     Esc 关闭{del}{more}"),
+                                T3,
+                            )
+                        } else {
+                            let more = if results_len > nrows {
+                                format!("   •   共 {results_len} 项")
+                            } else {
+                                String::new()
+                            };
+                            (
+                                format!("↑↓ 选择     ↵ 打开     Ctrl+↵ 文件夹     Ctrl+S 暂存     Ctrl+C 复制     Esc 关闭{more}"),
+                                T3,
+                            )
+                        };
+                        let foot = Rect::new(PAD + 16.0, foot_y + 2.0, W - PAD - 14.0 - (PAD + 16.0), FOOT_H - 4.0);
+                        g.text(&hint, foot, &g.fonts.small, color, Align::Left);
+                    }
+                }
+            });
+            g.stroke_rrect(card, RADIUS, BORDER, 1.0);
+            let caret = g.caret_rect();
+            let _ = g.end();
+            g.set_alpha(hwnd, alpha);
+            let _ = g.present(hwnd, x, y + slide, pw, ph);
+            caret
+        };
+        self.ime.sync(hwnd, caret, scale);
+    }
+
+    pub fn launcher_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let (open, _) = match self.launcher.as_ref().filter(|l| l.hwnd == hwnd) {
+            Some(l) => (l.open, l.run),
+            None => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        };
+        match msg {
+            WM_TIMER => {
+                match wp.0 {
+                    T_DEBOUNCE => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), T_DEBOUNCE);
+                        }
+                        self.refresh_launcher();
+                    }
+                    T_ANIM => self.step_launcher(),
+                    T_NOTICE => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), T_NOTICE);
+                        }
+                        if let Some(l) = self.launcher.as_mut() {
+                            l.notice = None;
+                        }
+                        self.render_launcher();
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                if open {
+                    self.launcher_char(wp.0 as u16);
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if open {
+                    self.launcher_key(wp.0 as u16, lp.0 & (1 << 30) != 0);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                if open {
+                    self.launcher_mouse_move(hwnd, lp);
+                }
+                LRESULT(0)
+            }
+            m if m == WM_MOUSELEAVE => {
+                if let Some(l) = self.launcher.as_mut() {
+                    l.tracking = false;
+                    l.hover_btn = None;
+                }
+                if open {
+                    self.render_launcher();
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                if open {
+                    self.launcher_lbutton_down(hwnd, lp);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if open {
+                    self.launcher_lbutton_up(hwnd, lp);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                if open {
+                    self.launcher_wheel(wp);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                if open {
+                    self.launcher_rbutton(hwnd, lp);
+                }
+                LRESULT(0)
+            }
+            WM_CONTEXTMENU => {
+                if open && lp.0 == -1 {
+                    self.launcher_paste_menu(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                let (menu, dragging) = self
+                    .launcher
+                    .as_ref()
+                    .map_or((false, false), |l| (l.menu_open, l.dragging));
+                if open && !text_input::menu_open() && !menu && !dragging {
+                    self.close_launcher();
+                }
+                LRESULT(0)
+            }
+            WM_NULL => {
+                // Posted right after a popup menu closes: a kill-focus that
+                // arrived while the menu was open was ignored, so check again.
+                let (menu, dragging) = self
+                    .launcher
+                    .as_ref()
+                    .map_or((false, false), |l| (l.menu_open, l.dragging));
+                if open && !text_input::menu_open() && !menu && !dragging && unsafe { GetForegroundWindow() } != hwnd {
+                    self.close_launcher();
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
+            m if m == WM_RESULTS => {
+                self.on_launcher_results();
+                LRESULT(0)
+            }
+            m if m == WM_ICONS => {
+                self.on_launcher_icons();
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_in_the_middle_without_splitting_unicode() {
+        let mut input = InputText::new("甲😀丙");
+        input.set_cursor(input.previous(false));
+        assert_eq!(input.previous(false), 1);
+        assert!(input.erase(true, false, false));
+        assert!(input.type_unit('乙' as u16, false));
+        assert_eq!(String::from_utf16(&input.units).unwrap(), "甲乙丙");
+        input.set_cursor(input.previous(false));
+        assert!(input.erase(false, false, false));
+        assert_eq!(String::from_utf16(&input.units).unwrap(), "甲丙");
+    }
+
+    #[test]
+    fn word_motion_and_insertion_at_the_limit_preserve_valid_text() {
+        let mut input = InputText::new("甲  乙 丙");
+        input.set_cursor(0);
+        input.set_cursor(input.next(true));
+        assert_eq!(input.cursor, 3);
+        input.set_cursor(input.previous(true));
+        assert_eq!(input.cursor, 0);
+        let mut input = InputText::new(&"a".repeat(MAX_INPUT_UNITS - 1));
+        let pair: Vec<_> = "😀".encode_utf16().collect();
+        assert!(!input.type_unit(pair[0], false));
+        assert!(!input.type_unit(pair[1], false));
+        assert_eq!(input.units.len(), MAX_INPUT_UNITS - 1);
+        assert!(input.insert(&pair, true));
+        assert_eq!(String::from_utf16(&input.units).unwrap(), "😀");
+    }
+
+    #[test]
+    fn calculates() {
+        assert_eq!(quick::calc("2+2*2"), Some(6.0));
+        assert_eq!(quick::calc("(1+2)^2^1"), Some(9.0));
+        assert_eq!(quick::calc("10 / 4"), Some(2.5));
+        assert_eq!(quick::calc("1,5*2"), Some(3.0));
+        assert_eq!(quick::calc("-3+1"), Some(-2.0));
+        assert_eq!(quick::calc("2024"), None, "a plain number is a search, not a sum");
+        assert_eq!(quick::calc("report-2024"), None);
+        assert_eq!(quick::calc("1/0"), None);
+        assert_eq!(quick::calc("(1+2"), None);
+    }
+
+    #[test]
+    fn quick_rows_carry_calculator_and_known_tools() {
+        let r = quick::answers("2+2");
+        assert_eq!(quick::split(&r[0]).map(|x| x.3), Some("copy:4"));
+        assert!(quick::answers("注册表")
+            .iter()
+            .any(|r| quick::split(r).is_some_and(|x| x.3 == "run:regedit")));
+        assert_eq!(quick::split(r"C:\a.txt"), None);
+    }
+
+    #[test]
+    fn applets_go_to_control() {
+        let c = |f: &str, a: &str| run::control_applet(f.into(), a.into());
+        assert_eq!(c("mmsys.cpl", ""), ("control.exe".into(), "mmsys.cpl".into()));
+        assert_eq!(c("Firewall.CPL", ""), ("control.exe".into(), "Firewall.CPL".into()));
+        assert_eq!(c("main.cpl", ",2"), ("control.exe".into(), "main.cpl ,2".into()));
+        assert_eq!(c(r"C:\x\a.cpl", ""), (r"C:\x\a.cpl".into(), "".into()));
+        assert_eq!(c("notepad", "a.cpl"), ("notepad".into(), "a.cpl".into()));
+        assert_eq!(c(".cpl", ""), (".cpl".into(), "".into()));
+    }
+
+    #[test]
+    fn splits_like_the_run_box() {
+        let none = |_: &str| false;
+        assert_eq!(run::split_cmd("notepad file.txt", none), ("notepad".into(), "file.txt".into()));
+        assert_eq!(run::split_cmd("  cmd  ", none), ("cmd".into(), "".into()));
+        assert_eq!(
+            run::split_cmd(r#""C:\Program Files\a b.exe" -x -y"#, none),
+            (r"C:\Program Files\a b.exe".into(), "-x -y".into())
+        );
+        assert_eq!(run::split_cmd("https://example.com/a b", none), ("https://example.com/a b".into(), "".into()));
+        assert_eq!(run::split_cmd("ms-settings:display", none), ("ms-settings:display".into(), "".into()));
+        assert_eq!(run::split_cmd("shell:startup", none), ("shell:startup".into(), "".into()));
+        assert_eq!(run::split_cmd(r"C:\tools\x.exe y", none), (r"C:\tools\x.exe".into(), "y".into()));
+        assert_eq!(
+            run::split_cmd(r"C:\Program Files", |p| p == r"C:\Program Files"),
+            (r"C:\Program Files".into(), "".into())
+        );
+    }
+
+    #[test]
+    fn expands_known_variables_only() {
+        let appdata = std::env::var("APPDATA").unwrap();
+        assert_eq!(run::expand("%APPDATA%\\Nock"), format!("{appdata}\\Nock"));
+        assert_eq!(run::expand("100% %NO_SUCH_VAR_Q% %"), "100% %NO_SUCH_VAR_Q% %");
+    }
+
+    #[test]
+    fn run_history_moves_to_top_without_duplicates() {
+        let mut h = vec!["cmd".to_string(), "notepad".to_string()];
+        run::remember_in(&mut h, " NOTEPAD ");
+        assert_eq!(h, ["NOTEPAD", "cmd"]);
+        for i in 0..60 {
+            run::remember_in(&mut h, &i.to_string());
+        }
+        assert_eq!(h.len(), 50);
+        assert_eq!(h[0], "59");
+    }
+
+    #[test]
+    fn only_file_results_can_be_dragged_out() {
+        let results = vec![
+            quick::row("= 4", "计算器  ·  ↵ 复制", "x", "copy:4"),
+            r"C:\Users\me\报告.pdf".into(),
+        ];
+        assert_eq!(draggable_result(false, &results, 0), None);
+        assert_eq!(draggable_result(false, &results, 1).as_deref(), Some(r"C:\Users\me\报告.pdf"));
+        assert_eq!(draggable_result(true, &results, 1), None, "Run rows are not files");
+        assert_eq!(draggable_result(false, &results, 9), None);
+    }
+
+    #[test]
+    fn forget_drops_history_entries_any_case() {
+        let mut h = vec!["文件管理".to_string(), "cmd".to_string(), "NOTEPAD".to_string()];
+        assert!(run::forget_in(&mut h, " 文件管理 "));
+        assert_eq!(h, ["cmd", "NOTEPAD"]);
+        assert!(run::forget_in(&mut h, "notepad"));
+        assert_eq!(h, ["cmd"]);
+        assert!(!run::forget_in(&mut h, "文件管理"));
+    }
+
+    #[test]
+    fn removed_app_name_can_be_forgotten_from_run_history() {
+        let app = store::AppEntry { name: "文件管理".into(), target: "TOTALCMD64.EXE".into(), args: String::new(), icon: String::new() };
+        let mut h = vec!["文件管理".to_string(), "cmd /k ver".to_string()];
+        // While pinned, the history line stands for the app; once forgotten it is gone.
+        assert_eq!(run::suggest("", &h, &[], &[app])[0], ("文件管理".into(), run::Src::App(0)));
+        assert!(run::forget_in(&mut h, "文件管理"));
+        let rows = run::suggest("", &h, &[], &[]);
+        assert!(!rows.iter().any(|r| r.0 == "文件管理"), "{rows:?}");
+    }
+
+    #[test]
+    fn suggests_text_history_then_folder() {
+        assert_eq!(run::suggest(r"c:\no such dir 9q\x", &[], &[], &[])[0].1, run::Src::Typed);
+        let suggest = |t: &str, h: &[String]| run::suggest(t, h, &[], &[]).into_iter().map(|r| r.0).collect::<Vec<_>>();
+        let h = vec!["regedit".to_string(), "cmd /k ver".to_string(), "control".to_string()];
+        assert_eq!(
+            suggest("", &h),
+            ["regedit", "cmd /k ver", "control", "cmd", "powershell", "taskmgr", "msconfig", "services.msc", "devmgmt.msc"]
+        );
+        assert_eq!(suggest("co", &h), ["co", "control", "compmgmt.msc"]);
+        assert_eq!(suggest("ed", &h)[..2], ["ed", "regedit"]);
+        assert_eq!(suggest("注册表编", &[]), ["注册表编", "regedit"]);
+        assert_eq!(suggest("注册表", &[]), ["注册表", "regedit"]);
+        assert_eq!(
+            run::suggest("chr", &[], &["chrome".into(), "charmap".into()], &[]),
+            [("chr".into(), run::Src::Typed), ("chrome".into(), run::Src::Program)]
+        );
+        assert_eq!(run::describe(" REGEDIT "), Some(2));
+        assert!(run::KNOWN.iter().all(|k| k.0 == k.0.to_lowercase()), "prefix matching compares against lowercase");
+        let base = std::env::temp_dir().join("nock-run-test-5e2a");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Beta")).unwrap();
+        std::fs::write(base.join("bravo.txt"), "").unwrap();
+        std::fs::write(base.join("alpha.txt"), "").unwrap();
+        let typed = format!("{}\\b", base.display());
+        assert_eq!(
+            suggest(&typed, &[]),
+            [typed.clone(), format!("{}\\Beta\\", base.display()), format!("{}\\bravo.txt", base.display())]
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn search_history_keeps_ten_recent_searches() {
+        let file = std::env::temp_dir().join(format!("nock-search-history-test-{}.txt", std::process::id()));
+        let mut history = SearchHistory::from_file(Some(file.clone()));
+        for i in 1..=12 {
+            history.remember(&format!("报告{i} *.pdf"));
+        }
+        history.remember(" 报告5 *.PDF ");
+        history.remember("  ");
+        let loaded = SearchHistory::from_file(Some(file.clone()));
+        assert_eq!(loaded.entries().len(), HISTORY_LIMIT);
+        assert_eq!(loaded.entries()[0], "报告5 *.PDF");
+        assert_eq!(loaded.entries()[1], "报告12 *.pdf");
+        assert!(!loaded.entries().iter().any(|entry| entry == "报告5 *.pdf" || entry == "报告2 *.pdf"));
+        history.remove(0);
+        history.remove(3);
+        let loaded = SearchHistory::from_file(Some(file.clone()));
+        let _ = std::fs::remove_file(file);
+        assert_eq!(loaded.entries(), history.entries());
+        assert_eq!(loaded.entries().len(), HISTORY_LIMIT - 2);
+        assert_eq!(loaded.entries()[0], "报告12 *.pdf");
+        let bom = std::env::temp_dir().join(format!("nock-search-history-bom-{}.txt", std::process::id()));
+        std::fs::write(&bom, "\u{feff}报告 *.pdf\n").unwrap();
+        assert_eq!(SearchHistory::from_file(Some(bom.clone())).entries(), ["报告 *.pdf"]);
+        let _ = std::fs::remove_file(bom);
+    }
+
+    #[test]
+    fn pipe_names_follow_the_drive_letter() {
+        assert_eq!(pipe::pipe_name('C'), "\\\\.\\pipe\\rs-search-C");
+        assert!(!pipe::drive_letters().is_empty(), "a system drive is always mounted");
+    }
+
+    #[test]
+    fn run_lists_and_resolves_pinned_apps() {
+        let app = |name: &str, target: &str| store::AppEntry { name: name.into(), target: target.into(), args: String::new(), icon: String::new() };
+        let apps = vec![
+            app("记事本", "notepad.exe"),
+            app("浏览器", "https://www.google.com"),
+            app("设置", "ms-settings:"),
+        ];
+        let rows = |t: &str, h: &[String]| run::suggest(t, h, &[], &apps);
+        // Empty text: the recent history first, then every pinned app, then common commands.
+        let h = vec!["cmd /k ver".to_string(), "记事本".to_string()];
+        let empty = rows("", &h);
+        assert_eq!(empty[0], ("cmd /k ver".into(), run::Src::History));
+        assert_eq!(empty[1], ("记事本".into(), run::Src::App(0)));
+        assert!(empty.contains(&("浏览器".into(), run::Src::App(1))), "{empty:?}");
+        assert!(empty.contains(&("cmd".into(), run::Src::Known(0))), "{empty:?}");
+        // Typing an app's name selects the app itself, so Enter launches it like the Apps tab.
+        assert_eq!(rows("记事本", &[])[0], ("记事本".into(), run::Src::App(0)));
+        assert_eq!(rows("浏览器", &[])[0], ("浏览器".into(), run::Src::App(1)));
+        // Name prefixes and targets both match; a name prefix puts the app above the literal text.
+        let prefix = rows("记事", &[]);
+        assert_eq!(prefix[0], ("记事本".into(), run::Src::App(0)));
+        assert!(prefix.contains(&("记事".into(), run::Src::Typed)), "{prefix:?}");
+        assert!(rows("notepad", &[]).contains(&("记事本".into(), run::Src::App(0))));
+        assert!(rows("google", &[]).contains(&("浏览器".into(), run::Src::App(1))));
+        // A target match ranks above generic commands that share the prefix.
+        assert_eq!(rows("ms-settings", &[])[1], ("设置".into(), run::Src::App(2)));
+        // A history line that names an app still runs the app.
+        let h = vec!["浏览器".to_string()];
+        assert!(rows("浏览", &h).contains(&("浏览器".into(), run::Src::App(1))));
+    }
+
+    #[test]
+    fn run_keeps_common_commands_below_many_pinned_apps() {
+        let apps: Vec<_> = (0..12)
+            .map(|i| store::AppEntry {
+                name: format!("应用{i}"),
+                target: format!("app{i}.exe"),
+                args: String::new(),
+                icon: String::new(),
+            })
+            .collect();
+        let rows = run::suggest("", &[], &[], &apps);
+        assert!(rows[..12].iter().all(|(_, s)| matches!(s, run::Src::App(_))), "{rows:?}");
+        assert!(rows.contains(&("cmd".into(), run::Src::Known(0))), "{rows:?}");
+        assert!(rows.contains(&("control".into(), run::Src::Known(4))), "{rows:?}");
+    }
+
+    #[test]
+    fn search_prefill_is_cleared_until_a_new_search() {
+        let file = std::env::temp_dir().join(format!("nock-search-prefill-test-{}.txt", std::process::id()));
+        let mut history = SearchHistory::from_file(Some(file.clone()));
+        assert!(history.prefill);
+        history.remember("alpha");
+        history.set_prefill(false);
+        let loaded = SearchHistory::from_file(Some(file.clone()));
+        assert!(!loaded.prefill);
+        assert_eq!(loaded.entries(), ["alpha"]);
+        let mut loaded = loaded;
+        loaded.remember("beta");
+        assert!(loaded.prefill);
+        let loaded = SearchHistory::from_file(Some(file.clone()));
+        assert!(loaded.prefill);
+        assert_eq!(loaded.entries(), ["beta", "alpha"]);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn result_and_run_row_labels() {
+        assert_eq!(
+            labels(r"C:\Users\me\报告.pdf"),
+            ("报告.pdf".into(), r"C:\Users\me".into())
+        );
+        assert_eq!(
+            labels(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Chrome.lnk"),
+            ("Chrome".into(), "应用".into())
+        );
+        let quick_row = quick::row("= 4", "计算器  ·  ↵ 复制", "\u{E8EF}", "copy:4");
+        assert_eq!(labels(&quick_row), ("= 4".into(), "计算器  ·  ↵ 复制".into()));
+        let app = store::AppEntry { name: "记事本".into(), target: "notepad.exe".into(), args: String::new(), icon: String::new() };
+        assert_eq!(run_labels("记事本", Some(run::Src::App(0)), &[app.clone()]), ("记事本".into(), "应用  ·  notepad.exe".into()));
+        assert_eq!(run_labels("记事本", Some(run::Src::App(1)), &[app]), ("记事本".into(), "应用".into()));
+        assert_eq!(run_labels("cmd", Some(run::Src::Known(0)), &[]), ("cmd".into(), "命令提示符".into()));
+        assert_eq!(run_labels("C:\\Users\\", Some(run::Src::Folder), &[]), ("Users\\".into(), "C:".into()));
+        assert_eq!(run_labels("notepad", Some(run::Src::Program), &[]), ("notepad".into(), "程序".into()));
+        assert_eq!(run_labels("cmd", None, &[]), ("cmd".into(), "最近  ·  命令提示符".into()));
+    }
+}

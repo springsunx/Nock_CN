@@ -158,6 +158,20 @@ fn main() -> Result<()> {
             Some(hinst),
             None,
         )?;
+        let launcher_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            class,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )?;
         if let Some(a) = app() {
             a.buddy = buddy::Buddy::new(buddy_hwnd, a.scale);
             a.stage = scene::Stage::new(stage_hwnd, a.scale);
@@ -170,6 +184,7 @@ fn main() -> Result<()> {
             let mon_w = a.mon.right - a.mon.left;
             a.bar = bar::Bar::new(bar_hwnd, mon_w, a.scale);
             a.pop = pop::Pop::new(pop_hwnd, a.scale);
+            a.launcher = Some(launcher::Launcher::new(launcher_hwnd));
         }
 
         let _ = AddClipboardFormatListener(hwnd);
@@ -294,6 +309,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     a.ime.on_message(hwnd, msg, wp, lp);
+    if a.is_launcher(hwnd) {
+        return a.launcher_msg(hwnd, msg, wp, lp);
+    }
     if a.is_bar(hwnd) {
         return a.bar_msg(hwnd, msg, wp, lp);
     }
@@ -552,6 +570,8 @@ mod tests {
             ("preview input", app::WM_VIEW_INPUT),
             ("preview key", app::WM_SHELL_KEY),
             ("preview selection", app::WM_SHELL_READY),
+            ("launcher results", launcher::WM_RESULTS),
+            ("launcher icons", launcher::WM_ICONS),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {

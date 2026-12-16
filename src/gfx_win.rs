@@ -40,6 +40,7 @@ pub type Bitmap = ID2D1Bitmap;
 pub struct Fonts {
     pub title: IDWriteTextFormat,
     pub body: IDWriteTextFormat,
+    pub input: IDWriteTextFormat,
     pub small: IDWriteTextFormat,
     pub menu: IDWriteTextFormat,
     pub tiny: IDWriteTextFormat,
@@ -796,6 +797,7 @@ fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
         Ok(Fonts {
             title: text(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0)?,
             body: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
+            input: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 20.0)?,
             small: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
             menu: text(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0)?,
             tiny: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,

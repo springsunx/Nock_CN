@@ -271,6 +271,9 @@ impl App {
         self.shelf_changed();
     }
     pub(crate) fn context_menu(&mut self, x: i32, y: i32) -> bool {
+        if self.launcher_open() {
+            self.close_launcher();
+        }
         if !self.expanded || self.modal_open {
             return false;
         }

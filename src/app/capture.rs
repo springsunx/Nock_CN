@@ -1063,6 +1063,7 @@ impl App {
         if self.modal_open || self.capturing() || self.pictures.pending.is_some() {
             return;
         }
+        self.close_launcher_now();
         self.close_pop();
         self.cancel_panel_tip();
         self.close_preview();

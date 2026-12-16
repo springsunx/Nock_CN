@@ -18,10 +18,11 @@ pub enum Command {
     Region,
     Screen,
     Options,
+    Launcher,
     Tab(Page),
 }
 
-pub const COMMON: [Command; 6] = [Command::Panel, Command::Notch, Command::Capture, Command::Options, Command::Region, Command::Screen];
+pub const COMMON: [Command; 7] = [Command::Panel, Command::Notch, Command::Capture, Command::Options, Command::Region, Command::Screen, Command::Launcher];
 impl Command {
     fn setting(self) -> String {
         match self {
@@ -31,6 +32,7 @@ impl Command {
             Self::Region => "shortcut_region".into(),
             Self::Screen => "shortcut_screen".into(),
             Self::Options => "shortcut_options".into(),
+            Self::Launcher => "shortcut_launcher".into(),
             Self::Tab(page) => format!("shortcut_tab_{}", page as u8),
         }
     }
@@ -42,6 +44,7 @@ impl Command {
             Self::Region => "区域截图",
             Self::Screen => "全屏截图",
             Self::Options => "打开选项",
+            Self::Launcher => "打开搜索启动器",
             Self::Tab(page) => ui::tab_label(page),
         }
     }
@@ -50,6 +53,7 @@ impl Command {
             Self::Panel => "Ctrl+Alt+N",
             Self::Notch => "Ctrl+Alt+H",
             Self::Capture => "Ctrl+Alt+T",
+            Self::Launcher => "Alt+Space",
             _ => return None,
         })
     }
@@ -61,6 +65,7 @@ impl Command {
             Self::Region => app.capture_screen(false),
             Self::Screen => app.capture_screen(true),
             Self::Options => options::request_open(app.hwnd),
+            Self::Launcher => app.toggle_launcher(false),
             Self::Tab(page) => app.open_shortcut_tab(page),
         }
     }
@@ -177,6 +182,7 @@ mod tests {
         assert_eq!(keys.get(Command::Panel).label(), "Ctrl+Alt+N");
         assert_eq!(keys.get(Command::Notch).label(), "Ctrl+Alt+H");
         assert_eq!(keys.get(Command::Capture).label(), "Ctrl+Alt+T");
+        assert_eq!(keys.get(Command::Launcher).label(), "Alt+Space");
         for (label, flags) in [("Ctrl+N", MOD_CONTROL), ("Alt+N", MOD_ALT), ("Win+Shift+N", MOD_WIN | MOD_SHIFT)] {
             let (mods, vk) = Hotkey::parse(label).unwrap().global_key().unwrap();
             assert_eq!(mods, flags | MOD_NOREPEAT);

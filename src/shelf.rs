@@ -453,9 +453,24 @@ pub fn pick_files(hwnd: HWND) -> Vec<String> {
 
 /// Drag selected shelf files into another program. Blocks until drop or cancel.
 pub fn drag_out(hwnd: HWND, paths: &[String]) {
+    let _ = drag_out_effect(hwnd, paths);
+}
+
+/// Like `drag_out`, but returns the effect the target accepted (None = cancelled).
+pub fn drag_out_effect(hwnd: HWND, paths: &[String]) -> Option<DROPEFFECT> {
+    if paths.is_empty() {
+        return None;
+    }
     unsafe {
-        let Ok(data) = file_data(paths) else { return };
-        let _ = SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        let data = file_data(paths).ok()?;
+        let effect = SHDoDragDrop(
+            Some(hwnd),
+            &data,
+            None::<&IDropSource>,
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+        )
+        .ok()?;
+        (effect.0 != DROPEFFECT_NONE.0).then_some(effect)
     }
 }
 

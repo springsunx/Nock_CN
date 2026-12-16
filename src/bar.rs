@@ -427,6 +427,9 @@ impl App {
             WM_LBUTTONUP => {
                 let s = self.scale;
                 let (px, py) = (lo as f32 / s, hi as f32 / s);
+                if self.launcher_open() {
+                    self.close_launcher();
+                }
                 if self.buddy_click(px, py) {
                     return LRESULT(0);
                 }
