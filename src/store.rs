@@ -127,7 +127,7 @@ pub struct Config {
     #[cfg(windows)]
     pub hold_preview: bool,
     #[cfg(windows)]
-    pub fullscreen_images: bool,
+    pub preview_fullscreen: bool,
     #[cfg(windows)]
     pub shelf_double_click: bool,
     #[cfg(windows)]
@@ -264,7 +264,7 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         hold_preview: true,
         #[cfg(windows)]
-        fullscreen_images: true,
+        preview_fullscreen: true,
         #[cfg(windows)]
         shelf_double_click: false,
         #[cfg(windows)]
@@ -325,7 +325,7 @@ pub fn load_config() -> Config {
                 #[cfg(windows)]
                 "hold_preview" => cfg.hold_preview = on,
                 #[cfg(windows)]
-                "fullscreen_images" => cfg.fullscreen_images = on,
+                "preview_fullscreen" | "fullscreen_images" => cfg.preview_fullscreen = on,
                 #[cfg(windows)]
                 "shelf_double_click" => cfg.shelf_double_click = on,
                 #[cfg(windows)]
@@ -487,8 +487,8 @@ pub fn save_config(c: &Config) {
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\nmedia_pause_seconds={}\n",
         b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order, c.media_pause_seconds);
     #[cfg(windows)]
-    let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\nfullscreen_images={}\n",
-        b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.fullscreen_images));
+    let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\npreview_fullscreen={}\n",
+        b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen));
     #[cfg(windows)]
     let text = text + &format!("countdown_sound={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
     let _ = fs::write(data_dir().join("config.ini"), text);

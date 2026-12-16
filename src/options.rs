@@ -49,7 +49,7 @@ const CATEGORIES: [(Category, &str, char); 8] = [
 enum Switch {
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
     FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound, CountdownSound,
-    PanelPreview, ShellPreview, HoldPreview, FullscreenImages,
+    PanelPreview, ShellPreview, HoldPreview, PreviewFullscreen,
     AutoBreak, Peek, Scenes, Autostart, StartMenu,
 }
 
@@ -59,7 +59,7 @@ impl Switch {
             Self::PanelPreview => config.panel_preview,
             Self::ShellPreview => config.shell_preview,
             Self::HoldPreview => config.hold_preview,
-            Self::FullscreenImages => config.fullscreen_images,
+            Self::PreviewFullscreen => config.preview_fullscreen,
             Self::AutoHide => config.auto_hide,
             Self::Fullscreen => config.fs_hide,
             Self::Covered => config.smart_hide,
@@ -88,7 +88,7 @@ impl Switch {
             Self::PanelPreview => { app.cfg.panel_preview = !app.cfg.panel_preview; store::save_config(&app.cfg); },
             Self::ShellPreview => { app.cfg.shell_preview = !app.cfg.shell_preview; app.sync_preview_hook(); store::save_config(&app.cfg); },
             Self::HoldPreview => { app.cfg.hold_preview = !app.cfg.hold_preview; store::save_config(&app.cfg); },
-            Self::FullscreenImages => { app.cfg.fullscreen_images = !app.cfg.fullscreen_images; store::save_config(&app.cfg); },
+            Self::PreviewFullscreen => { app.cfg.preview_fullscreen = !app.cfg.preview_fullscreen; store::save_config(&app.cfg); },
             Self::AutoHide => app.toggle_auto_hide(),
             Self::Fullscreen => app.toggle_fs_hide(),
             Self::Covered => app.toggle_smart_hide(),
@@ -262,9 +262,7 @@ impl Category {
                     detail("暂存区与剪贴板", "选中文件或将鼠标移到图片记录上，按空格预览", Switch::PanelPreview),
                     detail("桌面与资源管理器", "仅在文件列表中生效。使用其他预览工具时可关闭", Switch::ShellPreview),
                     detail("长按空格松开后关闭", "短按保留预览，长按 0.75 秒后松开即关闭", Switch::HoldPreview),
-                ] },
-                Group { title: "图片", rows: &[
-                    detail("默认全屏预览", "按 F11 切换全屏，双击切换原始大小与适应窗口", Switch::FullscreenImages),
+                    detail("默认全屏预览", "适用于所有文件类型，按 F11 切换全屏", Switch::PreviewFullscreen),
                 ] },
             ] },
             Self::Focus => const { &[
@@ -975,7 +973,7 @@ mod tests {
         assert!(!app.options.as_ref().unwrap().hits.iter().any(|hit| hit.action == Action::Tab(Page::Media)));
 
         click(&mut app, Action::Category(Category::Preview));
-        for switch in [Switch::PanelPreview, Switch::ShellPreview, Switch::HoldPreview, Switch::FullscreenImages] {
+        for switch in [Switch::PanelPreview, Switch::ShellPreview, Switch::HoldPreview, Switch::PreviewFullscreen] {
             click(&mut app, Action::Toggle(switch));
             assert!(!switch.value(&store::load_config(), false));
             click(&mut app, Action::Toggle(switch));

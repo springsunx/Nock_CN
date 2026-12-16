@@ -107,10 +107,7 @@ impl App {
         }
     }
     fn prefer_full(&self) -> bool {
-        self.preview
-            .as_ref()
-            .filter(|v| v.has_image())
-            .map_or(self.cfg.fullscreen_images, |v| v.full)
+        self.preview.as_ref().map_or(self.cfg.preview_fullscreen, |v| v.full)
     }
     fn show_shelf_file(&mut self, index: usize) {
         let Some(path) = self.shelf_entries().get(index) else {

@@ -51,6 +51,25 @@ pub struct Fonts {
 
 // ----------------------------------------------------------------------- Gfx
 
+/// A decoded preview image kept as an in-memory WIC bitmap so the viewer can
+/// re-scale it with a high-quality filter whenever the zoom or window changes.
+pub struct ImageSource {
+    bitmap: IWICBitmap,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn preview_bitmap_props() -> D2D1_BITMAP_PROPERTIES {
+    D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    }
+}
+
 pub struct Gfx {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
@@ -501,6 +520,47 @@ impl Gfx {
         unsafe { self.rt.PopAxisAlignedClip(); }
     }
 
+    /// Clip drawing to a rounded rectangle while `draw` runs. Falls back to a
+    /// plain rectangle if the mask or layer cannot be created.
+    pub fn clipped_rrect(&self, rect: Rect, rad: f32, draw: impl FnOnce()) {
+        if rad <= 0.0 {
+            self.clipped(rect, draw);
+            return;
+        }
+        unsafe {
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: rect.d2d(),
+                radiusX: rad,
+                radiusY: rad,
+            };
+            let Ok(geom) = self.d2d.CreateRoundedRectangleGeometry(&rounded) else {
+                self.clipped(rect, draw);
+                return;
+            };
+            let Ok(mask) = geom.cast::<ID2D1Geometry>() else {
+                self.clipped(rect, draw);
+                return;
+            };
+            let Ok(layer) = self.rt.CreateLayer(None) else {
+                self.clipped(rect, draw);
+                return;
+            };
+            let mut params = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect.d2d(),
+                geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS(0),
+            };
+            self.rt.PushLayer(&params, &layer);
+            draw();
+            self.rt.PopLayer();
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+        }
+    }
+
     /// Run `f` with everything it draws scaled by (sx, sy) about (cx, cy).
     pub fn scaled(&self, cx: f32, cy: f32, sx: f32, sy: f32, f: impl FnOnce()) {
         self.with_transform(
@@ -542,12 +602,84 @@ impl Gfx {
             if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
                 return Err(Error::from(E_INVALIDARG));
             }
-            let scale=(edge as f64 / w.max(h) as f64).min(1.);
+            const MAX_PIXELS: f64 = 24_000_000.0;
+            let scale = (edge as f64 / w.max(h) as f64)
+                .min((MAX_PIXELS / (w as f64 * h as f64)).sqrt())
+                .min(1.);
             let scaler=self.wic.CreateBitmapScaler()?;
             scaler.Initialize(&frame, ((w as f64*scale) as u32).max(1), ((h as f64*scale) as u32).max(1), WICBitmapInterpolationModeFant)?;
             let conv=self.wic.CreateFormatConverter()?;
             conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-            Ok((self.rt.CreateBitmapFromWicBitmap(&conv,None)?, w, h))
+            // Pin the bitmap DPI to 96 so its DIP size matches its pixel size,
+            // whatever DPI metadata the source file carried.
+            Ok((self.rt.CreateBitmapFromWicBitmap(&conv, Some(&preview_bitmap_props()))?, w, h))
+        }
+    }
+
+    fn scaler(&self, source: &IWICBitmapSource, w: u32, h: u32) -> Result<IWICBitmapScaler> {
+        unsafe {
+            let mut last = Error::from(E_FAIL);
+            for mode in [
+                WICBitmapInterpolationModeHighQualityCubic,
+                WICBitmapInterpolationModeFant,
+                WICBitmapInterpolationModeCubic,
+                WICBitmapInterpolationModeLinear,
+            ] {
+                let scaler = self.wic.CreateBitmapScaler()?;
+                match scaler.Initialize(source, w, h, mode) {
+                    Ok(()) => return Ok(scaler),
+                    Err(e) => last = e,
+                }
+            }
+            Err(last)
+        }
+    }
+
+    /// Decode `bytes` once into a cached 32bpp WIC bitmap. Oversized sources are
+    /// reduced to `edge` / 24 megapixels with a high-quality filter.
+    pub fn image_source(&self, bytes: &[u8], edge: u32) -> Result<ImageSource> {
+        unsafe {
+            let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_FAIL))?;
+            let decoder = self.wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+            let frame = decoder.GetFrame(0)?;
+            let (mut w, mut h) = (0u32, 0u32);
+            frame.GetSize(&mut w, &mut h)?;
+            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
+                return Err(Error::from(E_INVALIDARG));
+            }
+            const MAX_PIXELS: f64 = 24_000_000.0;
+            let scale = (edge as f64 / w.max(h) as f64)
+                .min((MAX_PIXELS / (w as f64 * h as f64)).sqrt())
+                .min(1.);
+            let tw = ((w as f64 * scale) as u32).max(1);
+            let th = ((h as f64 * scale) as u32).max(1);
+            let frame: IWICBitmapSource = frame.cast()?;
+            let conv = self.wic.CreateFormatConverter()?;
+            if (tw, th) == (w, h) {
+                conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            } else {
+                let scaler = self.scaler(&frame, tw, th)?;
+                conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            }
+            let bitmap = self.wic.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad)?;
+            Ok(ImageSource { bitmap, width: tw, height: th })
+        }
+    }
+
+    /// Scale the cached source to an exact `w` x `h` pixel bitmap with the best
+    /// available filter. The result is 96-DPI, so drawing it into a rect of
+    /// `w/dpi` x `h/dpi` logical units maps 1:1 onto screen pixels.
+    pub fn image_bitmap(&self, source: &ImageSource, w: u32, h: u32) -> Result<ID2D1Bitmap> {
+        unsafe {
+            let src: IWICBitmapSource = source.bitmap.cast()?;
+            let props = preview_bitmap_props();
+            if (w, h) == (source.width, source.height) {
+                return self.rt.CreateBitmapFromWicBitmap(&src, Some(&props));
+            }
+            let scaler = self.scaler(&src, w, h)?;
+            let conv = self.wic.CreateFormatConverter()?;
+            conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            self.rt.CreateBitmapFromWicBitmap(&conv, Some(&props))
         }
     }
 
