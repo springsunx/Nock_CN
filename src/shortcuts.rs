@@ -15,17 +15,21 @@ pub enum Command {
     Panel,
     Notch,
     Capture,
+    Region,
+    Screen,
     Options,
     Tab(Page),
 }
 
-pub const COMMON: [Command; 4] = [Command::Panel, Command::Notch, Command::Capture, Command::Options];
+pub const COMMON: [Command; 6] = [Command::Panel, Command::Notch, Command::Capture, Command::Options, Command::Region, Command::Screen];
 impl Command {
     fn setting(self) -> String {
         match self {
             Self::Panel => "shortcut_panel".into(),
             Self::Notch => "shortcut_notch".into(),
             Self::Capture => "shortcut_todo".into(),
+            Self::Region => "shortcut_region".into(),
+            Self::Screen => "shortcut_screen".into(),
             Self::Options => "shortcut_options".into(),
             Self::Tab(page) => format!("shortcut_tab_{}", page as u8),
         }
@@ -35,6 +39,8 @@ impl Command {
             Self::Panel => "展开或收起面板",
             Self::Notch => "显示或隐藏刘海",
             Self::Capture => "快速添加待办",
+            Self::Region => "区域截图",
+            Self::Screen => "全屏截图",
             Self::Options => "打开选项",
             Self::Tab(page) => ui::tab_label(page),
         }
@@ -52,6 +58,8 @@ impl Command {
             Self::Panel => app.toggle_pinned_open(),
             Self::Notch => app.toggle_tucked(),
             Self::Capture => app.quick_capture(),
+            Self::Region => app.capture_screen(false),
+            Self::Screen => app.capture_screen(true),
             Self::Options => options::request_open(app.hwnd),
             Self::Tab(page) => app.open_shortcut_tab(page),
         }

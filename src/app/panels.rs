@@ -1,126 +1,10 @@
 use super::*;
 use crate::{extras, forms};
-use std::io::Read;
 use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, SHObjectProperties, SHQueryRecycleBinW, SHOP_FILEPATH, SHQUERYRBINFO,
 };
 
-pub struct Preview {
-    pub title: String,
-    pub info: String,
-    image: Option<ImageWindow>,
-    pub lines: Vec<String>,
-    pub line: usize,
-}
-
-// Only keep the layered window during a preview. UpdateLayeredWindow retains
-// its surface, so the decoder and full-monitor drawing buffer can drop immediately.
-struct ImageWindow(HWND);
-
-impl Drop for ImageWindow {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.0);
-        }
-    }
-}
-
-unsafe extern "system" fn image_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONUP | WM_RBUTTONUP | WM_CLOSE => {
-            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-                let _ = PostMessageW(Some(owner), WM_PREVIEW_CLOSE, WPARAM(hwnd.0 as usize), LPARAM(0));
-            }
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
-}
-
-fn image_rect(w: f32, h: f32, iw: f32, ih: f32) -> Rect {
-    let scale = (w / iw).min(h / ih);
-    let (width, height) = (iw * scale, ih * scale);
-    Rect::new((w - width) / 2., (h - height) / 2., width, height)
-}
-
-impl ImageWindow {
-    fn open(owner: HWND, monitor: RECT, path: &str) -> Option<Self> {
-        let (w, h) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
-        if w <= 0 || h <= 0 {
-            return None;
-        }
-        let bytes = read_image_bytes(path)?;
-        let gfx = Gfx::new(w, h, 1.).ok()?;
-        let image = gfx.thumbnail(&bytes, w.max(h) as u32).ok()?;
-        let size = unsafe { image.GetSize() };
-        if size.width <= 0. || size.height <= 0. {
-            return None;
-        }
-        let dest = image_rect(w as f32, h as f32, size.width, size.height);
-        gfx.begin(w, h).ok()?;
-        gfx.fill_rrect(Rect::new(0., 0., w as f32, h as f32), 0., Color(0.045, 0.045, 0.045, 1.));
-        gfx.draw_bitmap(&image, dest, 0., 1.);
-        gfx.end().ok()?;
-        unsafe {
-            let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?.into();
-            let class = w!("NockShelfImage");
-            let wc = WNDCLASSW {
-                hInstance: instance,
-                lpszClassName: class,
-                lpfnWndProc: Some(image_proc),
-                hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
-                ..Default::default()
-            };
-            if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-                return None;
-            }
-            let window = Self(
-                CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                    class,
-                    w!(""),
-                    WS_POPUP,
-                    monitor.left,
-                    monitor.top,
-                    w,
-                    h,
-                    Some(owner),
-                    None,
-                    Some(instance),
-                    None,
-                )
-                .ok()?,
-            );
-            gfx.present(window.0, monitor.left, monitor.top, w, h).ok()?;
-            // Keep the owner focused to receive the matching key-up.
-            if !owner.is_invalid() && IsWindowVisible(owner).as_bool() {
-                let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
-            }
-            Some(window)
-        }
-    }
-}
-
-fn read_image_bytes(path: &str) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
-    let limit = 16 * 1024 * 1024;
-    std::fs::File::open(path).ok()?.take(limit + 1).read_to_end(&mut data).ok()?;
-    (data.len() <= limit as usize).then_some(data)
-}
-
 impl App {
-    pub(crate) fn fullscreen_preview(&self) -> bool {
-        self.preview.as_ref().is_some_and(|p| p.image.is_some())
-    }
-
-    pub(crate) fn dismiss_image(&mut self, hwnd: HWND) {
-        if self.preview.as_ref().and_then(|p| p.image.as_ref()).is_some_and(|image| image.0 == hwnd) {
-            self.close_preview();
-            self.render();
-        }
-    }
-
     pub fn grid_items(&self) -> impl Iterator<Item = (usize, &AppEntry)> {
         let matches = crate::shelf::name_matcher(&self.grid_filter);
         self.apps.iter().enumerate().filter(move |(_, e)| self.grid_filter.is_empty() || matches(&e.name))
@@ -139,7 +23,7 @@ impl App {
             }
             return result;
         }
-        self.gfx.thumbnail(&read_image_bytes(path)?, 64).ok()
+        self.gfx.thumbnail(&viewer::read_image_bytes(path)?, 64).ok()
     }
     pub(super) fn edit_launcher(&mut self, index: Option<usize>) {
         if self.entry_search {
@@ -386,63 +270,11 @@ impl App {
         self.clear_shelf_selection();
         self.shelf_changed();
     }
-    pub(super) fn preview_item(&mut self, i: usize) {
-        let Some(p) = self.shelf_entries().get(i) else { return };
-        let path = Path::new(p);
-        let title = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let meta = path.metadata().ok();
-        let info = match &meta {
-            None => "路径失效或暂时不可访问".into(),
-            Some(m) if m.is_dir() => "文件夹".into(),
-            Some(m) => format!("{} 字节", m.len()),
-        };
-        let ext = extras::extension(p);
-        let mut image = None;
-        let mut lines = vec![p.clone(), "右键选择「文件信息」查看详细属性".into()];
-        if meta.is_some_and(|m| m.is_file()) {
-            if ["jpg", "jpeg", "png", "bmp", "gif", "ico", "webp", "tiff"].contains(&ext.as_str()) {
-                image = ImageWindow::open(self.hwnd, self.mon, p);
-                if image.is_none() {
-                    lines.push("无法预览此图片（最大 16 MB）".into());
-                }
-            } else if [
-                "txt", "md", "log", "json", "ini", "xml", "csv", "html", "rs", "py", "js", "css", "toml", "yaml",
-                "yml", "ts", "sql", "srt",
-            ]
-            .contains(&ext.as_str())
-            {
-                let mut buf = vec![];
-                if std::fs::File::open(p).and_then(|f| f.take(65536).read_to_end(&mut buf)).is_ok() {
-                    lines.clear();
-                    let content = String::from_utf8_lossy(&buf);
-                    for line in content.trim_start_matches('\u{feff}').lines() {
-                        let mut chunk = String::new();
-                        let mut width = 0;
-                        for c in line.chars() {
-                            width += if c.is_ascii() { 1 } else { 2 };
-                            if width > 72 {
-                                lines.push(std::mem::take(&mut chunk));
-                                width = 2;
-                            }
-                            chunk.push(c);
-                        }
-                        lines.push(chunk);
-                    }
-                    if buf.len() == 65536 {
-                        lines.push("仅显示前 64 KB".into());
-                    }
-                }
-            }
-        }
-        self.cancel_panel_tip();
-        self.preview = Some(Preview { title, info, image, lines, line: 0 });
-        self.render();
-    }
     pub(crate) fn context_menu(&mut self, x: i32, y: i32) -> bool {
         if !self.expanded || self.modal_open {
             return false;
         }
-        if self.preview_hold.is_some() {
+        if self.preview.is_some() {
             self.close_preview();
             self.render();
             return true;
@@ -501,56 +333,5 @@ impl App {
         }
         self.render();
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    #[ignore = "Uses a hidden Windows owner to verify the image overlay and native mouse messages"]
-    fn preview_window_dismisses_with_right_button() {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-        unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
-            let owner = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("Static"),
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                10,
-                10,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let bounds = RECT { left: 0, top: 0, right: 960, bottom: 540 };
-            let window = ImageWindow::open(owner, bounds, "assets/icon256.png").unwrap();
-            let hwnd = window.0;
-            let mut actual = RECT::default();
-            GetWindowRect(hwnd, &mut actual).unwrap();
-            assert_eq!(actual, bounds);
-            assert!(!IsWindowVisible(hwnd).as_bool());
-            assert_eq!(GetWindow(hwnd, GW_OWNER).unwrap(), owner);
-            SendMessageW(hwnd, WM_RBUTTONUP, None, None);
-            let mut msg = MSG::default();
-            assert!(PeekMessageW(&mut msg, Some(owner), WM_PREVIEW_CLOSE, WM_PREVIEW_CLOSE, PM_REMOVE).as_bool());
-            assert_eq!(msg.wParam.0, hwnd.0 as usize);
-            drop(window);
-            assert!(!IsWindow(Some(hwnd)).as_bool());
-            DestroyWindow(owner).unwrap();
-        }
-    }
-
-    #[test]
-    fn fullscreen_fit_preserves_aspect_and_centers() {
-        let portrait = image_rect(1920., 1080., 1000., 2000.);
-        assert_eq!((portrait.x, portrait.y, portrait.w, portrait.h), (690., 0., 540., 1080.));
-        let wide = image_rect(1080., 1920., 800., 400.);
-        assert_eq!((wide.x, wide.y, wide.w, wide.h), (0., 690., 1080., 540.));
     }
 }

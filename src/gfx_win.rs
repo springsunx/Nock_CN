@@ -490,6 +490,10 @@ impl Gfx {
 
     /// Downscale before creating a bitmap for a local icon or file preview.
     pub fn thumbnail(&self, bytes: &[u8], edge: u32) -> Result<ID2D1Bitmap> {
+        self.preview_bitmap(bytes, edge).map(|(bitmap, _, _)| bitmap)
+    }
+
+    pub fn preview_bitmap(&self, bytes: &[u8], edge: u32) -> Result<(ID2D1Bitmap, u32, u32)> {
         unsafe {
             let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_FAIL))?;
             let decoder = self.wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
@@ -504,7 +508,7 @@ impl Gfx {
             scaler.Initialize(&frame, ((w as f64*scale) as u32).max(1), ((h as f64*scale) as u32).max(1), WICBitmapInterpolationModeFant)?;
             let conv=self.wic.CreateFormatConverter()?;
             conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-            self.rt.CreateBitmapFromWicBitmap(&conv,None)
+            Ok((self.rt.CreateBitmapFromWicBitmap(&conv,None)?, w, h))
         }
     }
 

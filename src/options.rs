@@ -32,13 +32,14 @@ const TEXT: Color = Color::rgb(242, 240, 235);
 const MUTED: Color = Color::rgb(185, 181, 170);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Category { Display, Tabs, Clock, Keys, Focus, Buddy, System }
+enum Category { Display, Tabs, Clock, Keys, Preview, Focus, Buddy, System }
 
-const CATEGORIES: [(Category, &str, char); 7] = [
+const CATEGORIES: [(Category, &str, char); 8] = [
     (Category::Display, "显示", '\u{E7F4}'),
     (Category::Tabs, "标签页", '\u{E8A9}'),
     (Category::Clock, "顶部栏与时钟", '\u{E916}'),
     (Category::Keys, "快捷键", '\u{E765}'),
+    (Category::Preview, "文件预览", '\u{E7B3}'),
     (Category::Focus, "提醒与专注", '\u{EA8F}'),
     (Category::Buddy, "桌面伙伴", '\u{E716}'),
     (Category::System, "应用与系统", '\u{E713}'),
@@ -48,12 +49,17 @@ const CATEGORIES: [(Category, &str, char); 7] = [
 enum Switch {
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
     FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound, CountdownSound,
+    PanelPreview, ShellPreview, HoldPreview, FullscreenImages,
     AutoBreak, Peek, Scenes, Autostart, StartMenu,
 }
 
 impl Switch {
     fn value(self, config: &store::Config, autostart: bool) -> bool {
         match self {
+            Self::PanelPreview => config.panel_preview,
+            Self::ShellPreview => config.shell_preview,
+            Self::HoldPreview => config.hold_preview,
+            Self::FullscreenImages => config.fullscreen_images,
             Self::AutoHide => config.auto_hide,
             Self::Fullscreen => config.fs_hide,
             Self::Covered => config.smart_hide,
@@ -79,6 +85,10 @@ impl Switch {
 
     fn toggle(self, app: &mut App) {
         match self {
+            Self::PanelPreview => { app.cfg.panel_preview = !app.cfg.panel_preview; store::save_config(&app.cfg); },
+            Self::ShellPreview => { app.cfg.shell_preview = !app.cfg.shell_preview; app.sync_preview_hook(); store::save_config(&app.cfg); },
+            Self::HoldPreview => { app.cfg.hold_preview = !app.cfg.hold_preview; store::save_config(&app.cfg); },
+            Self::FullscreenImages => { app.cfg.fullscreen_images = !app.cfg.fullscreen_images; store::save_config(&app.cfg); },
             Self::AutoHide => app.toggle_auto_hide(),
             Self::Fullscreen => app.toggle_fs_hide(),
             Self::Covered => app.toggle_smart_hide(),
@@ -239,6 +249,16 @@ impl Category {
                     toggle("滚动切换时间、日期和任务", Switch::IdleCycle),
                     detail("显示状态点", "麦克风、电池、专注状态", Switch::StateDot),
                 ]},
+            ] },
+            Self::Preview => const { &[
+                Group { title: "空格预览", rows: &[
+                    detail("暂存区与剪贴板", "选中文件或将鼠标移到图片记录上，按空格预览", Switch::PanelPreview),
+                    detail("桌面与资源管理器", "仅在文件列表中生效。使用其他预览工具时可关闭", Switch::ShellPreview),
+                    detail("长按空格松开后关闭", "短按保留预览，长按 0.75 秒后松开即关闭", Switch::HoldPreview),
+                ] },
+                Group { title: "图片", rows: &[
+                    detail("默认全屏预览", "按 F11 切换全屏，双击切换原始大小与适应窗口", Switch::FullscreenImages),
+                ] },
             ] },
             Self::Focus => const { &[
                 Group { title: "", rows: &[
@@ -939,6 +959,13 @@ mod tests {
         assert_eq!(store::load_config().hidden_tabs, app.cfg.hidden_tabs);
         assert!(!app.options.as_ref().unwrap().hits.iter().any(|hit| hit.action == Action::Tab(Page::Media)));
 
+        click(&mut app, Action::Category(Category::Preview));
+        for switch in [Switch::PanelPreview, Switch::ShellPreview, Switch::HoldPreview, Switch::FullscreenImages] {
+            click(&mut app, Action::Toggle(switch));
+            assert!(!switch.value(&store::load_config(), false));
+            click(&mut app, Action::Toggle(switch));
+            assert!(switch.value(&store::load_config(), false));
+        }
         click(&mut app, Action::Category(Category::Clock));
         assert_eq!(app.options.as_ref().unwrap().hits.iter()
             .filter(|hit| hit.action == Action::Run(Command::DateSettings)).count(), 1);

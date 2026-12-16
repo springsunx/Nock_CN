@@ -68,6 +68,10 @@ pub struct Config {
     pub smart_sound: bool,
     #[cfg(windows)]
     pub countdown_sound: bool,
+    #[cfg(windows)]
+    pub clip_limit: usize,
+    #[cfg(windows)]
+    pub keep_history: bool,
     /// Optional extra beside the idle clock: 0 off, 1 tasks left, 2 focus minutes today, 3 CPU and RAM, 4 next meeting.
     pub idle_glance: u8,
     /// A thin progress line along the bottom of the notch while a focus session runs.
@@ -114,6 +118,14 @@ pub struct Config {
     pub control_order: Vec<crate::app::ControlCard>,
     #[cfg(windows)]
     pub hidden_control_cards: u64,
+    #[cfg(windows)]
+    pub panel_preview: bool,
+    #[cfg(windows)]
+    pub shell_preview: bool,
+    #[cfg(windows)]
+    pub hold_preview: bool,
+    #[cfg(windows)]
+    pub fullscreen_images: bool,
     #[cfg(windows)]
     pub shelf_double_click: bool,
     #[cfg(windows)]
@@ -242,6 +254,14 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         hidden_control_cards: 0,
         #[cfg(windows)]
+        panel_preview: true,
+        #[cfg(windows)]
+        shell_preview: true,
+        #[cfg(windows)]
+        hold_preview: true,
+        #[cfg(windows)]
+        fullscreen_images: true,
+        #[cfg(windows)]
         shelf_double_click: false,
         #[cfg(windows)]
         shelf_browse_folders: true,
@@ -259,6 +279,10 @@ pub fn load_config() -> Config {
         smart_sound: false,
         #[cfg(windows)]
         countdown_sound: true,
+        #[cfg(windows)]
+        clip_limit: 20,
+        #[cfg(windows)]
+        keep_history: true,
         idle_glance: 0,
         idle_focus_bar: true,
         idle_meeting_hours: 3,
@@ -290,6 +314,14 @@ pub fn load_config() -> Config {
                 "start_menu" => cfg.start_menu = on,
                 "fs_hide" => cfg.fs_hide = on,
                 "auto_hide" => cfg.auto_hide = on,
+                #[cfg(windows)]
+                "panel_preview" => cfg.panel_preview = on,
+                #[cfg(windows)]
+                "shell_preview" => cfg.shell_preview = on,
+                #[cfg(windows)]
+                "hold_preview" => cfg.hold_preview = on,
+                #[cfg(windows)]
+                "fullscreen_images" => cfg.fullscreen_images = on,
                 #[cfg(windows)]
                 "shelf_double_click" => cfg.shelf_double_click = on,
                 #[cfg(windows)]
@@ -344,6 +376,10 @@ pub fn load_config() -> Config {
                 "smart" => cfg.smart = on,
                 #[cfg(windows)]
                 "countdown_sound" => cfg.countdown_sound=on,
+                #[cfg(windows)]
+                "keep_history" => cfg.keep_history = on,
+                #[cfg(windows)]
+                "clip_limit" => cfg.clip_limit = v.trim().parse::<usize>().unwrap_or(20).clamp(20, 500),
                 "smart_sound" => cfg.smart_sound = on,
                 "idle_glance" => cfg.idle_glance = v.trim().parse::<u8>().unwrap_or(0).min(4),
                 "idle_focus_bar" => cfg.idle_focus_bar = on,
@@ -442,7 +478,10 @@ pub fn save_config(c: &Config) {
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\n",
         b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order);
     #[cfg(windows)]
-    let text = text + &format!("countdown_sound={}\n",b(c.countdown_sound)) + &c.shortcuts.serialize();
+    let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\nfullscreen_images={}\n",
+        b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.fullscreen_images));
+    #[cfg(windows)]
+    let text = text + &format!("countdown_sound={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
     let _ = fs::write(data_dir().join("config.ini"), text);
 }
 
@@ -649,11 +688,11 @@ pub fn save_focus_today(mins: u32, done: u32) {
 }
 
 /// One pinned item <-> one line of text: newlines and backslashes are escaped.
-fn pin_escape(p: &str) -> String {
+pub(crate) fn pin_escape(p: &str) -> String {
     p.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
 }
 
-fn pin_unescape(l: &str) -> String {
+pub(crate) fn pin_unescape(l: &str) -> String {
     let mut out = String::new();
     let mut chars = l.chars();
     while let Some(c) = chars.next() {

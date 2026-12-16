@@ -102,7 +102,7 @@ impl App {
     }
 
     pub fn bar_visible(&self) -> bool {
-        self.cfg.top_bar && !self.hidden
+        self.cfg.top_bar && !self.hidden && !self.capturing()
     }
 
     pub fn rebuild_bar(&mut self) {

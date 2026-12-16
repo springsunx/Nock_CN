@@ -156,6 +156,12 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
         g.text(&label,Rect::new(0.,0.,w,ch),&f.body,a.accent.fade(ca),Align::Center);
         return;
     }
+    if a.alerting() && (a.alert_msg.contains("剪贴板") || a.alert_msg=="截图失败") {
+        let x=(w-g.text_width(a.alert_msg,&f.body)-26.)*0.5;
+        g.icon('\u{E722}',Rect::new(x,0.,20.,ch),&f.icon14,a.accent.fade(ca));
+        g.text(a.alert_msg,Rect::new(x+26.,0.,w-x-26.,ch),&f.body,T1.fade(ca),Align::Left);
+        return;
+    }
     if a.alerting() {
         let white = Color(1.0, 1.0, 1.0, ca);
         let amber = Color(1.0, 0.72, 0.2, ca);
@@ -788,6 +794,30 @@ fn page_controls(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         let shown = card.visible(a.cfg.hidden_control_cards);
         let detail = if a.control_options { if shown { "✓ 已显示" } else { "已隐藏" } } else { detail };
         let opacity = if a.control_options && !shown { ca * 0.60 } else { ca };
+        if card == ControlCard::Screenshot && !a.control_options {
+            g.fill_rrect(r, 14., PANEL_SURFACE.fade(ca));
+            g.text("截图", Rect::new(r.x + 4., r.y, 49., r.h), &f.body, T1.fade(ca), Align::Center);
+            for (i, label) in ["区域", "全屏"].iter().enumerate() {
+                let act = Act::Capture(i == 1);
+                let b = Rect::new(r.x + 54. + i as f32 * 60., r.y + 3., 57., r.h - 6.);
+                g.fill_rrect(b, 10., if hot(a, act) { a.accent.fade(ca * 0.22) } else { PANEL_FIELD.fade(ca) });
+                if i == 0 {
+                    for dx in [-1., 1.] {
+                        for dy in [-1., 1.] {
+                            let x = b.cx() + dx * 6.;
+                            let y = b.y + 11. + dy * 5.;
+                            g.fill_rrect(Rect::new(x - 1.5 * dx - 2., y - 0.75, 4., 1.5), 0.6, a.accent.fade(ca));
+                            g.fill_rrect(Rect::new(x - 0.75, y - 1.5 * dy - 2., 1.5, 4.), 0.6, a.accent.fade(ca));
+                        }
+                    }
+                } else {
+                    g.icon('\u{E7F4}', Rect::new(b.x, b.y + 2., b.w, 18.), &f.icon14, a.accent.fade(ca));
+                }
+                g.text(label, Rect::new(b.x, b.y + 19., b.w, 19.), &f.small, T1.fade(ca), Align::Center);
+                hits.push(Hit { r: b, act });
+            }
+            continue;
+        }
         tile(a, opacity, hits, r, Act::ControlCard(card), glyph, title, detail, false);
         if a.control_options {
             let grip = Rect::new(r.x + r.w - 33.0, r.y + 6.0, 28.0, 36.0);
@@ -1180,6 +1210,7 @@ impl ItemActions {
     fn draw(&self, a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, compact: bool) {
         let g = &a.gfx;
         let (size, y, inset) = if compact { (22.0, r.y + 2.0, 3.0) } else { (26.0, r.y + 1.0, 4.0) };
+        let y = if matches!(self.pin, Act::ClipPin(_)) { r.cy() - size * 0.5 } else { y };
         let remove = Rect::new(r.x + r.w - inset - size, y, size, size);
         let pin = if compact {
             Rect::new(remove.x, r.y + r.h - size - 1.0, size, size)
@@ -1218,59 +1249,157 @@ impl ItemActions {
 // ------------------------------------------------------------- clipboard ----
 
 fn page_clipboard(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    use ClipCategory::*;
     let g = &a.gfx;
     let f = &g.fonts;
     let view = a.clip_view();
+    draw_panel_search(
+        a,
+        Rect::new(PANEL_X, PANEL_HEAD.y, 243.0, PANEL_HEAD.h),
+        PanelSearch {
+            activate: Act::ClipSearch,
+            clear: Some(Act::ClipSearchClear),
+            value: &a.clip_filter,
+            placeholder: "搜索剪贴板",
+            editing: a.page == Page::Clipboard && a.entry_search,
+        },
+        ca,
+        hits,
+    );
 
-    draw_panel_search(a, Rect::new(PANEL_X, PANEL_HEAD.y, 420.0, PANEL_HEAD.h), PanelSearch {
-        activate: Act::ClipSearch,
-        clear: Some(Act::ClipSearchClear),
-        value: &a.clip_filter,
-        placeholder: "搜索剪贴板",
-        editing: a.page == Page::Clipboard && a.entry_search,
-    }, ca, hits);
-    let count = Rect::new(449.0, PANEL_HEAD.y, 128.0, PANEL_HEAD.h);
-    g.text(&format!("{} 项", view.len()), count, &f.small, T2.fade(ca), Align::Right);
+    let categories =
+        [(All, "全部"), (Text, "文本"), (Image, "图片"), (File, "文件"), (Link, "链接"), (Pinned, "固定")];
+    g.fill_rrect(Rect::new(271., 8., 310., 35.), 11., PANEL_SURFACE.fade(ca));
+    for (n, (category, name)) in categories.into_iter().enumerate() {
+        let act = Act::ClipCategory(category);
+        let r = Rect::new(273. + n as f32 * 51., 10., 51., 31.);
+        hits.push(Hit { r, act });
+        let selected = a.clip_category == category;
+        if selected || hot(a, act) {
+            let fill = if selected { a.accent.fade(0.24) } else { HOVER };
+            g.fill_rrect(r, 9., fill.fade(ca));
+        }
+        g.text(name, r, &f.small, if selected { a.accent } else { T2 }.fade(ca), Align::Center);
+    }
     panel_footer(g, ca);
-    if !a.clips.is_empty() {
-        let r = Rect::new(537.0, PANEL_FOOTER_Y, 44.0, 30.0);
+    let limit = Rect::new(PANEL_X, PANEL_FOOTER_Y, 141., 30.);
+    hits.push(Hit { r: limit, act: Act::ClipLimit });
+    g.fill_rrect(limit, 10., if hot(a, Act::ClipLimit) { HOVER } else { PANEL_SURFACE }.fade(ca));
+    g.text(
+        &format!("历史设置  {} 条", a.cfg.clip_limit),
+        Rect::new(23., limit.y, 108., limit.h),
+        &f.small,
+        T1.fade(ca),
+        Align::Center,
+    );
+    g.icon('\u{E70F}', Rect::new(130., limit.y, 23., limit.h), &f.icon14, a.accent.fade(ca));
+    g.text(
+        &format!("{} 项", view.len()),
+        Rect::new(172., limit.y, 74., limit.h),
+        &f.small,
+        T2.fade(ca),
+        Align::Left,
+    );
+    if a.history_error {
+        g.text("历史读写失败，请检查存储",Rect::new(250.,limit.y,247.,limit.h),&f.small,C_PINK.fade(ca),Align::Right);
+    } else if !view.is_empty() {
+        g.text(
+            "单击粘贴 · 拖出使用",
+            Rect::new(300., limit.y, 197., limit.h),
+            &f.small,
+            T2.fade(ca),
+            Align::Right,
+        );
+    }
+    if view.iter().any(|(_, pin)| !pin) {
+        let r = Rect::new(506., limit.y, 75., limit.h);
         hits.push(Hit { r, act: Act::ClipClear });
         if hot(a, Act::ClipClear) {
-            g.fill_rrect(r, 12.0, HOVER.fade(ca));
+            g.fill_rrect(r, 10., HOVER.fade(ca));
         }
-        g.text("清空", r, &f.small, (if hot(a, Act::ClipClear) { T1 } else { T2 }).fade(ca), Align::Center);
+        let title = if !a.clip_filter.trim().is_empty() {
+            "清空结果"
+        } else if a.clip_category != All {
+            "清空本类"
+        } else {
+            "清空"
+        };
+        g.text(title, r, &f.small, if hot(a, Act::ClipClear) { C_PINK } else { T2 }.fade(ca), Align::Center);
     }
-
     if view.is_empty() {
-        let text = if a.clip_filter.is_empty() { "复制的内容会显示在这里" } else { "没有匹配项" };
-        g.text(text, Rect::new(PANEL_X, 132.0, PANEL_W, 34.0), &f.body, T2.fade(ca), Align::Center);
+        let label = if !a.clip_filter.trim().is_empty() {
+            "没有匹配项"
+        } else {
+            match a.clip_category {
+                All => "复制的内容会显示在这里",
+                Text => "暂无文本记录",
+                Image => "暂无图片记录",
+                File => "在资源管理器中复制文件或文件夹后，会显示在这里",
+                Link => "暂无链接记录",
+                Pinned => "点击记录右侧的星标即可固定",
+            }
+        };
+        g.text(label, Rect::new(PANEL_X, 139., PANEL_W, 36.), &f.body, T2.fade(ca), Align::Center);
         return;
     }
-
     let max = view.len().saturating_sub(CLIP_ROWS);
     let start = a.clip_scroll.min(max);
-    for row in 0..CLIP_ROWS {
-        let idx = start + row;
-        let Some((text, pinned)) = view.get(idx) else { break };
-        let r = Rect::new(PANEL_X, 52.0 + row as f32 * 31.0, PANEL_W, 28.0);
+    for (idx, &(text, pinned)) in view.iter().enumerate().skip(start).take(CLIP_ROWS) {
+        let r = Rect::new(PANEL_X, 51. + (idx - start) as f32 * 43., PANEL_W, 39.);
         let act = Act::ClipItem(idx);
         hits.push(Hit { r, act });
-        let actions = ItemActions { pin: Act::ClipPin(idx), remove: Act::ClipDel(idx), pinned: *pinned };
-        let (kind, kc) = clip_kind(text);
+        let actions = ItemActions { pin: Act::ClipPin(idx), remove: Act::ClipDel(idx), pinned };
         let k = hot_k(a, act).max(actions.hover(a));
-        g.fill_rrect(r, 7.0, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
-        let chip = Rect::new(r.x + 8.0, r.y + 3.0, 22.0, 22.0);
-        g.fill_rrect(chip, 6.0, kc.fade(0.15 * ca));
-        g.icon(kind, chip, &f.icon14, kc.fade(ca));
-        g.text(&preview(text), Rect::new(r.x + 38.0, r.y, r.w - 102.0, r.h),
-            &f.small, T1.fade(ca), Align::Left);
+        g.fill_rrect(r, 9., mix(PANEL_SURFACE, HOVER, k * 0.5).fade(ca));
+        let mut extra = None;
+        if let Some(pic) = a.pictures.items.get(text) {
+            let thumb = Rect::new(r.x + 5., r.y + 3., 62., 33.);
+            if let Some(img) = &pic.thumb {
+                let size = unsafe { img.GetSize() };
+                let scale = (thumb.w / size.width).min(thumb.h / size.height);
+                let (w, h) = (size.width * scale, size.height * scale);
+                g.draw_bitmap(img, Rect::new(thumb.cx() - w / 2., thumb.cy() - h / 2., w, h), 4., ca);
+            } else {
+                g.icon('\u{EB9F}', thumb, &f.icon14, a.accent.fade(ca));
+            }
+            hits.push(Hit { r: thumb, act: Act::PicturePreview(idx) });
+            g.text(&pic.label, Rect::new(r.x + 77., r.y, 332., r.h), &f.body, T1.fade(ca), Align::Left);
+            extra = Some((Act::ClipSave(idx), "另存为"));
+        } else if let Some(paths) = file_paths(text) {
+            let first = &paths[0];
+            let path = std::path::Path::new(first);
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(first);
+            let icon = Rect::new(r.x + 9., r.y + 6., 27., 27.);
+            if let Some(bitmap) = a.clip_file_icon(first) {
+                g.draw_bitmap(&bitmap, icon, 2., ca);
+            } else {
+                g.icon('\u{E8B7}', icon, &f.icon14, C_GOLD.fade(ca));
+            }
+            let title =
+                if paths.len() > 1 { format!("{} 项  ·  {}", paths.len(), name) } else { name.to_owned() };
+            g.text(&title, Rect::new(r.x + 45., r.y + 1., 375., 20.), &f.small, T1.fade(ca), Align::Left);
+            g.text(first, Rect::new(r.x + 45., r.y + 20., 375., 17.), &f.tiny, T2.fade(ca), Align::Left);
+            extra = Some((Act::ClipLocate(idx), "打开位置"));
+        } else {
+            let (kind, kc) = clip_kind(text);
+            let chip = Rect::new(r.x + 9., r.y + 6., 27., 27.);
+            g.fill_rrect(chip, 7., kc.fade(0.15 * ca));
+            g.icon(kind, chip, &f.icon14, kc.fade(ca));
+            g.text(&preview(text), Rect::new(r.x + 45., r.y, r.w - 109., r.h), &f.body, T1.fade(ca), Align::Left);
+        }
+        if let Some((act, label)) = extra {
+            let b = Rect::new(451., r.y + 5., 70., 29.);
+            hits.push(Hit { r: b, act });
+            if hot(a, act) {
+                g.fill_rrect(b, 8., HOVER.fade(ca));
+            }
+            g.text(label, b, &f.small, a.accent.fade(ca), Align::Center);
+        }
         actions.draw(a, ca, hits, r, false);
     }
-
-    let track = Rect::new(587.0, 52.0, 4.0, 214.0);
+    let track = Rect::new(583., 51., 12., 211.);
     if let Some(thumb) = scroll_thumb(track, CLIP_ROWS, max, start) {
-        g.fill_rrect(track, 2.0, Color::white(0.10 * ca));
-        g.fill_rrect(thumb, 2.0, T3.fade(ca));
+        draw_scrollbar(a, ca, hits, Act::ClipScroll, track, thumb);
     }
 }
 
@@ -1476,21 +1605,6 @@ fn page_hotkey_editor(a: &App, form: &HotkeyEditor, ca: f32, hits: &mut Vec<Hit>
 fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
-    if let Some(preview)=a.preview.as_ref().filter(|_|!a.fullscreen_preview()) {
-        let close=Rect::new(489.0,8.0,92.0,32.0);
-        hits.push(Hit{r:close,act:Act::PreviewClose});
-        g.text(&preview.title,Rect::new(22.0,8.0,455.0,32.0),&f.body,T1.fade(ca),Align::Left);
-        g.text("关闭预览 ×",close,&f.small,a.accent.fade(ca),Align::Center);
-        let view=Rect::new(19.0,48.0,562.0,219.0);
-        g.fill_rrect(view,10.0,PANEL_SURFACE.fade(ca));
-        for (i,line) in preview.lines.iter().skip(preview.line).take(10).enumerate() {
-            g.text(line,Rect::new(29.,53.+i as f32*21.,542.,21.),&f.small,T1.fade(ca),Align::Left);
-        }
-        panel_footer(g,ca);
-        g.text(&preview.info,Rect::new(22.,PANEL_FOOTER_Y,260.,30.),&f.small,T2.fade(ca),Align::Left);
-        g.text("滚轮浏览 · 松开空格关闭",Rect::new(295.,PANEL_FOOTER_Y,281.,30.),&f.small,T2.fade(ca),Align::Right);
-        return;
-    }
     let area = Rect::new(19.0, 8.0, EXP_W - 38.0, TALL_EXP_H - CONTENT_Y - 24.0);
     if a.shelf_hover {
         g.fill_rrect(area, 18.0, a.accent.fade(0.14 * ca));

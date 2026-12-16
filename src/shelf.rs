@@ -148,7 +148,7 @@ fn memory_format(cf_format: u16) -> FORMATETC {
 }
 
 /// Full paths of the files inside a drop.
-fn paths_of(data: &IDataObject) -> Vec<String> {
+pub(crate) fn paths_of(data: &IDataObject) -> Vec<String> {
     let mut out = Vec::new();
     unsafe {
         let Ok(mut med) = data.GetData(&hdrop_format()) else { return out };
@@ -273,7 +273,7 @@ pub fn register(hwnd: HWND) {
 }
 
 /// A Windows file data object, including selections across different folders.
-fn file_data(paths: &[String]) -> Result<IDataObject> {
+pub(crate) fn file_data(paths: &[String]) -> Result<IDataObject> {
     let mut names: Vec<u16> = paths.iter()
         .flat_map(|p| p.encode_utf16().chain(std::iter::once(0)))
         .collect();
@@ -313,6 +313,73 @@ fn set_file_data(data: &IDataObject, format: FORMATETC, size: usize, write: impl
         }
         Ok(())
     }
+}
+
+// Clipboard drags only offer a copy. They must not replace the clipboard
+// or let a drop target move the source files.
+pub(crate) fn drag_copy(hwnd: HWND, data: &IDataObject) {
+    unsafe { let _ = SHDoDragDrop(Some(hwnd), data, None::<&IDropSource>, DROPEFFECT_COPY); }
+}
+
+fn add_bytes(data: &IDataObject, format: FORMATETC, bytes: &[u8]) -> Result<()> {
+    set_file_data(data, format, bytes.len(), |out| unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+    })
+}
+
+fn registered(name: PCWSTR) -> Result<FORMATETC> {
+    let id = unsafe { RegisterClipboardFormatW(name) };
+    if id == 0 { return Err(Error::from_thread()); }
+    Ok(memory_format(id as u16))
+}
+
+fn virtual_file(data: &IDataObject, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut filename = [0u16; 260];
+    for (slot,ch) in filename.iter_mut().take(259).zip(name.encode_utf16()) { *slot = ch; }
+    let group = FILEGROUPDESCRIPTORW {
+        cItems: 1,
+        fgd: [FILEDESCRIPTORW {
+            dwFlags: (FD_FILESIZE.0 | FD_UNICODE.0 | FD_ATTRIBUTES.0) as u32,
+            dwFileAttributes: windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL.0,
+            nFileSizeLow: bytes.len() as u32,
+            cFileName: filename,
+            ..Default::default()
+        }],
+    };
+    set_file_data(data, registered(CFSTR_FILEDESCRIPTORW)?, std::mem::size_of_val(&group), |out| unsafe {
+        out.cast::<FILEGROUPDESCRIPTORW>().write_unaligned(group);
+    })?;
+    let mut contents = registered(CFSTR_FILECONTENTS)?;
+    contents.lindex = 0;
+    add_bytes(data, contents, bytes)
+}
+
+pub(crate) fn image_data(name: &str, png: &[u8], dib: &[u8], path: Option<&Path>) -> Result<IDataObject> {
+    // Legacy viewers such as IrfanView accept only a real CF_HDROP path.
+    // Still offer virtual file contents and pixels to other drop targets.
+    let data = match path.and_then(Path::to_str) {
+        Some(path) => file_data(&[path.to_owned()])?,
+        None => unsafe { SHCreateDataObject(None, None, None::<&IDataObject>)? },
+    };
+    virtual_file(&data, name, png)?;
+    add_bytes(&data, registered(w!("PNG"))?, png)?;
+    add_bytes(&data, registered(w!("image/png"))?, png)?;
+    add_bytes(&data, memory_format(CF_DIB.0), dib)?;
+    Ok(data)
+}
+
+pub(crate) fn text_data(text: &str, link: bool) -> Result<IDataObject> {
+    let data = unsafe { SHCreateDataObject(None, None, None::<&IDataObject>)? };
+    let utf16 = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    add_bytes(&data, memory_format(CF_UNICODETEXT.0), &utf16(text))?;
+    if link {
+        let url = text.trim();
+        let url = if url.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
+            format!("https://{url}")
+        } else { url.to_owned() };
+        add_bytes(&data, registered(CFSTR_INETURLW)?, &utf16(&url))?;
+    }
+    Ok(data)
 }
 
 pub fn copy_files(paths: &[String]) -> bool {
@@ -417,6 +484,42 @@ mod tests {
             target.Drop(&data, keys, point, &mut effect).unwrap();
         }
         effect
+    }
+
+    #[test]
+    fn clipboard_drag_formats_round_trip_in_memory() {
+        unsafe { OleInitialize(None).unwrap() };
+        let read=|data:&IDataObject, format:FORMATETC, size:usize| unsafe {
+            let mut m=data.GetData(&format).unwrap();
+            let h=m.u.hGlobal;
+            assert!(GlobalSize(h)>=size);
+            let ptr=GlobalLock(h);
+            assert!(!ptr.is_null());
+            let bytes=std::slice::from_raw_parts(ptr.cast::<u8>(),size).to_vec();
+            let _=GlobalUnlock(h);
+            ReleaseStgMedium(&mut m);
+            bytes
+        };
+        let url=text_data("www.example.org/图",true).unwrap();
+        let raw=|s:&str|s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let wide=raw("www.example.org/图");
+        assert_eq!(read(&url,memory_format(CF_UNICODETEXT.0),wide.len()),wide);
+        let expected=raw("https://www.example.org/图");
+        assert_eq!(read(&url,registered(CFSTR_INETURLW).unwrap(),expected.len()),expected);
+        let img=image_data("剪贴板.png",b"test_png",b"test_dib",None).unwrap();
+        let group=read(&img,registered(CFSTR_FILEDESCRIPTORW).unwrap(),std::mem::size_of::<FILEGROUPDESCRIPTORW>());
+        let descriptor=unsafe{group.as_ptr().cast::<FILEGROUPDESCRIPTORW>().read_unaligned()};
+        let n=descriptor.cItems;
+        let name=descriptor.fgd[0].cFileName;
+        assert_eq!(n,1);
+        assert_eq!(String::from_utf16_lossy(&name[..7]),"剪贴板.png");
+        let mut contents=registered(CFSTR_FILECONTENTS).unwrap();
+        contents.lindex=0;
+        assert_eq!(read(&img,contents,8),b"test_png");
+        assert_eq!(read(&img,registered(w!("PNG")).unwrap(),8),b"test_png");
+        assert_eq!(read(&img,memory_format(CF_DIB.0),8),b"test_dib");
+        drop((url,img));
+        unsafe { OleUninitialize() };
     }
 
     #[test]

@@ -26,7 +26,17 @@ use crate::store::{self, AppEntry, Config, Todo};
 use crate::sys;
 use crate::text_input;
 mod panels;
+mod viewer;
+mod shell_preview;
+mod preview_input;
+pub(crate) const WM_VIEW_INPUT: u32 = viewer::WM_VIEW_INPUT;
+pub(crate) const WM_SHELL_KEY: u32 = shell_preview::KEY;
+pub(crate) const WM_SHELL_READY: u32 = shell_preview::READY;
 mod agenda;
+mod capture;
+mod history;
+mod archive;
+pub use history::{ClipCategory, file_paths};
 mod usage;
 pub use agenda::Agenda;
 
@@ -55,7 +65,7 @@ pub const SETTINGS_PAGES: [&str; 5] = [
     "ms-settings:powersleep",
     "ms-settings:",
 ];
-pub const CLIP_ROWS: usize = 7;
+pub const CLIP_ROWS: usize = 5;
 
 pub(crate) fn wheel_volume(level: f32, delta: i32) -> f32 {
     (level + 0.05 * delta as f32 / WHEEL_DELTA as f32).clamp(0.0, 1.0)
@@ -140,7 +150,6 @@ const T_PANEL_TIP: usize = 24;
 const T_LAUNCH_HOTKEY: usize = 25;
 const T_CONTROL_SORT: usize = 26;
 const T_DESKTOP_REFRESH: usize = 27;
-const T_SHELF_PREVIEW: usize = 28;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
@@ -240,6 +249,13 @@ pub enum Act {
     MediaMute,
     Quick(u8),
     ClipItem(usize),
+    ClipCategory(ClipCategory),
+    ClipLimit,
+    ClipSave(usize),
+    ClipLocate(usize),
+    ClipScroll,
+    PicturePreview(usize),
+    Capture(bool),
     ClipClear,
     Launch(usize),
     TimerPreset(u32),
@@ -299,7 +315,6 @@ pub enum Act {
     ShelfSort,
     ShelfRefresh,
     ShelfUndo,
-    PreviewClose,
     /// Shelf tab: press on the n-th file (click opens it, dragging takes it out) / remove it / remove all
     ShelfItem(usize),
     ShelfPin(usize),
@@ -334,6 +349,7 @@ pub struct Hit {
 
 #[derive(Clone, Copy)]
 enum ScrollPane {
+    Clips,
     Todos,
     Apps,
     AppPicker,
@@ -498,6 +514,8 @@ pub struct App {
 
     // clipboard
     pub clips: Vec<String>,
+    pub history_error: bool,
+    pub pictures: capture::Pictures,
     /// pinned items: kept first, never cleared, saved between runs (also works as snippets)
     pub pins: Vec<String>,
     /// files parked on the Shelf tab (full paths) and their icons
@@ -524,6 +542,9 @@ pub struct App {
     /// our own drag-out is running (no auto-close meanwhile)
     shelf_out: bool,
     pub clip_filter: String,
+    pub clip_category: ClipCategory,
+    clip_press: Option<history::ClipPress>,
+    clip_icons: std::cell::RefCell<std::collections::HashMap<String,Option<ID2D1Bitmap>>>,
     pub entry_search: bool,
     pub clip_scroll: usize,
     /// months the top-bar calendar is shown away from the current month
@@ -564,8 +585,11 @@ pub struct App {
     pub grid_filter: String,
     pub shelf_pins: HashSet<String>,
     pub shelf_undo: Vec<(usize,String,bool)>,
-    pub preview: Option<panels::Preview>,
-    preview_hold: Option<usize>,
+    preview: Option<viewer::Viewer>,
+    preview_hold: Option<u32>,
+    preview_clip: Option<String>,
+    preview_hook: Option<shell_preview::Hook>,
+    shell_session: Option<shell_preview::Session>,
     pub recycle_available: Option<bool>,
     pub traffic: crate::extras::Traffic,
     pub entering: Option<Vec<u16>>,
@@ -736,6 +760,8 @@ impl App {
             brightness: None,
             bri_asked: false,
             clips: Vec::new(),
+            history_error: false,
+            pictures: Default::default(),
             pins: store::load_pins(),
             shelf: store::load_shelf(),
             shelf_folders: Vec::new(),
@@ -757,6 +783,9 @@ impl App {
             modal_open: false,
             shelf_out: false,
             clip_filter: String::new(),
+            clip_category: ClipCategory::All,
+            clip_press: None,
+            clip_icons: Default::default(),
             entry_search: false,
             clip_scroll: 0,
             cal_off: 0,
@@ -788,6 +817,9 @@ impl App {
             shelf_undo: Vec::new(),
             preview: None,
             preview_hold: None,
+            preview_clip: None,
+            preview_hook: None,
+            shell_session: None,
             recycle_available: None,
             traffic: Default::default(),
             entering: None,
@@ -863,6 +895,8 @@ impl App {
         a.update_shelf_matches();
         a.load_shelf_icons();
         a.snap_tab();
+        a.load_pictures();
+        a.restore_history();
         let (w, h) = a.target_size();
         a.sw = Spring::new(w);
         a.sh = Spring::new(h);
@@ -958,18 +992,6 @@ impl App {
             || self.bpeek.is_some()
     }
 
-    /// What the clipboard page lists: pinned items first, then recent ones, filtered
-    /// by the search text. Each entry is (text, pinned).
-    pub fn clip_view(&self) -> Vec<(&str, bool)> {
-        let q = self.clip_filter.to_lowercase();
-        self.pins
-            .iter()
-            .map(|t| (t.as_str(), true))
-            .chain(self.clips.iter().map(|t| (t.as_str(), false)))
-            .filter(|(t, _)| q.is_empty() || t.to_lowercase().contains(&q))
-            .collect()
-    }
-
     pub fn alerting(&self) -> bool {
         self.alert_until.is_some_and(|t| Instant::now() < t)
     }
@@ -1000,10 +1022,12 @@ impl App {
         } else if self.clock.active() && !self.alerting() && !self.has_media() {
             (COL_TIMER_W+18.,self.col_h())
         } else if self.alerting() {
-            // a meeting hint grows to fit its text
+            // Longer messages grow to fit the text and icon.
             let w = if self.alert_msg == "Meeting" {
                 let title_w = self.gfx.text_width(&self.alert_label, &self.gfx.fonts.body);
                 (title_w + 148.0).clamp(190.0, 340.0)
+            } else if self.alert_msg.contains("剪贴板") {
+                (self.gfx.text_width(self.alert_msg, &self.gfx.fonts.body)+64.).max(190.)
             } else {
                 190.0
             };
@@ -1264,7 +1288,7 @@ impl App {
     // -------------------------------------------------------------- render --
 
     pub fn render(&mut self) {
-        if self.hidden {
+        if self.hidden || self.capturing() {
             self.ime.clear(self.hwnd);
             return;
         }
@@ -1368,6 +1392,9 @@ impl App {
 
     pub fn on_timer(&mut self, id: usize) {
         match id {
+            capture::T_CAPTURE=>self.poll_capture(),
+            capture::T_CLIP_RETRY => self.retry_clipboard(),
+            capture::T_DRAG_CLEANUP => self.clean_drag_images(false),
             usage::T_USAGE=>self.update_usage(),
             agenda::CLOCK | agenda::SOUND => self.clock_tick(id),
             T_ANIM => self.on_anim_tick(),
@@ -1386,14 +1413,6 @@ impl App {
                 }
             }
             T_PEEK => self.on_peek_tick(),
-            T_SHELF_PREVIEW => {
-                self.kill_timer(T_SHELF_PREVIEW);
-                if let Some(index) = self.preview_hold {
-                    if self.can_focus_shelf() && !self.is_entering() && !self.modal_open && self.drag.is_none() {
-                        self.preview_item(index);
-                    }
-                }
-            }
             T_CONTROL_SORT => {
                 if matches!(self.drag,Some(Drag::Reorder{moved:true,..})) {
                     self.scroll_reorder();
@@ -1525,15 +1544,15 @@ impl App {
 
     fn can_auto_close(&self) -> bool {
         self.expanded && self.cfg.auto_close && !self.pinned && self.entering.is_none() && self.clock.editing.is_none()
-            && self.drag.is_none() && self.shelf_press.is_none() && self.shelf_box.is_none()
-            && !self.modal_open && self.preview_hold.is_none()
+            && self.drag.is_none() && self.clip_press.is_none() && self.shelf_press.is_none() && self.shelf_box.is_none()
+            && !self.modal_open && self.preview_hold.is_none() && self.preview.is_none()
             && !self.shelf_out && !self.shelf_hover && !self.apps_drop_hover
     }
 
     // ------------------------------------------------------ expand/collapse --
 
     pub fn set_expanded(&mut self, on: bool) {
-        if self.expanded == on {
+        if self.capturing() || self.expanded == on {
             return;
         }
         if !on {self.clock.editing=None;}
@@ -1979,6 +1998,7 @@ impl App {
             self.render();
             return;
         }
+        if self.move_clip_press(x,y) { return; }
         if let Some(press) = self.shelf_press {
             if (x - press.x).hypot(y - press.y) > 6.0 {
                 if self.shelf_folders.is_empty() && self.shelf_selection.len()==1
@@ -2047,7 +2067,7 @@ impl App {
 
     fn on_panel_tip_timer(&mut self) {
         self.kill_timer(T_PANEL_TIP);
-        if self.hidden || self.mouse_down || self.modal_open {
+        if self.hidden || self.mouse_down || self.modal_open || self.preview.is_some() {
             return;
         }
         let Some(label) = self.panel_tip_text() else { return };
@@ -2061,7 +2081,12 @@ impl App {
             (cursor.y - bounds.top) as f32 / self.scale,
         ) {
             let anchor = panel_tip_anchor(hit, bounds, self.scale, cursor.x);
-            if let Act::ShelfItem(i) = act {
+            if let Act::ClipItem(i) = act {
+                let key = self.clip_view().get(i).map(|it|it.0);
+                let paths = key.and_then(file_paths);
+                let detail = paths.map(|paths| paths.into_iter().take(5).collect::<Vec<_>>().join("\n"));
+                self.show_panel_tip(detail.as_deref().unwrap_or(label), anchor.x, anchor.y);
+            } else if let Act::ShelfItem(i) = act {
                 if let Some(p) = self.shelf_entries().get(i) {
                     let text = crate::extras::file_info(p);
                     self.show_panel_tip(&text, anchor.x, anchor.y);
@@ -2082,6 +2107,14 @@ impl App {
                 if *pinned { "取消固定" } else { "固定到顶部" }
             }),
             Some(Act::ShelfDel(_)) => Some("从暂存区移除"),
+            Some(Act::PicturePreview(_))=>Some("点击缩略图预览 · 滚轮缩放 · 右键关闭"),
+            Some(Act::Capture(false))=>Some("单击窗口或拖动框选 · Esc 取消"),
+            Some(Act::Capture(true))=>Some("截取当前屏幕并复制到剪贴板"),
+            Some(Act::ClipItem(_)) => Some("单击粘贴 · 按住拖出"),
+            Some(Act::ClipLimit) => Some("设置历史上限及退出后是否保留普通记录"),
+            Some(Act::ClipSave(_)) => Some("另存为 PNG 图片"),
+            Some(Act::ClipLocate(_)) => Some("在资源管理器中选中第一个文件"),
+            Some(Act::ClipClear) => Some("清空当前筛选结果，保留固定项"),
             Some(Act::ClipDel(_)) => Some("从剪贴板历史移除"),
             Some(Act::ShelfRefresh) => Some("刷新目录 (F5)"),
             Some(Act::ShelfClear) => Some("清空未固定的暂存记录"),
@@ -2121,6 +2154,10 @@ impl App {
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         self.cursor_x = x;
         self.cursor_y = y;
+        if self.preview.is_some() {
+            if self.switch_panel_preview(self.hit_at(x, y)) { return; }
+            self.close_preview();
+        }
         if !self.expanded && self.hit_at(x, y) == Some(Act::AutoHide) {
             self.toggle_auto_hide();
             return;
@@ -2170,7 +2207,9 @@ impl App {
             self.scroll_status_to(self.status_scroll);
         }
         if let Some(act) = action {
-            if matches!(act,Act::Launch(_) | Act::TodoEdit(_)) {
+            if matches!(act,Act::ClipItem(_) | Act::PicturePreview(_)) {
+                self.press_clip(act,x,y);
+            } else if matches!(act,Act::Launch(_) | Act::TodoEdit(_)) {
                 if self.entry_search { self.finish_entry(true,false); }
                 self.drag=Some(Drag::Reorder{source:act,x,y,moved:false});
                 unsafe { SetCapture(self.hwnd); }
@@ -2197,9 +2236,10 @@ impl App {
     }
 
     pub fn on_lbutton_double_click(&mut self, px: i32, py: i32) {
+        if self.preview.is_some() { return; }
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         // The first click may have moved a different item under the pointer.
-        if matches!(self.hit_at(x, y), Some(Act::ClipPin(_) | Act::ClipDel(_) | Act::ShelfPin(_) | Act::ShelfDel(_))) {
+        if matches!(self.hit_at(x, y), Some(Act::ClipPin(_) | Act::ClipDel(_) | Act::ClipLocate(_) | Act::ClipSave(_) | Act::ShelfPin(_) | Act::ShelfDel(_))) {
             return;
         }
         if self.can_focus_shelf() && self.cfg.shelf_double_click && shelf_modifiers() == (false, false) {
@@ -2223,6 +2263,7 @@ impl App {
         self.mouse_down = false;
         self.drag = None;
         self.seek_frac = None;
+        self.clip_press = None;
         self.shelf_press = None;
         let box_cancelled = if let Some(selection_box) = self.shelf_box.take() {
             self.shelf_selection = selection_box.previous_selection;
@@ -2239,7 +2280,7 @@ impl App {
     }
 
     fn cancel_pointer_drag(&mut self) {
-        let captured = self.drag.is_some() || self.shelf_press.is_some() || self.shelf_box.is_some();
+        let captured = self.drag.is_some() || self.clip_press.is_some() || self.shelf_press.is_some() || self.shelf_box.is_some();
         self.on_capture_lost();
         if captured && unsafe { GetCapture() == self.hwnd } {
             unsafe { let _ = ReleaseCapture(); }
@@ -2257,6 +2298,7 @@ impl App {
             self.render();
             return;
         }
+        if self.release_clip_press(x,y) {return;}
         if let Some(press) = self.shelf_press.take() {
             unsafe { let _ = ReleaseCapture(); }
             if press.plain && self.hit_at(x, y) == Some(Act::ShelfItem(press.index)) {
@@ -2324,6 +2366,7 @@ impl App {
             Some(Drag::Scroll { track, thumb_height, grab, pane }) => {
                 let fraction = ((y - track.y - grab) / (track.h - thumb_height)).clamp(0.0, 1.0);
                 let max = match pane {
+                    ScrollPane::Clips => self.clip_max(),
                     ScrollPane::Todos => self.todo_max(),
                     ScrollPane::Apps => self.max_app_grid_row(),
                     ScrollPane::AppPicker => self.max_app_picker_row(),
@@ -2333,6 +2376,7 @@ impl App {
                 };
                 let row = (fraction * max as f32).round() as usize;
                 match pane {
+                    ScrollPane::Clips => { self.clip_scroll=row; true },
                     ScrollPane::Todos => { self.todo_row=row; true },
                     ScrollPane::Apps => self.scroll_apps_to(row),
                     ScrollPane::AppPicker => self.scroll_app_picker_to(row),
@@ -2380,11 +2424,7 @@ impl App {
             }
             return;
         }
-        if let Some(preview) = &mut self.preview {
-            preview.line=if delta<0 {(preview.line+3).min(preview.lines.len().saturating_sub(10))}else{preview.line.saturating_sub(3)};
-            self.render();
-            return;
-        }
+        if self.preview.is_some() { return; }
         if self.drag.is_none() && self.hit_at(x, y) == Some(Act::MediaVolume) {
             let native = self.native_media_volume();
             let level = native.map(player_volume::Volume::fraction).or_else(|| {
@@ -2453,7 +2493,8 @@ impl App {
             let position = if delta < 0 { offset.saturating_add(amount) } else { offset.saturating_sub(amount) };
             if self.scroll_status_to(position) { self.render(); }
         } else if self.page == Page::Clipboard {
-            let max = self.clip_view().len().saturating_sub(CLIP_ROWS);
+            if self.clip_press.is_some() {return;}
+            let max = self.clip_max();
             if delta < 0 {
                 self.clip_scroll = (self.clip_scroll + 1).min(max);
             } else {
@@ -2655,7 +2696,7 @@ impl App {
             Act::AutoHide => self.toggle_auto_hide(),
             Act::Tab(p) => {
                 self.select_page(p);
-                if p == Page::Shelf {
+                if p == Page::Shelf || (p == Page::Clipboard && self.cfg.panel_preview) {
                     self.focus_panel();
                 }
             }
@@ -2718,21 +2759,28 @@ impl App {
                     }
                     None => sys::open("ms-settings:bluetooth", ""),
                 },
-                2 => {
-                    self.set_expanded(false);
-                    sys::open("ms-screenclip:", "");
-                }
+                2 => self.capture_screen(false),
                 3 => sys::lock_pc(),
                 _ => sys::sleep_pc(),
             },
+            Act::ClipCategory(kind) => {
+                self.clip_category=kind;
+                self.clip_scroll=0;
+                self.hot=None;
+            }
+            Act::ClipLimit => self.edit_clip_limit(),
+            Act::ClipSave(i) => self.save_clip_png(i),
+            Act::ClipLocate(i) => self.locate_clip(i),
+            Act::PicturePreview(i) => self.preview_picture(i),
+            Act::Capture(full)=>self.capture_screen(full),
             Act::ClipItem(i) => {
                 let item = self.clip_view().get(i).map(|(t, p)| (t.to_string(), *p));
                 if let Some((t, pinned)) = item {
-                    self.ignore_clip = Some(t.clone());
-                    if sys::set_clipboard_text(self.hwnd, &t) {
+                    if self.copy_clip(&t) {
                         if !pinned {
                             self.clips.retain(|c| *c != t);
                             self.clips.insert(0, t);
+                            self.persist_history(None);
                         }
                         self.clip_scroll = 0;
                         self.pinned = false;
@@ -2746,6 +2794,17 @@ impl App {
                 let item = self.clip_view().get(i).map(|(t, pinned)| (t.to_string(), *pinned));
                 if let Some((text, pinned)) = item {
                     let toggle = matches!(act, Act::ClipPin(_));
+                    if !pinned && toggle && self.pins.len() >= 20 {
+                        crate::extras::notify(self.hwnd,"最多可固定 20 项，请先取消其他固定项");
+                        return;
+                    }
+                    if !pinned && toggle && !self.pin_picture(&text) {
+                        crate::extras::notify(self.hwnd,"图片未固定，请检查磁盘空间或取消其他固定图片");return
+                    }
+                    if pinned { self.unpin_picture(&text); }
+                    if !toggle {
+                        if let Some(paths) = file_paths(&text) { self.clip_icons.get_mut().remove(&paths[0]); }
+                    }
                     if pinned {
                         self.pins.retain(|p| *p != text);
                         if toggle { self.clips.insert(0, text); }
@@ -2753,10 +2812,11 @@ impl App {
                         self.clips.retain(|c| *c != text);
                         if toggle {
                             self.pins.insert(0, text);
-                            self.pins.truncate(20);
                         }
                     }
                     if pinned || toggle { store::save_pins(&self.pins); }
+                    self.trim_clips();
+                    self.persist_history(None);
                     self.clip_scroll = self.clip_scroll.min(self.clip_view().len().saturating_sub(CLIP_ROWS));
                     self.hot = None;
                 }
@@ -2772,10 +2832,7 @@ impl App {
                 self.clip_filter.clear();
                 self.clip_scroll = 0;
             }
-            Act::ClipClear => {
-                self.clips.clear();
-                self.clip_scroll = 0;
-            }
+            Act::ClipClear => self.clear_clip_view(),
             Act::Launch(i) => {
                 if let Some(e) = self.apps.get(i) {
                     if Hotkey::is_target(&e.target) {
@@ -2882,7 +2939,6 @@ impl App {
             Act::ShelfSort => self.choose_sort(),
             Act::ShelfRefresh => self.refresh_shelf(),
             Act::ShelfUndo => self.undo_shelf(),
-            Act::PreviewClose => self.close_preview(),
             Act::AppAdd => {
                 if self.entry_search {self.finish_entry(true,false);}
                 self.picking = true;
@@ -2925,9 +2981,10 @@ impl App {
                     self.entering = Some((if self.picking {&self.app_filter}else{&self.grid_filter}).encode_utf16().collect());
                 }
             }
-            Act::TodoScroll | Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll | Act::ControlScroll => {
+            Act::ClipScroll | Act::TodoScroll | Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll | Act::ControlScroll => {
                 if let Some(track) = self.rect_of(act) {
                     let (pane, thumb) = match act {
+                        Act::ClipScroll => (ScrollPane::Clips, crate::ui::scroll_thumb(track,CLIP_ROWS,self.clip_max(),self.clip_scroll)),
                         Act::TodoScroll => (ScrollPane::Todos, crate::ui::scroll_thumb(track,TODO_ROWS,self.todo_max(),self.todo_row)),
                         Act::AppGridScroll => (ScrollPane::Apps, self.apps_thumb(track)),
                         Act::AppPickerScroll => (
@@ -3440,7 +3497,7 @@ impl App {
 
     /// Our window lost focus while typing a task: cancel quietly.
     pub fn on_kill_focus(&mut self) {
-        self.release_preview_key();
+        self.close_preview();
         if text_input::menu_open() { return; }
         if !self.modal_open {
             self.release_panel_focus(false);
@@ -4192,19 +4249,6 @@ impl App {
             .map(|(_, path)| path.clone()).collect()
     }
 
-    fn close_preview(&mut self) {
-        self.kill_timer(T_SHELF_PREVIEW);
-        self.preview_hold = None;
-        self.preview = None;
-    }
-
-    pub(crate) fn release_preview_key(&mut self) {
-        if self.preview_hold.is_some() {
-            self.close_preview();
-            self.render();
-        }
-    }
-
     pub fn on_shelf_key(&mut self, vk: u16) -> bool {
         if self.drag.is_some() && vk==VK_ESCAPE.0 {
             self.cancel_pointer_drag();
@@ -4215,7 +4259,12 @@ impl App {
             self.render();
             return true;
         }
-        if !self.can_focus_shelf() || self.modal_open || self.is_entering() || self.drag.is_some() {
+        if self.modal_open || self.is_entering() || self.drag.is_some() || !self.expanded {
+            return false;
+        }
+        if vk == VK_SPACE.0 && shell_preview::modified() { return false; }
+        if self.page == Page::Clipboard { return self.panel_preview_key(vk); }
+        if !self.can_focus_shelf() {
             return false;
         }
         if self.shelf_box.is_some() {
@@ -4231,25 +4280,11 @@ impl App {
     }
 
     fn shelf_key(&mut self, vk: u16, ctrl: bool) -> bool {
-        if self.preview_hold.is_some() {
-            if vk == VK_ESCAPE.0 {
-                self.close_preview();
-            }
-            return true;
-        }
+        if !ctrl && self.panel_preview_key(vk) { return true; }
+        if self.preview.is_some() { return true; }
         match (ctrl, vk) {
             (true, 0x5A) => self.undo_shelf(),
             (false, key) if key == VK_F5.0 => self.refresh_shelf(),
-            (false, key) if key == VK_SPACE.0 => {
-                self.preview_hold = self.shelf_selection.first().copied().or(match self.hot {
-                    Some(Act::ShelfItem(i) | Act::ShelfPin(i) | Act::ShelfDel(i)) => Some(i),
-                    _ => None,
-                });
-                if self.preview_hold.is_some() {
-                    self.cancel_panel_tip();
-                    self.set_timer(T_SHELF_PREVIEW, 180);
-                }
-            }
             (true, 0x41) => {
                 self.shelf_selection = self.shelf_indices().collect();
                 self.shelf_anchor = self.shelf_selection.first().copied();
@@ -4381,18 +4416,9 @@ impl App {
         self.render();
     }
 
-    pub fn on_clipboard(&mut self) {
-        if sys::clipboard_excluded() {
-            return;
-        }
-        let Some(text) = sys::clipboard_text(self.hwnd) else {
-            return;
-        };
+    fn receive_clip_text(&mut self, text: String) {
         if self.ignore_clip.as_deref() == Some(text.as_str()) {
             self.ignore_clip = None;
-            return;
-        }
-        if text.trim().is_empty() {
             return;
         }
         if text.starts_with("http://") || text.starts_with("https://") {
@@ -4406,16 +4432,7 @@ impl App {
                 self.alert_swatch = h.swatch;
             }
         }
-        if self.pins.contains(&text) {
-            return; // already pinned
-        }
-        self.clips.retain(|c| *c != text);
-        self.clips.insert(0, text);
-        self.clips.truncate(20);
-        self.clip_scroll = 0;
-        if self.expanded && self.page == Page::Clipboard {
-            self.render();
-        }
+        self.remember_clip(text);
     }
 
     pub fn on_brightness(&mut self, supported: bool, percent: u32) {
@@ -4494,6 +4511,7 @@ impl App {
     }
 
     pub fn on_foreground(&mut self) {
+        self.preview_focus_changed();
         if self.modal_open || text_input::menu_open() || crate::tray_menu_open() { return; }
         self.update_call();
         self.update_foreground_visibility(unsafe { GetForegroundWindow() });
@@ -4704,7 +4722,7 @@ fn clip_hint(t: &str) -> Option<Hint> {
         return hint("Colour copied", None, Some(c));
     }
     let b = t.as_bytes();
-    if t.len() > 3 && b[0].is_ascii_alphabetic() && &t[1..3] == ":\\" && !t.contains('\n') && !t.contains('"') {
+    if t.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\" && !t.contains('\n') && !t.contains('"') {
         return hint("Path copied", Some(AlertAct::Reveal(t.to_string())), None);
     }
     None
@@ -4819,6 +4837,14 @@ mod smart_tests {
 
     fn msg(t: &str) -> Option<&'static str> {
         clip_hint(t).map(|h| h.msg)
+    }
+
+    #[test]
+    fn unicode_clipboard_hints_do_not_split_utf8() {
+        for text in ["a中文", "C📁", "A：文档", "eécole", "Aé\\x", "文档"] {
+            assert_eq!(msg(text), None);
+        }
+        assert_eq!(msg(r"C:\用户\文档📁"), Some("Path copied"));
     }
 
     #[test]
@@ -5577,10 +5603,14 @@ mod preview {
         app.recycle_available = Some(true);
         app.render();
         let cards: Vec<_> = app.hits.iter().filter(|hit| matches!(hit.act, Act::ControlCard(_))).collect();
-        assert_eq!(cards.len(), CONTROL_CARDS.len());
+        assert_eq!(cards.len(), CONTROL_CARDS.len()-1);
+        let region=app.rect_of(Act::Capture(false)).unwrap();
+        let full=app.rect_of(Act::Capture(true)).unwrap();
+        assert!(region.x+region.w<=full.x && region.y==full.y && region.w==full.w);
         assert!(cards.iter().all(|hit| hit.r.w == 176.0 && hit.r.h == 48.0));
-        assert_eq!(cards[2].r.y, cards[0].r.y);
-        assert!(cards[3].r.y > cards[2].r.y);
+        assert_eq!(region.cy(),cards[0].r.cy());
+        assert_eq!(cards[1].r.y, cards[0].r.y);
+        assert!(cards[2].r.y > cards[1].r.y);
         let recycle = Act::ControlCard(ControlCard::Recycle);
         assert!(app.rect_of(recycle).is_some());
         for state in [Some(false), None] {
@@ -5967,37 +5997,34 @@ mod preview {
         assert_eq!(a.shelf.len(),3);
         a.shelf_selection=vec![1];
         a.shelf_key(VK_SPACE.0, false);
-        assert!(a.preview.is_none());
-        a.release_preview_key();
-        a.on_timer(T_SHELF_PREVIEW);
-        assert!(a.preview.is_none());
-        a.shelf_key(VK_SPACE.0, false);
-        a.on_timer(T_SHELF_PREVIEW);
-        a.shelf_key(VK_SPACE.0, false);
         assert_eq!(a.preview.as_ref().unwrap().lines[0], "测试文本");
-        a.release_preview_key();
-        assert!(a.preview.is_none() && a.preview_hold.is_none());
+        a.preview_release(a.preview_hold.unwrap().wrapping_add(120));
+        assert!(a.preview.is_some());
+        a.shelf_key(VK_RIGHT.0,false);
+        assert_eq!(a.shelf_selection,[2]);
+        a.shelf_key(VK_LEFT.0,false);
+        assert_eq!(a.shelf_selection,[1]);
         a.shelf_key(VK_SPACE.0, false);
-        a.on_timer(T_SHELF_PREVIEW);
+        assert!(a.preview.is_none());
+        a.shelf_key(VK_SPACE.0, false);
+        a.preview_release(a.preview_hold.unwrap().wrapping_add(760));
+        assert!(a.preview.is_none());
+        a.shelf_key(VK_SPACE.0, false);
         assert!(a.context_menu(120, 130));
         assert!(a.preview.is_none() && a.preview_hold.is_none());
-        a.on_timer(T_SHELF_PREVIEW);
-        assert!(a.preview.is_none());
         a.shelf_key(VK_SPACE.0, false);
-        a.on_timer(T_SHELF_PREVIEW);
         a.on_kill_focus();
         assert!(a.preview.is_none() && a.preview_hold.is_none());
         a.shelf_add(vec![image.clone(),PathBuf::from(&profile).join("missing.txt").to_string_lossy().into_owned()]);
         a.shelf_selection=vec![3];
         a.shelf_key(VK_SPACE.0, false);
-        a.on_timer(T_SHELF_PREVIEW);
-        assert!(a.fullscreen_preview());
+        assert!(a.preview.as_ref().unwrap().full);
         assert!(!a.can_auto_close());
-        a.release_preview_key();
-        assert!(!a.fullscreen_preview());
+        a.preview_release(a.preview_hold.unwrap().wrapping_add(850));
+        assert!(a.preview.is_none());
         a.shelf_key(VK_SPACE.0, false);
-        a.on_timer(T_SHELF_PREVIEW);
-        assert!(a.fullscreen_preview());
+        a.shelf_key(VK_F11.0, false);
+        assert!(!a.preview.as_ref().unwrap().full);
         a.shelf_key(VK_ESCAPE.0, false);
         assert!(a.preview.is_none() && a.preview_hold.is_none());
         a.shelf_key(VK_F5.0,false);

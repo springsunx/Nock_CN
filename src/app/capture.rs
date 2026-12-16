@@ -1,0 +1,1411 @@
+//! A frozen virtual desktop for window/rectangle selection and clipboard image handling.
+use super::*;
+use std::{collections::HashMap, fs, mem::size_of};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STATFLAG_NONAME,
+    STATSTG, STREAM_SEEK_SET,
+};
+use windows::Win32::System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+
+pub(super) const T_CAPTURE: usize = 33;
+pub(super) const LIMIT: usize = 128 * 1024 * 1024;
+pub(super) const T_CLIP_RETRY: usize = 34;
+pub(super) const T_DRAG_CLEANUP: usize = 35;
+const CF_DIB: u32 = 8;
+const CF_DIBV5: u32 = 17;
+const CF_BITMAP: u32 = 2;
+pub(super) const PREFIX: &str = "\0截图:";
+const DIR: &str = "pinned-images";
+pub struct Frame {
+    w: i32,
+    h: i32,
+    // BMP file header + BITMAPINFOHEADER + top-down opaque BGRX scan lines.
+    bytes: Vec<u8>,
+    // The BMP view is opaque. Retain a transparent PNG for lossless export and preview.
+    alpha_png: Option<Vec<u8>>,
+}
+impl Frame {
+    fn new(w: i32, h: i32) -> Option<Self> {
+        if !(1..=32768).contains(&w) || !(1..=32768).contains(&h) {
+            return None;
+        }
+        let len = 54 + (w as usize) * (h as usize) * 4;
+        if len > LIMIT {
+            return None;
+        }
+        let mut b = Vec::new();
+        b.try_reserve_exact(len).ok()?;
+        b.resize(len, 0);
+        b[..2].copy_from_slice(b"BM");
+        for (off, n) in [
+            (2, len as i32),
+            (10, 54),
+            (14, 40),
+            (18, w),
+            (22, -h),
+            (26, 1 | (32 << 16)),
+            (34, len as i32 - 54),
+        ] {
+            b[off..off + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        Some(Self {
+            w,
+            h,
+            bytes: b,
+            alpha_png: None,
+        })
+    }
+    fn info(&self) -> BITMAPINFO {
+        BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: 40,
+                biWidth: self.w,
+                biHeight: -self.h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+    fn crop(&self, r: RECT) -> Option<Self> {
+        if r.left < 0 || r.top < 0 || r.right > self.w || r.bottom > self.h {
+            return None;
+        }
+        let mut result = Self::new(r.right - r.left, r.bottom - r.top)?;
+        let width = result.w as usize * 4;
+        for (i, out) in result.bytes[54..].chunks_exact_mut(width).enumerate() {
+            let at = 54 + ((r.top as usize + i) * self.w as usize + r.left as usize) * 4;
+            out.copy_from_slice(&self.bytes[at..at + width]);
+        }
+        Some(result)
+    }
+    fn bitmap(dc: HDC, bmp: HBITMAP) -> Option<Self> {
+        unsafe {
+            let mut b = BITMAP::default();
+            if GetObjectW(
+                bmp.into(),
+                size_of::<BITMAP>() as i32,
+                Some((&mut b as *mut BITMAP).cast()),
+            ) == 0
+            {
+                return None;
+            }
+            let mut frame = Self::new(b.bmWidth, b.bmHeight)?;
+            let mut info = frame.info();
+            let n = GetDIBits(
+                dc,
+                bmp,
+                0,
+                b.bmHeight as u32,
+                Some(frame.bytes[54..].as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            (n == b.bmHeight).then_some(frame)
+        }
+    }
+    fn desktop(r: RECT) -> Option<Self> {
+        unsafe {
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            if w <= 0 || h <= 0 || (w as i64 * h as i64) > (LIMIT as i64 - 54) / 4 {
+                return None;
+            }
+            let _ = DwmFlush();
+            let dc = GetDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let mem = CreateCompatibleDC(Some(dc));
+            let bmp = CreateCompatibleBitmap(dc, w, h);
+            let frame = if !bmp.is_invalid() && !mem.is_invalid() {
+                let prev = SelectObject(mem, bmp.into());
+                let ok = BitBlt(mem, 0, 0, w, h, Some(dc), r.left, r.top, SRCCOPY | CAPTUREBLT).is_ok();
+                SelectObject(mem, prev);
+                if ok {
+                    Self::bitmap(dc, bmp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, dc);
+            frame
+        }
+    }
+    // GetDIBits supplies BGRX, not BGRA. Ignore the padding channel even
+    // when a driver fills it with zero. Each 24-bit row ends on a DWORD.
+    fn bgr(&self) -> Vec<u8> {
+        let width = self.w as usize;
+        let stride = (width * 3 + 3) & !3;
+        let mut bgr = vec![0; 40 + stride * self.h as usize];
+        bgr[..40].copy_from_slice(&self.bytes[14..54]);
+        bgr[8..12].copy_from_slice(&self.h.to_le_bytes());
+        bgr[14..16].copy_from_slice(&24u16.to_le_bytes());
+        bgr[20..24].copy_from_slice(&(stride as u32 * self.h as u32).to_le_bytes());
+        for (row, src) in bgr[40..]
+            .chunks_exact_mut(stride)
+            .zip(self.bytes[54..].chunks_exact(width * 4))
+        {
+            for (dst, pixel) in row.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                dst.copy_from_slice(&pixel[..3]);
+            }
+        }
+        bgr
+    }
+    fn size(&self) -> usize {
+        self.bytes.len() + self.alpha_png.as_ref().map_or(0, Vec::len)
+    }
+    pub(super) fn preview_bytes(&self) -> &[u8] {
+        self.alpha_png.as_deref().unwrap_or(&self.bytes)
+    }
+    fn png(&self, wic: &IWICImagingFactory) -> Option<Vec<u8>> {
+        self.alpha_png
+            .clone()
+            .or_else(|| encode_png(wic, self.w as u32, self.h as u32, &self.bgr()[40..], false))
+    }
+    fn from_png(wic: &IWICImagingFactory, bytes: &[u8], budget: usize) -> Option<Self> {
+        unsafe {
+            let stream = SHCreateMemStream(Some(bytes))?;
+            let decoder = wic
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()?;
+            if decoder.GetContainerFormat().ok()? != GUID_ContainerFormatPng {
+                return None;
+            }
+            let source = decoder.GetFrame(0).ok()?;
+            let (mut w, mut h) = (0, 0);
+            source.GetSize(&mut w, &mut h).ok()?;
+            if w > 32768 || h > 32768 || 54 + 4 * w as usize * h as usize > budget {
+                return None;
+            }
+            let mut frame = Frame::new(w as i32, h as i32)?;
+            let conv = wic.CreateFormatConverter().ok()?;
+            conv.Initialize(
+                &source,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+            conv.CopyPixels(std::ptr::null(), w * 4, &mut frame.bytes[54..]).ok()?;
+            if frame.bytes[54..].chunks_exact(4).any(|p| p[3] != 255) {
+                let transparent = encode_png(wic, w, h, &frame.bytes[54..], true)?;
+                if frame.bytes.len() + transparent.len() > budget {
+                    return None;
+                }
+                frame.alpha_png = Some(transparent);
+            }
+            Some(frame)
+        }
+    }
+
+    // Common 24-bit BGR and 32-bit BGRX DIBs, including Qt's bottom-up
+    // screenshots. Other palettes, masks and compression go through Windows.
+    fn from_dib(data: &[u8]) -> Option<Self> {
+        let word = |i| Some(u16::from_le_bytes(data.get(i..i + 2)?.try_into().ok()?));
+        let int = |i| Some(i32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?));
+        let header = int(0)?;
+        let (w, height) = (int(4)?, int(8)?);
+        let h = height.checked_abs()?;
+        if !matches!(header, 40 | 52 | 56 | 108 | 124)
+            || word(12)? != 1
+            || int(32)? != 0
+            || !(1..=32768).contains(&w)
+            || !(1..=32768).contains(&h)
+            || (header == 124 && int(116)? != 0)
+        {
+            return None;
+        }
+        let mut offset = header as usize;
+        let channels = match (word(14)?, int(16)?) {
+            (24, 0) => 3,
+            (32, 0) => 4,
+            (32, 3) if (int(40)?, int(44)?, int(48)?) == (0xff0000, 0xff00, 0xff) => {
+                offset = offset.max(52);
+                4
+            }
+            _ => return None,
+        };
+        let stride = (w as usize * channels + 3) & !3;
+        let len = stride.checked_mul(h as usize)?;
+        let rows = data.get(offset..offset.checked_add(len)?)?;
+        let mut frame = Self::new(w, h)?;
+        for (y, src) in rows.chunks_exact(stride).enumerate() {
+            let row = if height > 0 { h as usize - 1 - y } else { y };
+            let start = 54 + row * w as usize * 4;
+            let dst = &mut frame.bytes[start..start + w as usize * 4];
+            if channels == 4 {
+                dst.copy_from_slice(src);
+            } else {
+                for (pixel, bgr) in dst.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+                    pixel[..3].copy_from_slice(bgr);
+                }
+            }
+        }
+        Some(frame)
+    }
+
+    // Validate the notification again after acquiring the clipboard. Delayed
+    // rendering can advance the sequence number while GetClipboardData runs.
+    fn read_format<T>(owner: HWND, seq: u32, id: u32, read: impl FnOnce(HANDLE) -> Option<T>) -> Option<(T, u32)> {
+        unsafe {
+            if id == 0 || IsClipboardFormatAvailable(id).is_err() {
+                return None;
+            }
+            OpenClipboard(Some(owner)).ok()?;
+            let result = if GetClipboardSequenceNumber() == seq && !sys::clipboard_excluded() {
+                GetClipboardData(id)
+                    .ok()
+                    .and_then(read)
+                    .map(|item| (item, GetClipboardSequenceNumber()))
+            } else {
+                None
+            };
+            let _ = CloseClipboard();
+            result
+        }
+    }
+
+    fn clipboard_image(owner: HWND, wic: &IWICImagingFactory, mut seq: u32) -> Option<(Self, u32)> {
+        // Copy only the current candidate. Decoding takes place after CloseClipboard.
+        let copy = |h: HANDLE| unsafe {
+            let mem = HGLOBAL(h.0);
+            let len = GlobalSize(mem);
+            if !(8..=LIMIT).contains(&len) {
+                return None;
+            }
+            let ptr = GlobalLock(mem);
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec();
+            let _ = GlobalUnlock(mem);
+            Some(bytes)
+        };
+        let result = Self::decode_formats(wic, seq, |s, id| {
+            let read = Self::read_format(owner, s, id, copy)?;
+            seq = read.1;
+            Some(read)
+        });
+        result.or_else(|| {
+            Self::read_format(owner, seq, CF_BITMAP, |h| unsafe {
+                let dc = GetDC(None);
+                let f = Self::bitmap(dc, HBITMAP(h.0));
+                ReleaseDC(None, dc);
+                f
+            })
+        })
+    }
+
+    fn decode_formats(
+        wic: &IWICImagingFactory,
+        mut seq: u32,
+        mut read: impl FnMut(u32, u32) -> Option<(Vec<u8>, u32)>,
+    ) -> Option<(Self, u32)> {
+        let formats = unsafe {
+            [
+                RegisterClipboardFormatW(w!("PNG")),
+                RegisterClipboardFormatW(w!("image/png")),
+                CF_DIB,
+                CF_DIBV5,
+            ]
+        };
+        for id in formats {
+            let Some((data, rendered)) = read(seq, id) else {
+                continue;
+            };
+            seq = rendered;
+            let frame = if matches!(id, CF_DIB | CF_DIBV5) {
+                Self::from_dib(&data)
+            } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                Self::from_png(wic, &data, LIMIT)
+            } else {
+                None
+            };
+            if let Some(frame) = frame {
+                return Some((frame, seq));
+            }
+        }
+        None
+    }
+}
+
+// Input is top-down BGR. Windows Imaging Component writes a real RGB PNG
+// in memory, without starting a helper or creating a temporary screenshot.
+fn encode_png(wic: &IWICImagingFactory, w: u32, h: u32, pixels: &[u8], alpha: bool) -> Option<Vec<u8>> {
+    unsafe {
+        let stream = SHCreateMemStream(None)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).ok()?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let mut output = None;
+        encoder.CreateNewFrame(&mut output, std::ptr::null_mut()).ok()?;
+        let output = output?;
+        output.Initialize(None).ok()?;
+        output.SetSize(w, h).ok()?;
+        let desired = if alpha {
+            GUID_WICPixelFormat32bppBGRA
+        } else {
+            GUID_WICPixelFormat24bppBGR
+        };
+        let mut format = desired;
+        output.SetPixelFormat(&mut format).ok()?;
+        if format != desired {
+            return None;
+        }
+        output
+            .WritePixels(h, if alpha { w * 4 } else { (w * 3 + 3) & !3 }, pixels)
+            .ok()?;
+        output.Commit().ok()?;
+        encoder.Commit().ok()?;
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        if stat.cbSize == 0 || stat.cbSize > LIMIT as u64 {
+            return None;
+        }
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut png = vec![0; stat.cbSize as usize];
+        let mut read = 0;
+        stream
+            .Read(png.as_mut_ptr().cast(), png.len() as u32, Some(&mut read))
+            .ok()
+            .ok()?;
+        (read as usize == png.len()).then_some(png)
+    }
+}
+
+struct ClipboardImage {
+    dib: Vec<u8>,
+    png: Option<Vec<u8>>,
+}
+
+impl ClipboardImage {
+    fn prepare(frame: &Frame, wic: Option<&IWICImagingFactory>) -> Self {
+        let mut dib = frame.bgr();
+        let png = frame
+            .alpha_png
+            .clone()
+            .or_else(|| wic.and_then(|wic| encode_png(wic, frame.w as u32, frame.h as u32, &dib[40..], false)));
+        // Positive-height, bottom-up DIB for readers that reject top-down bitmaps.
+        let stride = (frame.w as usize * 3 + 3) & !3;
+        let (top, bottom) = dib[40..].split_at_mut(stride * (frame.h as usize / 2));
+        for (a, b) in top.chunks_exact_mut(stride).zip(bottom.rchunks_exact_mut(stride)) {
+            a.swap_with_slice(b);
+        }
+        Self { dib, png }
+    }
+
+    fn on_capture_thread(frame: &Frame) -> Self {
+        unsafe {
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                return Self::prepare(frame, None);
+            }
+            let wic: Option<IWICImagingFactory> =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
+            let image = Self::prepare(frame, wic.as_ref());
+            drop(wic);
+            CoUninitialize();
+            image
+        }
+    }
+
+    fn blocks(&self) -> Vec<ClipBlock> {
+        let mut blocks = Vec::with_capacity(3);
+        if let Some(png) = &self.png {
+            for name in [w!("PNG"), w!("image/png")] {
+                let format = unsafe { RegisterClipboardFormatW(name) };
+                if let Some(block) = ClipBlock::new(format, png) {
+                    blocks.push(block)
+                }
+            }
+        }
+        if let Some(block) = ClipBlock::new(CF_DIB, &self.dib) {
+            blocks.push(block)
+        }
+        blocks
+    }
+
+    fn put(&self, owner: HWND) -> Option<u32> {
+        // Allocate before opening or clearing the clipboard. One successful
+        // format is sufficient; never skip the fallback after publishing PNG.
+        let mut blocks = self.blocks();
+        unsafe {
+            if blocks.is_empty() || OpenClipboard(Some(owner)).is_err() {
+                return None;
+            }
+            let mut wrote = false;
+            if EmptyClipboard().is_ok() {
+                for block in &mut blocks {
+                    if SetClipboardData(block.format, Some(HANDLE(block.mem.0))).is_ok() {
+                        block.mem = HGLOBAL::default();
+                        wrote = true;
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+            wrote.then(|| GetClipboardSequenceNumber())
+        }
+    }
+}
+
+// Each successful SetClipboardData transfers a distinct movable block to Windows.
+struct ClipBlock {
+    format: u32,
+    mem: HGLOBAL,
+}
+impl ClipBlock {
+    fn new(format: u32, bytes: &[u8]) -> Option<Self> {
+        if format == 0 || bytes.is_empty() {
+            return None;
+        }
+        unsafe {
+            let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()).ok()?;
+            let block = Self { format, mem };
+            let ptr = GlobalLock(mem);
+            if ptr.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
+            let _ = GlobalUnlock(mem);
+            Some(block)
+        }
+    }
+}
+impl Drop for ClipBlock {
+    fn drop(&mut self) {
+        if !self.mem.is_invalid() {
+            unsafe {
+                let _ = GlobalFree(Some(self.mem));
+            }
+        }
+    }
+}
+
+fn bounded(mut r: RECT, b: RECT) -> Option<RECT> {
+    r.left = r.left.max(b.left);
+    r.right = r.right.min(b.right);
+    r.top = r.top.max(b.top);
+    r.bottom = r.bottom.min(b.bottom);
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+fn selection(a: POINT, b: POINT) -> RECT {
+    RECT {
+        left: a.x.min(b.x),
+        right: a.x.max(b.x),
+        top: a.y.min(b.y),
+        bottom: a.y.max(b.y),
+    }
+}
+unsafe extern "system" fn windows_above(h: HWND, lp: LPARAM) -> BOOL {
+    if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && h != GetShellWindow() {
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+        let mut r = RECT::default();
+        if cloaked == 0
+            && (DwmGetWindowAttribute(
+                h,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut r as *mut RECT).cast(),
+                size_of::<RECT>() as _,
+            )
+            .is_ok()
+                || GetWindowRect(h, &mut r).is_ok())
+            && r.right - r.left > 2
+            && r.bottom - r.top > 2
+        {
+            (*(lp.0 as *mut Vec<RECT>)).push(r)
+        }
+    }
+    BOOL(1)
+}
+struct Picker {
+    frame: Frame,
+    windows: Vec<RECT>,
+    origin: Option<POINT>,
+    area: Option<RECT>,
+    finished: bool,
+}
+impl Picker {
+    fn at(&self, p: POINT) -> Option<RECT> {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: self.frame.w,
+            bottom: self.frame.h,
+        };
+        if let Some(a) = self.origin {
+            if (a.x - p.x).abs().max((a.y - p.y).abs()) >= 4 {
+                return bounded(selection(a, p), bounds);
+            }
+        }
+        self.windows
+            .iter()
+            .copied()
+            .find(|r| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)
+    }
+    unsafe fn paint(&self, h: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(h, &mut ps);
+        let f = &self.frame;
+        StretchDIBits(
+            dc,
+            0,
+            0,
+            f.w,
+            f.h,
+            0,
+            0,
+            f.w,
+            f.h,
+            Some(f.bytes[54..].as_ptr().cast()),
+            &f.info(),
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        if let Some(mut r) = self.area {
+            let brush = CreateSolidBrush(COLORREF(0x0066dfff));
+            for _ in 0..3 {
+                FrameRect(dc, &r, brush);
+                r.left += 1;
+                r.top += 1;
+                r.right -= 1;
+                r.bottom -= 1;
+            }
+            let _ = DeleteObject(brush.into());
+        }
+        let _ = EndPaint(h, &ps);
+    }
+    unsafe fn pick(mut self, bounds: RECT) -> Option<Frame> {
+        let class = w!("NockRegionPick");
+        let inst = GetModuleHandleW(None).ok()?.into();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(picker_proc),
+            hInstance: inst,
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_CROSS).ok()?,
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return None;
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class,
+            w!(""),
+            WS_POPUP,
+            bounds.left,
+            bounds.top,
+            self.frame.w,
+            self.frame.h,
+            None,
+            None,
+            Some(inst),
+            None,
+        )
+        .ok()?;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut self as *mut Self as isize);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_ok() {
+            cursor.x -= bounds.left;
+            cursor.y -= bounds.top;
+            self.area = self.at(cursor);
+        }
+        let mut msg = MSG::default();
+        while !self.finished && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            DispatchMessageW(&msg);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hwnd);
+        if !self.finished {
+            return None;
+        }
+        self.area.and_then(|r| self.frame.crop(r))
+    }
+}
+unsafe extern "system" fn picker_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Picker;
+    if ptr.is_null() {
+        return DefWindowProcW(h, m, w, l);
+    }
+    let p = POINT {
+        x: l.0 as i16 as i32,
+        y: (l.0 >> 16) as i16 as i32,
+    };
+    match m {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => (*ptr).paint(h),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+            if m == WM_LBUTTONDOWN {
+                (*ptr).origin = Some(p);
+                SetCapture(h);
+            }
+            let area = (*ptr).at(p);
+            if (*ptr).area != area {
+                (*ptr).area = area;
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+        WM_LBUTTONUP if (*ptr).origin.is_some() => {
+            (*ptr).area = (*ptr).at(p);
+            (*ptr).finished = (*ptr).area.is_some();
+            (*ptr).origin = None;
+            let _ = ReleaseCapture();
+        }
+        WM_KEYDOWN if w.0 == VK_ESCAPE.0 as usize => {
+            (*ptr).area = None;
+            (*ptr).finished = true
+        }
+        WM_CLOSE | WM_KILLFOCUS | WM_RBUTTONDOWN => {
+            (*ptr).area = None;
+            (*ptr).finished = true;
+            // A sent focus message can arrive while GetMessageW is waiting.
+            let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        _ => return DefWindowProcW(h, m, w, l),
+    }
+    LRESULT(0)
+}
+fn capture(monitor: RECT, full: bool) -> std::result::Result<Option<Frame>, ()> {
+    unsafe {
+        if full {
+            return Frame::desktop(monitor).map(Some).ok_or(());
+        }
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let bounds = RECT {
+            left: x,
+            top: y,
+            right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        };
+        let frame = Frame::desktop(bounds).ok_or(())?;
+        let mut windows = Vec::<RECT>::new();
+        let _ = EnumWindows(Some(windows_above), LPARAM(&mut windows as *mut _ as isize));
+        windows = windows
+            .into_iter()
+            .filter_map(|r| bounded(r, bounds))
+            .map(|r| RECT {
+                left: r.left - x,
+                top: r.top - y,
+                right: r.right - x,
+                bottom: r.bottom - y,
+            })
+            .collect();
+        let picker = Picker {
+            frame,
+            windows,
+            origin: None,
+            area: None,
+            finished: false,
+        };
+        Ok(picker.pick(bounds))
+    }
+}
+
+pub struct Picture {
+    pub thumb: Option<ID2D1Bitmap>,
+    pub label: String,
+    pub(super) frame: Frame,
+}
+impl Picture {
+    fn new(gfx: &Gfx, frame: Frame, kind: &str) -> Self {
+        let thumb = gfx.thumbnail(frame.preview_bytes(), 112).ok();
+        Self {
+            thumb,
+            label: format!("{kind}   {} × {}", frame.w, frame.h),
+            frame,
+        }
+    }
+}
+// WM_DROPFILES can be delivered after SHDoDragDrop has returned. Keep the
+// exported copy around briefly, independent of the history and pinned files.
+struct DragPng {
+    path: PathBuf,
+    stamp: fs::Metadata,
+    started: Instant,
+}
+
+impl DragPng {
+    fn create(name: &str, png: &[u8]) -> Option<Self> {
+        use std::io::Write;
+        if Path::new(name).file_name()? != name || !name.ends_with(".png") {
+            return None;
+        }
+        let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }.ok()?;
+        let dir = std::env::temp_dir().join(format!("Nock-{id:?}"));
+        fs::create_dir(&dir).ok()?;
+        let path = dir.join(name);
+        let Ok(mut file) = fs::File::create_new(&path) else {
+            let _ = fs::remove_dir(dir);
+            return None;
+        };
+        let result = file.write_all(png);
+        drop(file);
+        if let Ok(stamp) = result.and_then(|_| fs::metadata(&path)) {
+            Some(Self { path, stamp, started: Instant::now() })
+        } else {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_dir(dir);
+            None
+        }
+    }
+}
+
+impl Drop for DragPng {
+    fn drop(&mut self) {
+        // Leave a file edited or replaced by the receiving app alone.
+        if let Ok(now) = fs::symlink_metadata(&self.path) {
+            if now.is_file() && now.len() == self.stamp.len()
+                && now.created().ok() == self.stamp.created().ok()
+                && now.modified().ok() == self.stamp.modified().ok()
+            {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+        if let Some(dir) = self.path.parent() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+type Outcome = std::result::Result<Option<(Frame, ClipboardImage)>, ()>;
+#[derive(Default)]
+pub struct Pictures {
+    pub items: HashMap<String, Picture>,
+    rx: Option<Receiver<Outcome>>,
+    saved_seq: Option<u32>,
+    received_seq: Option<u32>,
+    incoming: Option<(u32, usize)>,
+    exports: Vec<DragPng>,
+    pending: Option<(Frame, ClipboardImage)>,
+    retries: u32,
+}
+impl Pictures {
+    fn take_retry(&mut self, current: u32) -> Option<(u32, usize)> {
+        self.incoming.take().filter(|&(seq, _)| seq == current)
+    }
+}
+fn pinned_path(key: &str) -> Option<PathBuf> {
+    let id = key.strip_prefix(PREFIX)?.parse::<u128>().ok()?;
+    Some(store::data_dir().join(DIR).join(format!("{id}.png")))
+}
+impl App {
+    pub fn capturing(&self) -> bool {
+        self.pictures.rx.is_some()
+    }
+    pub(super) fn restore_clip_image(&mut self, key: &str, png: &[u8], budget: usize) -> Option<usize> {
+        let frame = Frame::from_png(&self.gfx.wic, png, budget)?;
+        let size = frame.size();
+        self.pictures
+            .items
+            .insert(key.to_owned(), Picture::new(&self.gfx, frame, "图片"));
+        Some(size)
+    }
+
+    pub fn load_pictures(&mut self) {
+        let mut sum = 0;
+        self.pins.retain(|k| {
+            if !k.starts_with('\0') || super::history::file_paths(k).is_some() {
+                return true;
+            }
+            let Some(path) = pinned_path(k) else { return false };
+            // Older releases pinned our 32-bit top-down BMPs.
+            let path = if path.exists() {
+                path
+            } else {
+                path.with_extension("bmp")
+            };
+            let Ok(m) = fs::metadata(&path) else { return false };
+            if m.len() > LIMIT as u64 {
+                return false;
+            }
+            let Ok(bytes) = fs::read(path) else { return false };
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                let Some(frame) = Frame::from_png(&self.gfx.wic, &bytes, LIMIT - sum) else {
+                    return false;
+                };
+                sum += frame.size();
+                self.pictures
+                    .items
+                    .insert(k.clone(), Picture::new(&self.gfx, frame, "图片"));
+                return true;
+            }
+            if bytes.len() < 54 || bytes.len() > LIMIT - sum {
+                return false;
+            }
+            let val = |i: usize| i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+            let (w, h) = (val(18), val(22).saturating_neg());
+            if !(1..=32768).contains(&w) || !(1..=32768).contains(&h) || bytes.len() != 54 + 4 * w as usize * h as usize
+            {
+                return false;
+            }
+            if bytes[..2] != *b"BM" || val(10) != 54 || val(14) != 40 || val(26) != 1 | (32 << 16) || val(30) != 0 {
+                return false;
+            }
+            sum += bytes.len();
+            self.pictures.items.insert(
+                k.clone(),
+                Picture::new(
+                    &self.gfx,
+                    Frame {
+                        bytes,
+                        w,
+                        h,
+                        alpha_png: None,
+                    },
+                    "图片",
+                ),
+            );
+            true
+        });
+    }
+    pub(super) fn pin_picture(&self, k: &str) -> bool {
+        let Some(pic) = self.pictures.items.get(k) else {
+            return true;
+        };
+        let Some(path) = pinned_path(k) else { return false };
+        let current: usize = self
+            .pins
+            .iter()
+            .filter_map(|p| self.pictures.items.get(p))
+            .map(|p| p.frame.size())
+            .sum();
+        if current + pic.frame.size() > LIMIT {
+            return false;
+        }
+        let Some(png) = pic.frame.png(&self.gfx.wic) else {
+            return false;
+        };
+        let tmp = path.with_extension("tmp");
+        fs::create_dir_all(store::data_dir().join(DIR))
+            .and_then(|_| fs::write(&tmp, &png))
+            .and_then(|_| fs::rename(&tmp, path))
+            .is_ok()
+    }
+    pub(super) fn unpin_picture(&self, k: &str) {
+        if let Some(path) = pinned_path(k) {
+            let _ = fs::remove_file(path.with_extension("bmp"));
+            let _ = fs::remove_file(path);
+        }
+    }
+    pub(super) fn trim_clips(&mut self) {
+        self.clips.truncate(self.cfg.clip_limit);
+        let mut sum = 0;
+        self.clips.retain(|k| {
+            if let Some(p) = self.pictures.items.get(k) {
+                sum += p.frame.size();
+                return sum <= LIMIT;
+            }
+            true
+        });
+        self.pictures
+            .items
+            .retain(|k, _| self.clips.contains(k) || self.pins.contains(k));
+    }
+    #[cfg(test)]
+    pub(super) fn sample_picture(&mut self) {
+        let mut frame = Frame::new(160, 96).unwrap();
+        for (i, pixel) in frame.bytes[54..].chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % 160) as i32, (i / 160) as i32);
+            let color = if y > 63 + (x - 100).abs() / 5 - 16 {
+                [65, 60, 38, 255]
+            } else if y > 35 + (x - 46).abs() / 2 {
+                [110, 92, 66, 255]
+            } else if (x - 103).pow(2) + (y - 32).pow(2) < 196 {
+                [165, 222, 255, 255]
+            } else {
+                [155, 144 + y as u8, 174 + y as u8, 255]
+            };
+            pixel.copy_from_slice(&color);
+        }
+        self.add_picture(frame, "截图", None);
+    }
+
+    fn add_picture(&mut self, frame: Frame, kind: &str, png: Option<&[u8]>) {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let key = format!("{PREFIX}{id}");
+        self.pictures
+            .items
+            .insert(key.clone(), Picture::new(&self.gfx, frame, kind));
+        self.clips.insert(0, key.clone());
+        self.trim_clips();
+        self.persist_history(png.map(|data| (key.as_str(), data)));
+        self.clip_scroll = 0;
+        if self.expanded && self.page == Page::Clipboard {
+            self.render()
+        }
+    }
+    pub fn on_clipboard(&mut self) {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if self.pictures.incoming.is_some_and(|(s, _)| s == seq) {
+            return;
+        }
+        if self.pictures.incoming.take().is_some() {
+            self.kill_timer(T_CLIP_RETRY);
+        }
+        self.receive_clipboard(seq, 0);
+    }
+
+    pub(super) fn retry_clipboard(&mut self) {
+        self.kill_timer(T_CLIP_RETRY);
+        if let Some((seq, attempt)) = self.pictures.take_retry(unsafe { GetClipboardSequenceNumber() }) {
+            self.receive_clipboard(seq, attempt);
+        }
+    }
+
+    fn receive_clipboard(&mut self, seq: u32, attempt: usize) {
+        if self.pictures.saved_seq == Some(seq) || self.pictures.received_seq == Some(seq) || sys::clipboard_excluded()
+        {
+            return;
+        }
+        let has = |id| id != 0 && unsafe { IsClipboardFormatAvailable(id) }.is_ok();
+        let named = |name| has(unsafe { RegisterClipboardFormatW(name) });
+        let screenshot = named(w!("WeChatScreenshotFormat"));
+        // WeChat may offer text or other private formats alongside the image.
+        // Keep normal file / URL / text precedence for other applications.
+        if !screenshot {
+            if self.capture_file_list() {
+                return;
+            }
+            if let Some(text) = sys::clipboard_text(self.hwnd).filter(|s| !s.trim().is_empty()) {
+                self.receive_clip_text(text);
+                return;
+            }
+        }
+        if !screenshot
+            && !has(CF_DIB)
+            && !has(CF_DIBV5)
+            && !has(CF_BITMAP)
+            && !named(w!("PNG"))
+            && !named(w!("image/png"))
+        {
+            return;
+        }
+        let image = Frame::clipboard_image(self.hwnd, &self.gfx.wic, seq);
+        self.finish_image_read(seq, attempt, screenshot, image);
+    }
+
+    fn finish_image_read(&mut self, seq: u32, attempt: usize, screenshot: bool, image: Option<(Frame, u32)>) {
+        if let Some((frame, rendered)) = image {
+            self.pictures.received_seq = Some(rendered);
+            self.add_picture(frame, if screenshot { "微信截图" } else { "图片" }, None);
+        } else if let Some(&delay) = [40, 80, 160, 320, 500].get(attempt) {
+            // Another listener can have the clipboard open when Windows notifies
+            // us. Never sleep in the window procedure or retry a superseded copy.
+            self.pictures.incoming = Some((seq, attempt + 1));
+            self.set_timer(T_CLIP_RETRY, delay);
+        }
+    }
+    pub(super) fn picture_png(&self, key: &str) -> Option<Vec<u8>> {
+        self.pictures.items.get(key)?.frame.png(&self.gfx.wic)
+    }
+    pub(crate) fn clean_drag_images(&mut self, exiting: bool) {
+        self.pictures.exports.retain(|e| !exiting && (self.shelf_out || e.started.elapsed().as_secs() < 120));
+        if self.pictures.exports.is_empty() {
+            self.kill_timer(T_DRAG_CLEANUP);
+        }
+    }
+
+    pub(super) fn picture_drag(&mut self, key: &str, name: &str) -> Option<windows::Win32::System::Com::IDataObject> {
+        let pic = self.pictures.items.get(key)?;
+        let image = ClipboardImage::prepare(&pic.frame, Some(&self.gfx.wic));
+        let png = image.png.as_deref()?;
+        let export = DragPng::create(name, png);
+        let data = crate::shelf::image_data(name, png, &image.dib, export.as_ref().map(|e| e.path.as_path())).ok()?;
+        if let Some(export) = export {
+            if self.pictures.exports.is_empty() {
+                self.set_timer(T_DRAG_CLEANUP, 30_000);
+            }
+            self.pictures.exports.push(export);
+        }
+        Some(data)
+    }
+    pub(super) fn copy_clip(&mut self, k: &str) -> bool {
+        if let Some(paths) = super::history::file_paths(k) {
+            if !paths.iter().all(|p| Path::new(p).exists()) {
+                self.modal_open = true;
+                crate::forms::warn(self.hwnd, "部分文件已移动或删除，请检查路径。");
+                self.modal_open = false;
+                return false;
+            }
+            if !crate::shelf::copy_files(&paths) {
+                return false;
+            }
+            self.pictures.saved_seq = Some(unsafe { GetClipboardSequenceNumber() });
+            return true;
+        }
+        if let Some(p) = self.pictures.items.get(k) {
+            self.pictures.saved_seq = ClipboardImage::prepare(&p.frame, Some(&self.gfx.wic)).put(self.hwnd);
+            return self.pictures.saved_seq.is_some();
+        }
+        if sys::set_clipboard_text(self.hwnd, k) {
+            self.ignore_clip = Some(k.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+    pub(crate) fn capture_screen(&mut self, full: bool) {
+        if self.modal_open || self.capturing() || self.pictures.pending.is_some() {
+            return;
+        }
+        self.close_pop();
+        self.cancel_panel_tip();
+        self.close_preview();
+        self.pinned = false;
+        self.set_expanded(false);
+        self.kill_timer(T_HOVER);
+        self.mouse_down = false;
+        self.modal_open = true;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            if let Some(b) = &self.bar {
+                let _ = ShowWindow(b.hwnd, SW_HIDE);
+            }
+            if let Some(b) = &self.buddy {
+                let _ = ShowWindow(b.hwnd, SW_HIDE);
+            }
+            if let Some(b) = &self.stage {
+                let _ = ShowWindow(b.hwnd, SW_HIDE);
+            }
+        }
+        let monitor = self.mon;
+        let (tx, rx) = mpsc::channel();
+        self.pictures.rx = Some(rx);
+        let _ = std::thread::Builder::new().name("nock-capture".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(65));
+            let result = capture(monitor, full).map(|frame| {
+                frame.map(|frame| {
+                    let image = ClipboardImage::on_capture_thread(&frame);
+                    (frame, image)
+                })
+            });
+            let _ = tx.send(result);
+        });
+        self.set_timer(T_CAPTURE, 35);
+    }
+    pub(super) fn poll_capture(&mut self) {
+        let result = if let Some(frame) = self.pictures.pending.take() {
+            Ok(Some(frame))
+        } else if let Some(rx) = &self.pictures.rx {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err(()),
+                Ok(result) => result,
+            }
+        } else {
+            self.kill_timer(T_CAPTURE);
+            return;
+        };
+        let notice = match result {
+            Ok(Some((frame, image))) => {
+                if let Some(seq) = image.put(self.hwnd) {
+                    self.pictures.saved_seq = Some(seq);
+                    self.add_picture(frame, "截图", image.png.as_deref());
+                    Some("已保存到剪贴板")
+                } else if self.pictures.retries < 8 {
+                    self.pictures.retries += 1;
+                    self.pictures.pending = Some((frame, image));
+                    return;
+                } else {
+                    Some("剪贴板忙，截图未复制")
+                }
+            }
+            Ok(None) => None,
+            Err(_) => Some("截图失败"),
+        };
+        self.pictures.retries = 0;
+        self.pictures.rx = None;
+        self.kill_timer(T_CAPTURE);
+        self.modal_open = false;
+        self.peek = false;
+        if let Some(msg) = notice {
+            self.alert_msg = msg;
+            self.alert_act = None;
+            self.alert_swatch = None;
+            self.alert_label.clear();
+            self.alert_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+            self.alert_start = None;
+            if self.cfg.auto_hide || self.fs_peekable || self.smart_hit {
+                self.peek = true;
+                self.set_timer(T_PEEK, 2100);
+            }
+        }
+        self.on_foreground();
+        let (w, h) = self.target_size();
+        self.sw = Spring::new(w);
+        self.sh = Spring::new(h);
+        self.sync_bar();
+        self.retarget();
+        self.render();
+        if !self.hidden {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires Windows and isolated NOCK_TEST_APPDATA"]
+    fn synthetic_picture_history() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut a = App::new(HWND::default(), 1.).unwrap();
+        let mut frame = Frame::new(80, 40).unwrap();
+        frame.bytes[54..].fill(200);
+        a.add_picture(frame, "截图", None);
+        let k = a.clips[0].clone();
+        assert!(a.pictures.items[&k].thumb.is_some());
+        a.do_act(Act::ClipPin(0), 0.);
+        let path = pinned_path(&k).unwrap();
+        assert!(fs::read(&path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        let old_key = format!("{PREFIX}42");
+        let old_path = pinned_path(&old_key).unwrap().with_extension("bmp");
+        fs::write(&old_path, &a.pictures.items[&k].frame.bytes).unwrap();
+        a.pins.push(old_key.clone());
+        store::save_pins(&a.pins);
+        a.do_act(Act::ClipClear, 0.);
+        a.pictures.items.clear();
+        a.pins = store::load_pins();
+        a.load_pictures();
+        assert!(a.pictures.items[&k].thumb.is_some());
+        assert_eq!(a.pictures.items[&k].frame.bytes[54], 200);
+        a.do_act(Act::ClipDel(0), 0.);
+        assert!(!path.exists());
+        assert!(a.pictures.items[&old_key].thumb.is_some());
+        a.do_act(Act::ClipDel(0), 0.);
+        assert!(!old_path.exists() && a.pictures.items.is_empty());
+    }
+    #[test]
+    fn dib_clipboard_orientations_padding_and_bounds() {
+        let mut frame = Frame::new(3, 2).unwrap();
+        for (n, p) in frame.bytes[54..].chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[n as u8, 45, 230, 0]);
+        }
+        let bottom = ClipboardImage::prepare(&frame, None).dib;
+        assert_eq!(Frame::from_dib(&bottom).unwrap().bytes, frame.bytes);
+        assert_eq!(Frame::from_dib(&frame.bytes[14..]).unwrap().bytes, frame.bytes);
+        for length in 0..bottom.len() {
+            assert!(Frame::from_dib(&bottom[..length]).is_none());
+        }
+        let mut v5 = vec![0u8; 124];
+        v5[..40].copy_from_slice(&frame.bytes[14..54]);
+        v5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        v5[16..20].copy_from_slice(&3u32.to_le_bytes());
+        v5[40..52].copy_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0]);
+        v5.extend_from_slice(&frame.bytes[54..]);
+        assert_eq!(Frame::from_dib(&v5).unwrap().bytes, frame.bytes);
+        v5[40] = 255;
+        assert!(Frame::from_dib(&v5).is_none());
+        for (offset, n) in [(4, 0i32), (4, i32::MAX), (8, i32::MIN), (8, 0), (16, 1), (32, 1)] {
+            let mut invalid = bottom.clone();
+            invalid[offset..offset + 4].copy_from_slice(&n.to_le_bytes());
+            assert!(Frame::from_dib(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated NOCK_TEST_APPDATA, uses only synthetic image data"]
+    fn wechat_screenshot_retry_and_fallback() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut app = App::new(HWND::default(), 1.).unwrap();
+        let mut sample = Frame::new(7, 3).unwrap();
+        sample.bytes[54..58].copy_from_slice(&[8, 44, 230, 0]);
+        let dib = ClipboardImage::prepare(&sample, None).dib;
+        let mime = unsafe { RegisterClipboardFormatW(w!("image/png")) };
+        let busy = Frame::decode_formats(&app.gfx.wic, 41, |_, _| None);
+        app.finish_image_read(41, 0, true, busy);
+        assert!(app.clips.is_empty());
+        assert_eq!(app.pictures.incoming, Some((41, 1)));
+        assert_eq!(app.pictures.take_retry(42), None);
+        app.finish_image_read(43, 0, true, None);
+        let (seq, attempt) = app.pictures.take_retry(43).unwrap();
+        // WeChat offers MIME PNG and a DIB. The MIME payload may be delayed.
+        let image = Frame::decode_formats(&app.gfx.wic, seq, |s, id| {
+            if id == mime {
+                Some((b"not ready".to_vec(), s))
+            } else if id == CF_DIB {
+                Some((dib.clone(), s))
+            } else {
+                None
+            }
+        });
+        app.finish_image_read(seq, attempt, true, image);
+        assert_eq!(app.clips.len(), 1);
+        let pic = &app.pictures.items[&app.clips[0]];
+        assert!(pic.label.starts_with("微信截图") && pic.thumb.is_some());
+        assert_eq!(pic.frame.bytes, sample.bytes);
+        assert!(app.pictures.incoming.is_none());
+        assert_eq!(app.pictures.received_seq, Some(43));
+        // Bad registered PNG must not hide a valid MIME PNG. Simulate the
+        // sequence change that accompanies Windows delayed rendering.
+        let png = sample.png(&app.gfx.wic).unwrap();
+        let image = Frame::decode_formats(&app.gfx.wic, 44, |s, id| {
+            if id == mime {
+                Some((png.clone(), s + 1))
+            } else {
+                Some((vec![0; 12], s))
+            }
+        });
+        app.finish_image_read(44, 0, true, image);
+        assert_eq!(app.pictures.received_seq, Some(45));
+        app.clip_category = ClipCategory::Image;
+        assert_eq!(app.clip_view().len(), 2);
+        app.clip_filter = "微信".to_string();
+        assert_eq!(app.clip_view().len(), 2);
+        app.finish_image_read(46, 5, true, None);
+        assert!(app.pictures.incoming.is_none());
+        assert_eq!(app.clips.len(), 2);
+    }
+
+    #[test]
+    fn image_drag_offers_a_real_png_and_cleans_only_unchanged_copies() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        unsafe { OleInitialize(None).unwrap() };
+        assert!(DragPng::create("../invalid.png", b"").is_none());
+        let first = DragPng::create("截图.png", b"first").unwrap();
+        let second = DragPng::create("截图.png", b"second").unwrap();
+        let path = first.path.clone();
+        let edited = second.path.clone();
+        let data = crate::shelf::image_data("截图.png", b"first", b"dib", Some(&path)).unwrap();
+        assert_eq!(crate::shelf::paths_of(&data), vec![path.to_str().unwrap()]);
+        drop(data);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        fs::write(&edited, b"changed by viewer").unwrap();
+        drop((first, second));
+        assert!(!path.exists() && !path.parent().unwrap().exists());
+        assert_eq!(fs::read(&edited).unwrap(), b"changed by viewer");
+        fs::remove_file(&edited).unwrap();
+        fs::remove_dir(edited.parent().unwrap()).unwrap();
+        unsafe { OleUninitialize() };
+    }
+
+    #[test]
+    fn screenshot_png_and_dib_are_lossless() {
+        // A 3x3 odd-sized image catches row padding, orientation and channel errors.
+        let mut frame = Frame::new(3, 3).unwrap();
+        for (i, pixel) in frame.bytes[54..].chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&[i as u8, 100 + i as u8, 250 - i as u8, 0]);
+        }
+        let image = std::thread::spawn(move || ClipboardImage::on_capture_thread(&frame))
+            .join()
+            .unwrap();
+        let png = image.png.as_ref().expect("native WIC PNG encoder");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[16..26], &[0, 0, 0, 3, 0, 0, 0, 3, 8, 2]); // 8-bit RGB, no alpha
+        assert_eq!(&image.dib[4..16], &[3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 24, 0]);
+        assert_eq!(image.dib.len(), 40 + 3 * 12);
+        assert_eq!(&image.dib[40..43], &[6, 106, 244]);
+        assert_eq!(&image.dib[64..67], &[0, 100, 250]);
+        assert_eq!(&image.dib[49..52], &[0; 3]);
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let alpha = encode_png(&wic, 1, 1, &[12, 122, 38, 127], true).unwrap();
+            let transparent = Frame::from_png(&wic, &alpha, LIMIT).unwrap();
+            assert_eq!(&transparent.bytes[54..], &[12, 122, 38, 127]);
+            assert_eq!(transparent.preview_bytes()[25], 6);
+            assert_eq!(transparent.png(&wic).unwrap()[25], 6);
+            let decoded = Frame::from_png(&wic, png, LIMIT).unwrap();
+            assert!(Frame::from_png(&wic, png, 89).is_none());
+            for (i, pixel) in decoded.bytes[54..].chunks_exact(4).enumerate() {
+                assert_eq!(&pixel[..3], &[i as u8, 100 + i as u8, 250 - i as u8]);
+            }
+            // Inspect the actual HGLOBAL objects without changing the user's clipboard.
+            let blocks = image.blocks();
+            assert_eq!(blocks.len(), 3);
+            let formats = [
+                RegisterClipboardFormatW(w!("PNG")),
+                RegisterClipboardFormatW(w!("image/png")),
+                CF_DIB,
+            ];
+            for (block, id) in blocks.iter().zip(formats) {
+                assert_eq!(block.format, id);
+                let expected = if id == CF_DIB { &image.dib } else { png };
+                assert!(GlobalSize(block.mem) >= expected.len());
+                let ptr = GlobalLock(block.mem);
+                assert!(!ptr.is_null());
+                assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>(), expected.len()), expected);
+                let _ = GlobalUnlock(block.mem);
+            }
+            let fallback = ClipboardImage::prepare(&decoded, None);
+            assert_eq!(fallback.dib, image.dib);
+            assert_eq!(fallback.blocks().len(), 1);
+            drop(wic);
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn crop_both_directions_and_reject_invalid_dimensions() {
+        assert!(Frame::new(i32::MAX, 1).is_none());
+        let mut src = Frame::new(6, 4).unwrap();
+        for (n, p) in src.bytes[54..].chunks_exact_mut(4).enumerate() {
+            p[0] = n as u8
+        }
+        let r = selection(POINT { x: 5, y: 3 }, POINT { x: 2, y: 1 });
+        let f = src.crop(r).unwrap();
+        assert_eq!((f.w, f.h), (3, 2));
+        assert_eq!(
+            f.bytes[54..].chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
+            [8, 9, 10, 14, 15, 16]
+        );
+        assert!(src.crop(RECT::default()).is_none());
+        assert!(pinned_path("\0截图:../test").is_none());
+    }
+    #[test]
+    fn short_click_picks_front_window_drag_overrides_it() {
+        let a = RECT {
+            left: 2,
+            right: 25,
+            top: 2,
+            bottom: 12,
+        };
+        let b = RECT {
+            left: 0,
+            right: 28,
+            top: 0,
+            bottom: 24,
+        };
+        let p = Picker {
+            frame: Frame::new(30, 25).unwrap(),
+            windows: vec![a, b],
+            origin: Some(POINT { x: 5, y: 5 }),
+            area: None,
+            finished: false,
+        };
+        assert_eq!(p.at(POINT { x: 6, y: 5 }), Some(a));
+        assert_eq!(
+            p.at(POINT { x: 17, y: 18 }),
+            Some(RECT {
+                left: 5,
+                right: 17,
+                top: 5,
+                bottom: 18
+            })
+        );
+    }
+}

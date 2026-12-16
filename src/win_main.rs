@@ -174,6 +174,7 @@ fn main() -> Result<()> {
 
         let _ = AddClipboardFormatListener(hwnd);
         if let Some(a) = app() {
+            a.sync_preview_hook();
             a.start_usage();
             a.cfg.shortcuts.register(hwnd);
         }
@@ -252,6 +253,7 @@ fn quit_now(hwnd: HWND) -> ! {
         remove_tray(hwnd);
         let _ = RemoveClipboardFormatListener(hwnd);
         if let Some(a) = app() {
+            a.clean_drag_images(true);
             a.usage.finish();
             a.cfg.shortcuts.unregister(hwnd);
         }
@@ -351,6 +353,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             sys::reserve_top(hwnd, &RECT::default(), 0);
             PostQuitMessage(0)
         }
+        m if m == app::WM_SHELL_KEY => a.shell_key(wp.0, lp.0),
+        m if m == app::WM_SHELL_READY => a.shell_ready(),
+        m if m == app::WM_VIEW_INPUT => a.viewer_input(HWND(wp.0 as *mut _), lp.0),
         m if m == app::WM_PREVIEW_CLOSE => a.dismiss_image(HWND(wp.0 as *mut _)),
         m if m == app::WM_FRAME => a.on_frame(),
         m if m == media::WM_MEDIA => a.on_media(),
@@ -543,6 +548,9 @@ mod tests {
             ("mic", sys::WM_MIC),
             ("frame", app::WM_FRAME),
             ("preview close", app::WM_PREVIEW_CLOSE),
+            ("preview input", app::WM_VIEW_INPUT),
+            ("preview key", app::WM_SHELL_KEY),
+            ("preview selection", app::WM_SHELL_READY),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {
