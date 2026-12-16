@@ -2196,7 +2196,7 @@ fn draw_todo_editor(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let f = &g.fonts;
     let d = &a.draft;
     g.fill_rrect(
-        Rect::new(PANEL_X, 48., PANEL_W, if d.scheduled { 196. } else { 118. }),
+        Rect::new(PANEL_X, 48., PANEL_W, if d.scheduled { 268. } else { 118. }),
         13.,
         PANEL_SURFACE.fade(ca),
     );
@@ -2211,24 +2211,48 @@ fn draw_todo_editor(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
     g.edit_text_at(&content, "", input, &f.body, T1.fade(ca), Some(a.entry_cursor()));
     if d.scheduled {
-        for (name, y) in [("提醒时间", 107.), ("重复", 148.)] {
-            g.text(name, Rect::new(32., y, 74., 33.), &f.small, T1.fade(ca), Align::Left);
-        }
+        let today = crate::cal::now().0.div_euclid(86400);
+        let due = d.schedule.due;
+        let due_day = if due > 0 { due.div_euclid(86400) } else { i64::MIN };
+        let due_min = if due > 0 { due.rem_euclid(86400) / 60 } else { -1 };
+        g.text("提醒时间", Rect::new(32., 107., 74., 33.), &f.small, T1.fade(ca), Align::Left);
         agenda_button(a, hits, ca, Rect::new(108., 107., 460., 33.), Date, &d.schedule.datetime(), false);
         g.icon('\u{E787}', Rect::new(530., 107., 32., 33.), &f.icon14, a.accent.fade(ca));
+        g.text("快捷日期", Rect::new(32., 148., 74., 30.), &f.small, T1.fade(ca), Align::Left);
+        for (i, n) in QUICK_DAYS.iter().enumerate() {
+            let active = due_day == today + *n as i64;
+            agenda_button(
+                a, hits, ca,
+                Rect::new(108. + i as f32 * 66., 148., 60., 30.),
+                Day(*n), &format!("{n}天后"), active,
+            );
+        }
+        g.text("固定时间", Rect::new(32., 186., 74., 30.), &f.small, T1.fade(ca), Align::Left);
+        for (i, mins) in FIXED_TIMES.iter().enumerate() {
+            let label = format!("{:02}:{:02}", mins / 60, mins % 60);
+            let active = due_min == *mins as i64;
+            agenda_button(
+                a, hits, ca,
+                Rect::new(108. + i as f32 * 72., 186., 66., 30.),
+                Time(*mins), &label, active,
+            );
+        }
+        let custom = due > 0 && !FIXED_TIMES.iter().any(|m| *m as i64 == due_min);
+        agenda_button(a, hits, ca, Rect::new(468., 186., 100., 30.), Date, "自定义", custom);
+        g.text("重复", Rect::new(32., 224., 74., 32.), &f.small, T1.fade(ca), Align::Left);
         for (i, s) in ["不重复", "每天", "工作日", "每周"].iter().enumerate() {
             agenda_button(
                 a,
                 hits,
                 ca,
-                Rect::new(108. + 116. * i as f32, 148., 112., 32.),
+                Rect::new(108. + 116. * i as f32, 224., 112., 32.),
                 Repeat(i as u8),
                 s,
                 d.schedule.repeat == i as u8,
             );
         }
     }
-    let y = if d.scheduled { 198. } else { 116. };
+    let y = if d.scheduled { 270. } else { 116. };
     agenda_button(
         a,
         hits,
@@ -2240,6 +2264,8 @@ fn draw_todo_editor(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     );
     if let Some(s) = d.error {
         g.text(s, Rect::new(133., y, 270., 30.), &f.small, C_PINK.fade(ca), Align::Left);
+    } else if d.scheduled && d.schedule.due > 0 {
+        g.text(&d.schedule.label(), Rect::new(133., y, 270., 30.), &f.small, T2.fade(ca), Align::Left);
     }
     agenda_button(a, hits, ca, Rect::new(429., y, 64., 30.), Cancel, "取消", false);
     agenda_button(a, hits, ca, Rect::new(503., y, 65., 30.), Save, "保存", true);

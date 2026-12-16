@@ -44,6 +44,8 @@ pub enum Agenda {
     Toggle,
     Date,
     Repeat(u8),
+    Day(u8),
+    Time(u16),
     Start(u32),
     Custom,
     Field(usize),
@@ -52,6 +54,33 @@ pub enum Agenda {
     Pause,
     Reset,
     Stop,
+}
+
+/// Quick date presets in the todo editor: "1 天后" through "7 天后".
+pub const QUICK_DAYS: [u8; 7] = [1, 2, 3, 4, 5, 6, 7];
+/// Fixed clock times offered beside the quick dates (minutes since midnight).
+pub const FIXED_TIMES: [u16; 5] = [9 * 60, 10 * 60, 12 * 60, 18 * 60, 21 * 60];
+const DEFAULT_TIME_MIN: u16 = 10 * 60;
+
+fn local_day(t: i64) -> i64 {
+    t.div_euclid(86400)
+}
+
+fn local_minute(t: i64) -> i64 {
+    t.rem_euclid(86400) / 60
+}
+
+/// Date `day_offset` calendar days after today, keeping the current time-of-day
+/// (or 10:00 when no reminder time is set yet).
+pub(crate) fn quick_due(now: i64, day_offset: u8, current_due: i64) -> i64 {
+    let mins = if current_due > 0 { local_minute(current_due) } else { DEFAULT_TIME_MIN as i64 };
+    (local_day(now) + day_offset as i64) * 86400 + mins * 60
+}
+
+/// Keep the selected date and set a fixed clock time. Without a date yet, start tomorrow.
+pub(crate) fn fixed_time_due(now: i64, minutes: u16, current_due: i64) -> i64 {
+    let day = if current_due > 0 { local_day(current_due) } else { local_day(now) + 1 };
+    day * 86400 + minutes as i64 * 60
 }
 #[derive(Default)]
 pub struct Countdown {
@@ -239,11 +268,20 @@ impl App {
                 self.draft.scheduled = !self.draft.scheduled;
                 self.draft.error = None;
                 if self.draft.scheduled && self.draft.schedule.due == 0 {
-                    self.draft.schedule.due = (crate::cal::now().0 / 60 + 60) * 60;
+                    // Default to tomorrow at the fixed 10:00 slot, not now + 1 hour.
+                    self.draft.schedule.due = quick_due(crate::cal::now().0, 1, 0);
                 }
             }
             Repeat(n) => {
                 self.draft.schedule.repeat = n;
+                self.draft.error = None;
+            }
+            Day(n) => {
+                self.draft.schedule.due = quick_due(crate::cal::now().0, n, self.draft.schedule.due);
+                self.draft.error = None;
+            }
+            Time(minutes) => {
+                self.draft.schedule.due = fixed_time_due(crate::cal::now().0, minutes, self.draft.schedule.due);
                 self.draft.error = None;
             }
             Date => {
@@ -397,5 +435,19 @@ mod tests {
         assert!(input_action(&raw));
         raw.header.dwType = 1;
         assert!(input_action(&raw));
+    }
+
+    #[test]
+    fn quick_days_and_fixed_times_ignore_the_current_clock() {
+        let day = |y, m, d| crate::cal::days_from_civil(y, m, d);
+        let now = day(2026, 12, 16) * 86400 + 16 * 3600 + 31 * 60;
+        let tomorrow = quick_due(now, 1, 0);
+        assert_eq!(tomorrow, day(2026, 12, 17) * 86400 + 10 * 3600);
+        let week = quick_due(now, 7, tomorrow);
+        assert_eq!(week, day(2026, 12, 23) * 86400 + 10 * 3600);
+        let morning = fixed_time_due(now, 9 * 60, week);
+        assert_eq!(morning, day(2026, 12, 23) * 86400 + 9 * 3600);
+        let evening = fixed_time_due(now, 18 * 60, 0);
+        assert_eq!(evening, day(2026, 12, 17) * 86400 + 18 * 3600);
     }
 }

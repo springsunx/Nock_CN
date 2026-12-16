@@ -38,7 +38,7 @@ mod history;
 mod archive;
 pub use history::{ClipCategory, file_paths};
 mod usage;
-pub use agenda::Agenda;
+pub use agenda::{Agenda, FIXED_TIMES, QUICK_DAYS};
 
 // ------------------------------------------------------------------ layout
 
