@@ -451,7 +451,7 @@ fn on_tray(hwnd: HWND, lp: LPARAM) {
     if ev != WM_RBUTTONUP && ev != WM_CONTEXTMENU {
         if ev == WM_LBUTTONUP {
             if let Some(a) = app() {
-                a.toggle_pinned_open();
+                a.toggle_panel(false);
             }
         }
         return;

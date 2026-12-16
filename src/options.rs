@@ -123,8 +123,11 @@ impl Switch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice { Monitor, ClockStyle, Glance, Water, Eyes, Buddy, Scene }
+enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene }
 
+const MEDIA_PAUSE: &[(u16, &str)] = &[
+    (0, "关闭"), (5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒"),
+];
 const CLOCKS: &[(u16, &str)] = &[(0, "数字"), (1, "指针"), (2, "二进制"), (3, "周五倒计时")];
 const GLANCES: &[(u16, &str)] = &[
     (0, "关闭"), (1, "剩余任务"), (2, "今日专注时长"), (3, "CPU 和内存"), (4, "下一场会议"),
@@ -144,6 +147,7 @@ impl Choice {
     fn entries(self) -> &'static [(u16, &'static str)] {
         match self {
             Self::Monitor => &[],
+            Self::MediaPause => MEDIA_PAUSE,
             Self::ClockStyle => CLOCKS,
             Self::Glance => GLANCES,
             Self::Water => WATER,
@@ -156,6 +160,7 @@ impl Choice {
     fn value(self, cfg: &store::Config, options: &Options) -> u16 {
         match self {
             Self::Monitor => if cfg.monitor > 1 && cfg.monitor <= options.monitors { cfg.monitor as u16 } else { 0 },
+            Self::MediaPause => cfg.media_pause_seconds,
             Self::ClockStyle => cfg.clock_style as u16,
             Self::Glance => cfg.idle_glance as u16,
             Self::Water => cfg.water_min,
@@ -177,6 +182,7 @@ impl Choice {
     fn apply(self, app: &mut App, value: u16) {
         match self {
             Self::Monitor => app.set_monitor(value as u8),
+            Self::MediaPause => app.set_media_pause_seconds(value),
             Self::ClockStyle => app.set_clock_style(value as u8),
             Self::Glance => app.set_idle_glance(value as u8),
             Self::Water => app.set_water_min(value),
@@ -229,6 +235,7 @@ impl Category {
                     toggle("全屏应用中隐藏", Switch::Fullscreen),
                     toggle("被窗口遮挡时淡出", Switch::Covered),
                     toggle("鼠标移出时收起面板", Switch::AutoClose),
+                    pick("媒体暂停后恢复时钟", Choice::MediaPause),
                 ] },
                 Group { title: "", rows: &[pick("显示器", Choice::Monitor)] },
             ] },
@@ -942,6 +949,14 @@ mod tests {
             assert!(options.hit_at(hit.rect.cx(), hit.rect.cy()).is_some_and(|h| h.action == action));
             activate(app, hit);
         };
+        assert_eq!(app.cfg.media_pause_seconds, 5);
+        assert!(app.options.as_ref().unwrap().hits.iter()
+            .any(|hit| hit.action == Action::Pick(Choice::MediaPause)));
+        for &(seconds, label) in MEDIA_PAUSE {
+            Choice::MediaPause.apply(&mut app, seconds);
+            assert_eq!(store::load_config().media_pause_seconds, seconds);
+            assert_eq!(Choice::MediaPause.label(seconds), label);
+        }
         let prev = app.cfg.auto_hide;
         click(&mut app, Action::Toggle(Switch::AutoHide));
         assert_eq!(app.cfg.auto_hide, !prev);

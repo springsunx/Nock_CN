@@ -113,6 +113,8 @@ pub struct Config {
     #[cfg(windows)]
     pub sync_date: bool,
     #[cfg(windows)]
+    pub media_pause_seconds: u16,
+    #[cfg(windows)]
     pub tab_order: Vec<crate::app::Page>,
     #[cfg(windows)]
     pub control_order: Vec<crate::app::ControlCard>,
@@ -248,6 +250,8 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         sync_date: false,
         #[cfg(windows)]
+        media_pause_seconds: 5,
+        #[cfg(windows)]
         tab_order: crate::app::PAGES.to_vec(),
         #[cfg(windows)]
         control_order: crate::app::CONTROL_CARDS.to_vec(),
@@ -366,6 +370,11 @@ pub fn load_config() -> Config {
                 #[cfg(windows)]
                 "sync_date" => cfg.sync_date=on,
                 #[cfg(windows)]
+                "media_pause_seconds" => {
+                    cfg.media_pause_seconds = v.trim().parse().ok()
+                        .filter(|n| matches!(n, 0 | 5 | 10 | 30 | 60)).unwrap_or(5);
+                }
+                #[cfg(windows)]
                 "notch_date_format" => cfg.notch_date_format = crate::cal::NotchDateFormat::from_id(v.trim().parse().unwrap_or_default()),
                 #[cfg(windows)]
                 "control_order" => cfg.control_order = parse_order(v, &crate::app::CONTROL_CARDS, |card| card as u8),
@@ -475,8 +484,8 @@ pub fn save_config(c: &Config) {
         c.notch_date_format as u8,
     );
     #[cfg(windows)]
-    let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\n",
-        b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order);
+    let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\nmedia_pause_seconds={}\n",
+        b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order, c.media_pause_seconds);
     #[cfg(windows)]
     let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\nfullscreen_images={}\n",
         b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.fullscreen_images));

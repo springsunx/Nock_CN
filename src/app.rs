@@ -150,6 +150,7 @@ const T_PANEL_TIP: usize = 24;
 const T_LAUNCH_HOTKEY: usize = 25;
 const T_CONTROL_SORT: usize = 26;
 const T_DESKTOP_REFRESH: usize = 27;
+const T_MEDIA_PAUSE: usize = 29;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
@@ -445,6 +446,8 @@ pub struct App {
     pub sh: Spring,
     pub expanded: bool,
     pub pinned: bool,
+    // Explorer can hand focus back to the previous window just after a tray click.
+    tray_opened_at: Option<Instant>,
     pub hidden: bool,
     pub tucked: bool,
     /// A full-screen app (or tuck) is hiding the bar and notch, ignoring any peek.
@@ -494,6 +497,7 @@ pub struct App {
     // media
     pub media: media::Handle,
     pub mstate: MediaState,
+    media_paused_at: Option<Instant>,
     pub art: Option<ID2D1Bitmap>,
     art_bytes: Option<Arc<Vec<u8>>>,
     art_gen: u64,
@@ -710,6 +714,7 @@ impl App {
             sh: Spring::new(COL_H), // corrected in new() once cfg is known
             expanded: false,
             pinned: false,
+            tray_opened_at: None,
             hidden: false,
             tucked: false,
             fs_hidden: false,
@@ -744,6 +749,7 @@ impl App {
             tracking: false,
             media: media::start(hwnd.0 as isize),
             mstate: MediaState::default(),
+            media_paused_at: None,
             art: None,
             art_bytes: None,
             art_gen: 0,
@@ -949,9 +955,33 @@ impl App {
         self.update_reserve();
     }
 
+    // This controls only the collapsed notch. Keep the session and controls
+    // available on the Media tab even when the clock is showing.
     pub fn has_media(&self) -> bool {
-        self.mstate.has_track()
+        self.mstate.has_track() && self.pause_remaining_ms() != Some(0)
     }
+
+    fn pause_remaining_ms(&self) -> Option<u32> {
+        if self.cfg.media_pause_seconds == 0 || self.mstate.playing { return None; }
+        let elapsed = self.media_paused_at?.elapsed().as_millis();
+        Some((self.cfg.media_pause_seconds as u128 * 1000).saturating_sub(elapsed) as u32)
+    }
+
+    fn arm_pause_timer(&self) {
+        self.kill_timer(T_MEDIA_PAUSE);
+        if let Some(ms) = self.pause_remaining_ms().filter(|&ms| ms > 0) {
+            self.set_timer(T_MEDIA_PAUSE, ms);
+        }
+    }
+
+    pub(crate) fn set_media_pause_seconds(&mut self, seconds: u16) {
+        self.cfg.media_pause_seconds = seconds;
+        store::save_config(&self.cfg);
+        self.arm_pause_timer();
+        self.retarget();
+        self.sync_timers();
+    }
+
     pub fn timer_running(&self) -> bool {
         self.timer_start.is_some()
     }
@@ -1413,6 +1443,14 @@ impl App {
                 }
             }
             T_PEEK => self.on_peek_tick(),
+            T_MEDIA_PAUSE => {
+                // A stale or early timer must not hide a recently resumed track.
+                self.arm_pause_timer();
+                if self.pause_remaining_ms() == Some(0) {
+                    self.retarget();
+                    self.sync_timers();
+                }
+            }
             T_CONTROL_SORT => {
                 if matches!(self.drag,Some(Drag::Reorder{moved:true,..})) {
                     self.scroll_reorder();
@@ -1502,7 +1540,7 @@ impl App {
                 }
             }
             T_LEAVE => {
-                self.kill_timer(T_LEAVE);
+                self.cancel_auto_close();
                 if self.can_auto_close() && !self.cursor_inside() {
                     self.set_expanded(false);
                 }
@@ -1542,6 +1580,11 @@ impl App {
         }
     }
 
+    fn cancel_auto_close(&mut self) {
+        self.tray_opened_at = None;
+        self.kill_timer(T_LEAVE);
+    }
+
     fn can_auto_close(&self) -> bool {
         self.expanded && self.cfg.auto_close && !self.pinned && self.entering.is_none() && self.clock.editing.is_none()
             && self.drag.is_none() && self.clip_press.is_none() && self.shelf_press.is_none() && self.shelf_box.is_none()
@@ -1565,7 +1608,7 @@ impl App {
             }
             self.alert_until = None;
         }
-        self.kill_timer(T_LEAVE);
+        self.cancel_auto_close();
         self.kill_timer(T_HOVER);
         if on {
             if self.page == Page::Usage {self.update_usage();}
@@ -1923,14 +1966,20 @@ impl App {
         sys::reserve_top(self.hwnd, &self.mon, h);
     }
 
-    pub fn toggle_pinned_open(&mut self) {
+    pub(crate) fn toggle_panel(&mut self, pin_on_open: bool) {
         if self.expanded {
             self.pinned = false;
             self.set_expanded(false);
         } else {
-            self.pinned = true;
+            self.pinned = pin_on_open;
             self.reveal_for_shortcut();
             self.set_expanded(true);
+            if !pin_on_open && self.can_auto_close() {
+                // From the notification area the pointer starts outside the panel.
+                // No WM_MOUSELEAVE arrives unless the user actually enters it.
+                self.tray_opened_at = Some(Instant::now());
+                self.set_timer(T_LEAVE, 2000);
+            }
         }
     }
 
@@ -1956,7 +2005,7 @@ impl App {
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         self.cursor_x = x;
         self.cursor_y = y;
-        self.kill_timer(T_LEAVE);
+        self.cancel_auto_close();
         if !self.tracking {
             unsafe {
                 let mut t = TRACKMOUSEEVENT {
@@ -2149,7 +2198,7 @@ impl App {
         // WM_INPUT may have stopped the alarm just before the same click reaches the panel.
         if self.clock.dismiss_click.take().is_some_and(|at| at.elapsed().as_millis()<100) {return;}
         self.cancel_panel_tip();
-        self.kill_timer(T_LEAVE);
+        self.cancel_auto_close();
         self.mouse_down = true;
         let (x, y) = (px as f32 / self.scale, py as f32 / self.scale);
         self.cursor_x = x;
@@ -3364,7 +3413,7 @@ impl App {
         unsafe {
             let _ = SetForegroundWindow(self.hwnd);
         }
-        self.kill_timer(T_LEAVE);
+        self.cancel_auto_close();
     }
 
     /// `commit`: accept the edit. `refocus`: hand focus back to the
@@ -3538,6 +3587,10 @@ impl App {
 
     pub fn on_media(&mut self) {
         let st = self.media.state.lock().unwrap().clone();
+        self.apply_media_state(st);
+    }
+
+    fn apply_media_state(&mut self, st: MediaState) {
         let source_changed = self.mstate.source_app_id != st.source_app_id;
         if self.mstate.track_gen != st.track_gen && matches!(self.drag, Some(Drag::Seek { .. })) {
             self.cancel_pointer_drag();
@@ -3551,7 +3604,17 @@ impl App {
             self.load_art();
         }
         let started = st.playing && !self.mstate.playing;
+        // A metadata, cover or position update must not restart the countdown.
+        let previous_pause = self.media_paused_at;
+        if st.playing || !st.has_track() {
+            self.media_paused_at = None;
+        } else if previous_pause.is_none() || source_changed || self.mstate.track_gen != st.track_gen {
+            self.media_paused_at = Some(Instant::now());
+        }
         self.mstate = st;
+        if previous_pause != self.media_paused_at {
+            self.arm_pause_timer();
+        }
         if source_changed {
             self.media_audio = None;
             self.media_volume = None;
@@ -4561,7 +4624,8 @@ impl App {
         // Clicking into any other window closes an open dropdown / unpinned panel.
         if !ours && !editing {
             self.close_pop();
-            if self.can_auto_close() && !self.cursor_inside() {
+            let tray_handoff = self.tray_opened_at.is_some_and(|t| t.elapsed().as_millis() < 350);
+            if !tray_handoff && self.can_auto_close() && !self.cursor_inside() {
                 // the "it closed by itself" case: say which window caused it
                 sys::log_visibility(&format!("panel closed: another window came to the front (class '{}')", sys::class_of(fgw)));
                 self.set_expanded(false);
@@ -5074,6 +5138,238 @@ mod preview {
     }
     impl Drop for TestWindow {
         fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+    }
+
+    #[test]
+    #[ignore = "requires Windows and isolated NOCK_TEST_APPDATA"]
+    fn tools_panel_interactions() {
+        use std::time::Duration;
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let window = TestWindow::new();
+        let mut a = App::new(window.0, 1.0).unwrap();
+        a.cfg.countdown_sound = false;
+        a.cfg.auto_close = false; // synthetic clicks do not move the system cursor
+        a.cfg.buddy = 0;
+        a.expanded = true;
+        a.page_t = 1.;
+        a.sw = Spring::new(EXP_W);
+        let render = |a: &mut App, page: Page, name: &str| {
+            a.page = page;
+            a.prev_page = page;
+            a.snap_tab();
+            a.sh = Spring::new(page.expanded_height());
+            a.render();
+            if let Some(dir) = std::env::var_os("PREVIEW_DIR") {
+                let (stride, _, buf) = a.gfx.snapshot();
+                let mut out = Vec::new();
+                for y in 0..a.sh.x as usize {
+                    let row = y * stride as usize * 4;
+                    out.extend_from_slice(&buf[row..row + (EXP_W as usize * 4)]);
+                }
+                std::fs::write(std::path::PathBuf::from(dir).join(format!("{name}.raw")), out).unwrap();
+            }
+        };
+        let click = |a: &mut App, act| {
+            let r = a.rect_of(act).unwrap_or_else(||panic!("missing {act:?}"));
+            a.on_lbutton_down(r.cx() as i32, r.cy() as i32);
+            a.on_lbutton_up(r.cx() as i32, r.cy() as i32);
+            a.render();
+        };
+        render(&mut a, Page::Controls, "control");
+        assert!(a.rect_of(Act::Capture(true)).is_some());
+        assert!(a.rect_of(Act::Capture(false)).is_some());
+        render(&mut a, Page::Todo, "todo");
+        click(&mut a, Act::TodoSchedule);
+        for c in "整理周报".encode_utf16() { a.on_char(c); }
+        click(&mut a, Act::Agenda(Agenda::Repeat(2)));
+        render(&mut a, Page::Todo, "schedule");
+        click(&mut a, Act::Agenda(Agenda::Save));
+        assert_eq!(store::load_todos()[0].schedule.repeat, 2);
+        click(&mut a, Act::Agenda(Agenda::Start(300)));
+        assert!(a.rect_of(Act::Agenda(Agenda::Custom)).is_none());
+        click(&mut a, Act::Agenda(Agenda::Pause));
+        assert!(a.clock.since.is_none() && a.clock.active());
+        click(&mut a, Act::Agenda(Agenda::Pause));
+        assert!(a.clock.since.is_some());
+        render(&mut a, Page::Todo, "running");
+        a.expanded = false;
+        assert_eq!(a.target_size().0, COL_TIMER_W + 18.);
+        assert!(a.clock.active());
+        a.expanded = true;
+        click(&mut a, Act::Agenda(Agenda::Reset));
+        click(&mut a, Act::Agenda(Agenda::Custom));
+        a.on_char(48); // clear the default five minutes
+        click(&mut a, Act::Agenda(Agenda::Field(2)));
+        a.on_char(49);
+        click(&mut a, Act::Agenda(Agenda::Confirm));
+        assert_eq!(a.clock.left, Duration::from_secs(1));
+        a.clock.since = Some(Instant::now()-Duration::from_secs(2));
+        a.on_timer(agenda::CLOCK);
+        assert!(a.clock.alarm.is_some() && a.clock.registered);
+        render(&mut a, Page::Todo, "alarm");
+        assert!(a.rect_of(Act::Agenda(Agenda::Start(60))).is_none());
+        click(&mut a, Act::Agenda(Agenda::Stop));
+        assert!(!a.clock.active() && !a.clock.registered);
+        a.clock.alarm = Some(Instant::now()-Duration::from_secs(61));
+        a.on_timer(agenda::CLOCK);
+        assert!(a.clock.alarm.is_none());
+        a.usage.rows = vec![("文件资源管理器".into(), 3780, 30), ("Edge".into(), 1820, 423)];
+        a.usage.total = 5600;
+        render(&mut a, Page::Usage, "usage");
+        click(&mut a, Act::UsageRange(3));
+        assert_eq!(a.usage.period, 3);
+    }
+
+    #[test]
+    #[ignore = "requires a Windows message queue and isolated NOCK_TEST_APPDATA"]
+    fn media_pause_clock_tracks_pause_and_resumes_immediately() {
+        use std::time::Duration;
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let window = TestWindow::new();
+        let mut a = App::new(window.0, 1.0).unwrap();
+        a.cfg.buddy = 0;
+        a.cfg.show_seconds = true;
+        a.page = Page::Media;
+        let mut st = MediaState::default();
+        st.has_session = true;
+        st.title = "测试曲目".into();
+        st.track_gen = 1;
+        st.playing = true;
+        a.apply_media_state(st.clone());
+        assert_eq!(a.target_size().0, COL_MEDIA_W);
+        st.playing = false;
+        a.apply_media_state(st.clone());
+        let paused = a.media_paused_at.unwrap();
+        assert!(a.has_media());
+        std::thread::sleep(Duration::from_millis(100));
+        a.apply_media_state(st.clone());
+        assert_eq!(a.media_paused_at, Some(paused));
+
+        let mut msg = MSG::default();
+        loop {
+            assert!(paused.elapsed() < Duration::from_secs(7), "missing pause timer");
+            if unsafe { PeekMessageW(&mut msg, Some(window.0), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool()
+                && msg.wParam.0 == T_MEDIA_PAUSE {
+                a.on_timer(T_MEDIA_PAUSE);
+                if !a.has_media() { break; }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(paused.elapsed() >= Duration::from_secs(5));
+        assert!(a.idle_pill() && a.needs_second_ui_tick());
+        assert!(a.mstate.has_track(), "expanded controls must still have a track");
+        a.set_media_pause_seconds(10);
+        assert!(a.has_media());
+        a.set_media_pause_seconds(5);
+        assert!(!a.has_media());
+        a.set_media_pause_seconds(0);
+        assert!(a.has_media());
+        a.set_media_pause_seconds(5);
+        a.apply_media_state(st.clone());
+        assert!(!a.has_media());
+        st.track_gen += 1;
+        a.apply_media_state(st.clone());
+        assert!(a.has_media() && a.media_paused_at != Some(paused));
+        st.playing = true;
+        a.apply_media_state(st);
+        a.on_timer(T_MEDIA_PAUSE);
+        assert!(a.has_media() && a.media_paused_at.is_none());
+        a.apply_media_state(MediaState::default());
+        assert!(a.idle_pill() && a.media_paused_at.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a Windows message queue and isolated NOCK_TEST_APPDATA"]
+    fn tray_click_obeys_auto_close_without_pinning() {
+        use std::time::Duration;
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let window = TestWindow::new();
+        let mut a = App::new(window.0, 1.0).unwrap();
+        a.cfg.auto_close = true;
+        a.cfg.auto_hide = true;
+        a.cfg.top_bar = false;
+        a.cfg.reserve_space = false;
+        a.cfg.fs_hide = false;
+        a.cfg.smart_hide = false;
+        a.page = Page::Todo;
+        // Route the shell callback to this test window only during the call.
+        let click = |a: &mut App| {
+            use std::sync::atomic::Ordering;
+            assert!(crate::APP.load(Ordering::SeqCst).is_null());
+            crate::APP.store(a, Ordering::SeqCst);
+            crate::on_tray(window.0, LPARAM(WM_LBUTTONUP as isize));
+            crate::APP.store(std::ptr::null_mut(), Ordering::SeqCst);
+            unsafe {
+                SetWindowPos(window.0, None, -32000, -32000, 0, 0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            }
+        };
+        let wait_leave = |a: &mut App, max_ms| {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed() < Duration::from_millis(max_ms) {
+                if unsafe { PeekMessageW(&mut msg, Some(window.0), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool()
+                    && msg.wParam.0 == T_LEAVE {
+                    a.on_timer(T_LEAVE);
+                    return start.elapsed();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("missing auto-close timer");
+        };
+        click(&mut a);
+        assert!(a.expanded && !a.pinned && a.peek && a.can_auto_close());
+        a.update_foreground_visibility(HWND::default());
+        assert!(a.expanded, "tray focus change closed the panel immediately");
+        assert!(wait_leave(&mut a, 3500) >= Duration::from_millis(1500));
+        assert!(!a.expanded);
+
+        click(&mut a);
+        a.on_mouse_move(20, 12);
+        a.on_mouse_leave();
+        wait_leave(&mut a, 1300);
+        assert!(!a.expanded);
+
+        click(&mut a);
+        a.on_mouse_move(20, 12);
+        a.do_act(Act::Pin, 0.0);
+        a.on_mouse_leave();
+        a.on_timer(T_LEAVE);
+        assert!(a.expanded && a.pinned);
+        click(&mut a);
+        assert!(!a.expanded && !a.pinned);
+
+        a.cfg.auto_hide = false;
+        click(&mut a);
+        assert!(a.expanded && !a.pinned && !a.peek);
+        a.tray_opened_at = Some(Instant::now() - Duration::from_millis(500));
+        a.update_foreground_visibility(HWND::default());
+        assert!(!a.expanded, "another foreground window should close an unattended panel");
+
+        click(&mut a);
+        a.on_mouse_move(20, 12);
+        assert!(a.tray_opened_at.is_none());
+        a.on_mouse_leave();
+        wait_leave(&mut a, 1300);
+        assert!(!a.expanded);
+
+        a.cfg.auto_close = false;
+        click(&mut a);
+        a.on_mouse_leave();
+        a.on_timer(T_LEAVE);
+        assert!(a.expanded && !a.pinned);
+        click(&mut a);
+        a.cfg.auto_close = true;
+        crate::shortcuts::Command::Panel.run(&mut a);
+        assert!(a.expanded && a.pinned);
+        crate::shortcuts::Command::Panel.run(&mut a);
+        assert!(!a.expanded && !a.pinned);
     }
 
     #[test]

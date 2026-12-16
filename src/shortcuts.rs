@@ -55,7 +55,7 @@ impl Command {
     }
     pub fn run(self, app: &mut App) {
         match self {
-            Self::Panel => app.toggle_pinned_open(),
+            Self::Panel => app.toggle_panel(true),
             Self::Notch => app.toggle_tucked(),
             Self::Capture => app.quick_capture(),
             Self::Region => app.capture_screen(false),
