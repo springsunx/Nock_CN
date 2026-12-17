@@ -338,17 +338,17 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
 }
 
 #[derive(Default)]
-pub(super) struct FileData {
+pub(crate) struct FileData {
     pub path: String,
-    title: String,
-    info: String,
-    image: Option<Vec<u8>>,
-    pdf: bool,
-    lines: Vec<String>,
-    plain: bool,
+    pub(crate) title: String,
+    pub(crate) info: String,
+    pub(crate) image: Option<Vec<u8>>,
+    pub(crate) pdf: bool,
+    pub(crate) lines: Vec<String>,
+    pub(crate) plain: bool,
 }
 impl FileData {
-    pub fn read(path: &str) -> Self {
+    pub(crate) fn read(path: &str) -> Self {
         let p = Path::new(path);
         let mut out = Self {
             path: path.into(),

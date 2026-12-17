@@ -34,6 +34,8 @@ mod shortcuts;
 #[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
+mod search_preview;
+#[cfg(windows)]
 mod ime;
 #[cfg(windows)]
 mod options;

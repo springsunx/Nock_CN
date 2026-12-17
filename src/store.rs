@@ -128,6 +128,9 @@ pub struct Config {
     pub hold_preview: bool,
     #[cfg(windows)]
     pub preview_fullscreen: bool,
+    /// Show a preview pane to the right of the global search card.
+    #[cfg(windows)]
+    pub search_preview: bool,
     #[cfg(windows)]
     pub shelf_double_click: bool,
     #[cfg(windows)]
@@ -266,6 +269,8 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         preview_fullscreen: true,
         #[cfg(windows)]
+        search_preview: false,
+        #[cfg(windows)]
         shelf_double_click: false,
         #[cfg(windows)]
         shelf_browse_folders: true,
@@ -326,6 +331,8 @@ pub fn load_config() -> Config {
                 "hold_preview" => cfg.hold_preview = on,
                 #[cfg(windows)]
                 "preview_fullscreen" | "fullscreen_images" => cfg.preview_fullscreen = on,
+                #[cfg(windows)]
+                "search_preview" => cfg.search_preview = on,
                 #[cfg(windows)]
                 "shelf_double_click" => cfg.shelf_double_click = on,
                 #[cfg(windows)]
@@ -487,8 +494,8 @@ pub fn save_config(c: &Config) {
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\nmedia_pause_seconds={}\n",
         b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order, c.media_pause_seconds);
     #[cfg(windows)]
-    let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\npreview_fullscreen={}\n",
-        b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen));
+    let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\npreview_fullscreen={}\nsearch_preview={}\n",
+        b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen), b(c.search_preview));
     #[cfg(windows)]
     let text = text + &format!("countdown_sound={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
     let _ = fs::write(data_dir().join("config.ini"), text);

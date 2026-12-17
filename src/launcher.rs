@@ -14,7 +14,7 @@ use std::time::Instant;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::App;
 use crate::gfx::{Align, Color, Gfx, Rect};
+use crate::search_preview::{self, Preview};
 use crate::store;
 use crate::sys;
 use crate::text_input;
@@ -36,7 +37,7 @@ pub(crate) const WM_RESULTS: u32 = WM_APP + 43;
 pub(crate) const WM_ICONS: u32 = WM_APP + 44;
 
 // logical pixels; multiplied by the monitor scale when used
-const W: f32 = 680.0;
+const W: f32 = 580.0;
 const INPUT_H: f32 = 64.0;
 const ROW_H: f32 = 52.0;
 const PAD: f32 = 8.0;
@@ -50,6 +51,8 @@ const SLIDE: f32 = 16.0;
 const T_DEBOUNCE: usize = 1;
 const T_ANIM: usize = 2;
 const T_NOTICE: usize = 3;
+const T_PREVIEW: usize = 4;
+const T_PDF: usize = 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const BG: Color = Color(0.098, 0.094, 0.082, 0.97);
@@ -780,23 +783,28 @@ impl SearchHistory {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Button {
+    Preview,
     History,
     Clear,
 }
 
 fn button_rect(b: Button) -> Rect {
     match b {
+        Button::Preview => Rect::new(W - 222.0, 16.0, 52.0, 32.0),
         Button::History => Rect::new(W - 164.0, 16.0, 78.0, 32.0),
         Button::Clear => Rect::new(W - 80.0, 16.0, 64.0, 32.0),
     }
 }
 
-fn button_at(x: f32, y: f32) -> Option<Button> {
-    [Button::History, Button::Clear].into_iter().find(|b| button_rect(*b).contains(x, y))
+fn button_at(x: f32, y: f32, run: bool) -> Option<Button> {
+    [Button::Preview, Button::History, Button::Clear]
+        .into_iter()
+        .filter(|b| !(run && matches!(b, Button::Preview)))
+        .find(|b| button_rect(*b).contains(x, y))
 }
 
 fn input_area() -> Rect {
-    Rect::new(58.0, INPUT_H / 2.0 - 18.0, 450.0, 36.0)
+    Rect::new(58.0, INPUT_H / 2.0 - 18.0, 292.0, 36.0)
 }
 
 fn history_row_rect(row: usize) -> Rect {
@@ -978,6 +986,10 @@ pub struct Launcher {
     notice: Option<String>,
     // geometry and animation (height/slide in physical pixels)
     x: i32,
+    /// Animated horizontal position (physical pixels) and its target, so the
+    /// whole card + preview block can glide to stay centred.
+    x_f: f32,
+    x_to: i32,
     y: i32,
     width_px: i32,
     height: f32,
@@ -1002,6 +1014,13 @@ pub struct Launcher {
     history_delete_press: Option<usize>,
     tracking: bool,
     menu_open: bool,
+    /// Preview pane shown to the right of the card while enabled.
+    preview: Option<Preview>,
+    /// Work area of the monitor the card opened on (physical pixels).
+    work: RECT,
+    /// Keep the card at its maximum height while the preview pane is enabled
+    /// so editing the query never makes the window grow or shrink.
+    fixed_height: bool,
 }
 
 impl Launcher {
@@ -1036,6 +1055,8 @@ impl Launcher {
             icon_pending: HashSet::new(),
             notice: None,
             x: 0,
+            x_f: 0.0,
+            x_to: 0,
             y: 0,
             width_px: 0,
             height: 0.0,
@@ -1056,6 +1077,9 @@ impl Launcher {
             history_delete_press: None,
             tracking: false,
             menu_open: false,
+            preview: None,
+            work: RECT::default(),
+            fixed_height: false,
         }
     }
 
@@ -1063,7 +1087,7 @@ impl Launcher {
         if self.gfx.is_some() && (self.scale - scale).abs() < 0.01 {
             return true;
         }
-        let pw = (W * scale).ceil() as i32 + 2;
+        let pw = ((W + search_preview::WIDTH) * scale).ceil() as i32 + 2;
         let ph = (MAX_H * scale).ceil() as i32 + 2;
         match Gfx::new(pw, ph, scale) {
             Ok(g) => {
@@ -1071,6 +1095,7 @@ impl Launcher {
                 self.scale = scale;
                 self.icons.clear();
                 self.icon_pending.clear();
+                self.preview = None;
                 true
             }
             Err(_) => false,
@@ -1078,6 +1103,9 @@ impl Launcher {
     }
 
     fn height_logical(&self) -> f32 {
+        if self.fixed_height {
+            return MAX_H;
+        }
         let rows = self.results.len().min(MAX_ROWS).max(1) as f32;
         let base = if self.input.units.is_empty() && self.results.is_empty() {
             INPUT_H
@@ -1093,6 +1121,21 @@ impl Launcher {
 
     fn target_height(&self) -> f32 {
         self.height_logical() * self.scale
+    }
+    /// Pane size in logical pixels when it fits to the right of the card.
+    fn pane_metrics(&self) -> Option<(f32, f32)> {
+        let scale = self.scale;
+        if scale <= 0.0 || self.work.right <= self.work.left || self.width_px <= 0 {
+            return None;
+        }
+        let margin = 8.0 * scale;
+        let work_w = (self.work.right - self.work.left) as f32;
+        let avail_w = work_w - 2.0 * margin - self.width_px as f32;
+        let pane_w = (search_preview::WIDTH * scale).min(avail_w);
+        if pane_w < search_preview::MIN_WIDTH * scale {
+            return None;
+        }
+        Some((pane_w / scale, (self.height_logical() - 1.0).max(1.0)))
     }
 
     fn file_result(&self, row: usize) -> Option<&str> {
@@ -1113,10 +1156,13 @@ impl Launcher {
         self.gfx = None;
         self.icons.clear();
         self.icon_pending.clear();
+        self.preview = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_DEBOUNCE);
             let _ = KillTimer(Some(self.hwnd), T_ANIM);
             let _ = KillTimer(Some(self.hwnd), T_NOTICE);
+            let _ = KillTimer(Some(self.hwnd), T_PREVIEW);
+            let _ = KillTimer(Some(self.hwnd), T_PDF);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         launcher_activatable(self.hwnd, false);
@@ -1222,6 +1268,7 @@ impl App {
     fn show_launcher(&mut self, run: bool) {
         let scale = self.scale;
         let mon = self.mon;
+        let fixed_height = self.cfg.search_preview;
         let center = POINT { x: (mon.left + mon.right) / 2, y: (mon.top + mon.bottom) / 2 };
         let work = unsafe {
             let hm = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
@@ -1276,6 +1323,13 @@ impl App {
         l.mouse = (cursor.x, cursor.y);
         l.prev_fg = prev;
         l.restored_fg = None;
+        l.work = work;
+        l.fixed_height = fixed_height;
+        l.preview = None;
+        unsafe {
+            let _ = KillTimer(Some(l.hwnd), T_PREVIEW);
+            let _ = KillTimer(Some(l.hwnd), T_PDF);
+        }
         let target = l.target_height();
         l.target_h = target;
         l.height = target;
@@ -1285,6 +1339,8 @@ impl App {
         l.last = None;
         l.width_px = (W * scale).round() as i32;
         l.x = work.left + (work.right - work.left - l.width_px) / 2;
+        l.x_f = l.x as f32;
+        l.x_to = l.x;
         l.y = work.top + (work.bottom - work.top) / 5;
         l.open = true;
         let hwnd = l.hwnd;
@@ -1301,6 +1357,115 @@ impl App {
         }
     }
 
+    /// File path currently eligible for the search preview pane.
+    fn launcher_preview_target(&self) -> Option<String> {
+        if !self.cfg.search_preview {
+            return None;
+        }
+        let l = self.launcher.as_ref()?;
+        if !l.open || l.run || l.history_hot.is_some() || l.input.units.is_empty() {
+            return None;
+        }
+        l.file_result(l.sel).map(str::to_owned)
+    }
+
+    fn clear_launcher_preview(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        l.preview = None;
+        unsafe {
+            let _ = KillTimer(Some(l.hwnd), T_PREVIEW);
+            let _ = KillTimer(Some(l.hwnd), T_PDF);
+        }
+    }
+
+    fn sync_launcher_preview(&mut self, immediate: bool) {
+        let target = self.launcher_preview_target();
+        let current = self
+            .launcher
+            .as_ref()
+            .and_then(|l| l.preview.as_ref().map(|p| p.path.clone()));
+        match target {
+            None => {
+                if current.is_some() {
+                    self.clear_launcher_preview();
+                    self.render_launcher();
+                } else if let Some(l) = self.launcher.as_mut() {
+                    unsafe {
+                        let _ = KillTimer(Some(l.hwnd), T_PREVIEW);
+                    }
+                }
+            }
+            Some(path) if Some(&path) == current.as_ref() => {
+                if let Some(l) = self.launcher.as_mut() {
+                    unsafe {
+                        let _ = KillTimer(Some(l.hwnd), T_PREVIEW);
+                    }
+                }
+            }
+            Some(_) => {
+                if immediate {
+                    self.load_launcher_preview();
+                } else if let Some(l) = self.launcher.as_mut() {
+                    unsafe {
+                        SetTimer(Some(l.hwnd), T_PREVIEW, 70, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_launcher_preview(&mut self) {
+        let Some(path) = self.launcher_preview_target() else {
+            self.clear_launcher_preview();
+            self.render_launcher();
+            return;
+        };
+        let prepared = {
+            let Some(l) = self.launcher.as_ref() else { return };
+            if l.preview.as_ref().is_some_and(|p| p.path == path) {
+                return;
+            }
+            l.pane_metrics().and_then(|(pw, ph)| {
+                let gfx = l.gfx.as_ref()?;
+                Some((l.hwnd, Preview::start(&path, gfx, pw, ph, l.scale)))
+            })
+        };
+        let Some((hwnd, preview)) = prepared else {
+            self.clear_launcher_preview();
+            self.render_launcher();
+            return;
+        };
+        let pending = preview.pending();
+        if let Some(l) = self.launcher.as_mut() {
+            l.preview = Some(preview);
+            unsafe {
+                if pending {
+                    SetTimer(Some(hwnd), T_PDF, 15, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), T_PDF);
+                }
+            }
+        }
+        self.render_launcher();
+    }
+
+    fn toggle_launcher_preview(&mut self) {
+        self.cfg.search_preview = !self.cfg.search_preview;
+        store::save_config(&self.cfg);
+        let locked = self.cfg.search_preview;
+        if let Some(l) = self.launcher.as_mut() {
+            l.fixed_height = locked;
+            l.target_h = l.target_height();
+        }
+        if locked {
+            self.sync_launcher_preview(true);
+        } else {
+            self.clear_launcher_preview();
+        }
+        self.start_launcher_anim();
+        self.render_launcher();
+    }
+
     /// Close the card at once, without the fade-out, so it cannot show up in a
     /// screen capture taken right after.
     pub fn close_launcher_now(&mut self) {
@@ -1313,10 +1478,13 @@ impl App {
         l.restored_fg = None;
         l.icons.clear();
         l.icon_pending.clear();
+        l.preview = None;
         l.gfx = None;
         let hwnd = l.hwnd;
         unsafe {
             let _ = KillTimer(Some(hwnd), T_ANIM);
+            let _ = KillTimer(Some(hwnd), T_PREVIEW);
+            let _ = KillTimer(Some(hwnd), T_PDF);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
@@ -1344,10 +1512,13 @@ impl App {
         l.notice = None;
         l.hover_btn = None;
         l.last = None;
+        l.preview = None;
         launcher_activatable(hwnd, false);
         unsafe {
             let _ = KillTimer(Some(hwnd), T_DEBOUNCE);
             let _ = KillTimer(Some(hwnd), T_NOTICE);
+            let _ = KillTimer(Some(hwnd), T_PREVIEW);
+            let _ = KillTimer(Some(hwnd), T_PDF);
         }
         self.ime.clear(hwnd);
         unsafe {
@@ -1385,9 +1556,12 @@ impl App {
         l.top = 0;
         l.sel = 0;
         l.sel_f = 0.0;
+        l.preview = None;
         QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
         unsafe {
             let _ = KillTimer(Some(l.hwnd), T_DEBOUNCE);
+            let _ = KillTimer(Some(l.hwnd), T_PREVIEW);
+            let _ = KillTimer(Some(l.hwnd), T_PDF);
         }
         if run {
             l.programs = run::programs();
@@ -1435,6 +1609,7 @@ impl App {
             ease(&mut l.alpha, l.alpha_to, k, 0.004, &mut moving);
             ease(&mut l.height, l.target_h, k, 0.6, &mut moving);
             ease(&mut l.slide, 0.0, k, 0.6, &mut moving);
+            ease(&mut l.x_f, l.x_to as f32, k, 0.6, &mut moving);
             let want = if l.results.is_empty() || l.history_hot.is_some() {
                 0.0
             } else {
@@ -1516,6 +1691,7 @@ impl App {
         l.target_h = h;
         self.start_launcher_anim();
         self.render_launcher();
+        self.sync_launcher_preview(false);
     }
 
     fn on_launcher_results(&mut self) {
@@ -1637,6 +1813,7 @@ impl App {
     }
 
     fn launcher_text_changed(&mut self) {
+        self.clear_launcher_preview();
         let Some(l) = self.launcher.as_mut() else { return };
         l.all = false;
         l.result_focused = false;
@@ -1746,6 +1923,7 @@ impl App {
         }
         self.start_launcher_anim();
         self.render_launcher();
+        self.sync_launcher_preview(false);
     }
 
     fn launcher_key(&mut self, vk: u16, repeat: bool) {
@@ -1994,7 +2172,13 @@ impl App {
         let h = l.target_height();
         l.target_h = h;
         self.start_launcher_anim();
+        if open {
+            self.clear_launcher_preview();
+        }
         self.render_launcher();
+        if !open {
+            self.sync_launcher_preview(false);
+        }
     }
 
     fn launcher_choose_history(&mut self, row: usize) {
@@ -2119,19 +2303,21 @@ impl App {
             if !l.tracking {
                 need_track = true;
             }
-            let hover = if (0.0..INPUT_H).contains(&y) { button_at(x, y) } else { None };
+            let hover = if x <= W && (0.0..INPUT_H).contains(&y) { button_at(x, y, l.run) } else { None };
             if hover != l.hover_btn {
                 l.hover_btn = hover;
                 changed = true;
             }
             if l.history_hot.is_some() {
-                if let Some(row) = history_row_at(l, y) {
-                    if l.history_hot != Some(row) {
-                        l.history_hot = Some(row);
-                        changed = true;
+                if x <= W {
+                    if let Some(row) = history_row_at(l, y) {
+                        if l.history_hot != Some(row) {
+                            l.history_hot = Some(row);
+                            changed = true;
+                        }
                     }
                 }
-            } else {
+            } else if x <= W {
                 let far = (screen.x - l.mouse.0).abs() + (screen.y - l.mouse.1).abs() >= 8;
                 if far {
                     l.mouse = (screen.x, screen.y);
@@ -2167,6 +2353,7 @@ impl App {
         if changed {
             self.start_launcher_anim();
             self.render_launcher();
+            self.sync_launcher_preview(false);
         }
     }
 
@@ -2177,7 +2364,10 @@ impl App {
         }
         let scale = l.scale;
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
-        let btn = if (0.0..INPUT_H).contains(&y) { button_at(x, y) } else { None };
+        if x > W {
+            return;
+        }
+        let btn = if (0.0..INPUT_H).contains(&y) { button_at(x, y, l.run) } else { None };
         let history_open = l.history_hot.is_some();
         let hist_row = if history_open { history_row_at(l, y) } else { None };
         let row = if !history_open { row_at(l, y) } else { None };
@@ -2249,6 +2439,7 @@ impl App {
             }
             self.start_launcher_anim();
             self.render_launcher();
+            self.sync_launcher_preview(false);
         }
     }
 
@@ -2267,12 +2458,22 @@ impl App {
         let del_press = l.history_delete_press;
         let history_open = l.history_hot.is_some();
         let run = l.run;
+        if x > W {
+            if let Some(l) = self.launcher.as_mut() {
+                l.press_btn = None;
+                l.press_row = None;
+                l.press_pos = None;
+                l.history_delete_press = None;
+            }
+            return;
+        }
         if let Some(b) = press_btn {
             if let Some(l) = self.launcher.as_mut() {
                 l.press_btn = None;
             }
-            if button_at(x, y) == Some(b) {
+            if button_at(x, y, run) == Some(b) {
                 match b {
+                    Button::Preview => self.toggle_launcher_preview(),
                     Button::History => {
                         if run {
                             self.launcher_set_mode(false);
@@ -2319,8 +2520,27 @@ impl App {
         }
     }
 
-    fn launcher_wheel(&mut self, wp: WPARAM) {
+    fn launcher_wheel(&mut self, hwnd: HWND, wp: WPARAM, lp: LPARAM) {
         let up = ((wp.0 >> 16) & 0xffff) as u16 as i16 > 0;
+        let mut pt = POINT { x: crate::lo(lp), y: crate::hi(lp) };
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut pt);
+        }
+        let scale = self.launcher.as_ref().map_or(1.0, |l| l.scale);
+        if pt.x as f32 / scale > W {
+            let metrics = self.launcher.as_ref().and_then(|l| l.pane_metrics());
+            if let Some((_, pane_h)) = metrics {
+                let moved = self
+                    .launcher
+                    .as_mut()
+                    .and_then(|l| l.preview.as_mut())
+                    .is_some_and(|p| p.scroll_by(if up { -3 } else { 3 }, pane_h));
+                if moved {
+                    self.render_launcher();
+                }
+            }
+            return;
+        }
         let history_open = self.launcher.as_ref().is_some_and(|l| l.history_hot.is_some());
         if history_open {
             let Some(l) = self.launcher.as_mut() else { return };
@@ -2387,11 +2607,14 @@ impl App {
         }
         let scale = l.scale;
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
+        if x > W {
+            return;
+        }
         let mut screen = POINT { x: crate::lo(lp), y: crate::hi(lp) };
         unsafe {
             let _ = ClientToScreen(hwnd, &mut screen);
         }
-        if (0.0..INPUT_H).contains(&y) && button_at(x, y).is_none() {
+        if (0.0..INPUT_H).contains(&y) && button_at(x, y, l.run).is_none() {
             let paste = text_input::show_paste_menu(hwnd, screen);
             if paste {
                 self.paste_editor(hwnd);
@@ -2417,6 +2640,7 @@ impl App {
         }
         self.start_launcher_anim();
         self.render_launcher();
+        self.sync_launcher_preview(false);
         let Some(file) = file else { return };
         match self.launcher_row_menu(hwnd, screen) {
             1 => self.launcher_open_selected(false),
@@ -2436,6 +2660,7 @@ impl App {
     fn render_launcher(&mut self) {
         self.ensure_icons();
         let accent = self.accent;
+        let preview_on = self.cfg.search_preview;
         let Some(l) = self.launcher.as_mut() else { return };
         if l.gfx.is_none() {
             return;
@@ -2457,10 +2682,39 @@ impl App {
         let alpha = l.alpha;
         let slide = l.slide.round() as i32;
         let height = l.height.max(1.0);
-        let x = l.x;
+        let fixed_height = l.fixed_height;
         let y = l.y;
-        let pw = l.width_px;
-        let ph = height.round() as i32;
+        let h_logical = (height / scale).min(MAX_H);
+        let (pane_rect, pw, ph) = if preview_on {
+            match l.pane_metrics() {
+                Some((pane_w, _)) => {
+                    let rect = Rect::new(W, 0.5, pane_w, (h_logical - 1.0).max(1.0));
+                    let pw_total = ((W + pane_w) * scale).round() as i32;
+                    (Some(rect), pw_total, height.round() as i32)
+                }
+                None => (None, l.width_px, height.round() as i32),
+            }
+        } else {
+            (None, l.width_px, height.round() as i32)
+        };
+        let total_w = pane_rect.map_or(W, |r| r.x + r.w);
+        let total_px = (total_w * scale).round() as i32;
+        let target_x = if l.work.right > l.work.left {
+            l.work.left + (l.work.right - l.work.left - total_px) / 2
+        } else {
+            l.x_to
+        };
+        if target_x != l.x_to {
+            l.x_to = target_x;
+            if l.last.is_none() {
+                l.last = Some(Instant::now());
+            }
+            unsafe {
+                SetTimer(Some(hwnd), T_ANIM, 15, None);
+            }
+        }
+        l.x = l.x_f.round() as i32;
+        let x = l.x;
         let rows: Vec<RowDraw> = l
             .results
             .iter()
@@ -2495,12 +2749,12 @@ impl App {
             .collect();
         let caret = {
             let g = l.gfx.as_ref().unwrap();
-            let h_logical = (height / scale).min(MAX_H);
-            let card = Rect::new(0.5, 0.5, W - 1.0, h_logical - 1.0);
+            let card = Rect::new(0.5, 0.5, total_w - 1.0, h_logical - 1.0);
             if g.begin(pw, ph).is_err() {
                 return;
             }
             g.fill_rrect(card, RADIUS, BG);
+            let preview = l.preview.as_mut();
             g.clipped_rrect(card, RADIUS, || {
                 let mid = INPUT_H / 2.0;
                 let (glyph, gc) = if run { ('\u{E756}', accent) } else { ('\u{E721}', T2) };
@@ -2515,9 +2769,16 @@ impl App {
                     g.fill_rrect(Rect::new(area.x, mid - 11.0, w, 22.0), 4.0, Color::white(0.16));
                 }
                 g.edit_text_at(&shown, "", area, &g.fonts.input, T1, Some(input.cursor.min(input.units.len())));
-                for b in [Button::History, Button::Clear] {
+                for b in [Button::Preview, Button::History, Button::Clear] {
+                    if matches!(b, Button::Preview) && run {
+                        continue;
+                    }
                     let r = button_rect(b);
-                    let active = matches!(b, Button::History) && history_open;
+                    let active = match b {
+                        Button::History => history_open,
+                        Button::Preview => preview_on,
+                        Button::Clear => false,
+                    };
                     let bg = if active {
                         SEL
                     } else if hover_btn == Some(b) {
@@ -2527,6 +2788,7 @@ impl App {
                     };
                     g.fill_rrect(r, 6.0, bg);
                     let label = match b {
+                        Button::Preview => "预览",
                         Button::History => {
                             if run {
                                 "搜索"
@@ -2537,6 +2799,7 @@ impl App {
                         Button::Clear => "清除",
                     };
                     let ink = match b {
+                        Button::Preview if preview_on => accent,
                         Button::Clear if shown.is_empty() => T3,
                         _ => T1,
                     };
@@ -2600,7 +2863,11 @@ impl App {
                             g.text(&row.name, Rect::new(left, y0 + 7.0, width, 22.0), &g.fonts.body, T1, Align::Left);
                             g.text(&row.sub, Rect::new(left, y0 + 29.0, width, 18.0), &g.fonts.tiny, T2, Align::Left);
                         }
-                        let foot_y = rows_top + nrows as f32 * ROW_H;
+                        let foot_y = if fixed_height {
+                            h_logical - FOOT_H
+                        } else {
+                            rows_top + nrows as f32 * ROW_H
+                        };
                         let (hint, color) = if let Some(n) = &notice {
                             (n.clone(), accent)
                         } else if run {
@@ -2627,6 +2894,15 @@ impl App {
                         };
                         let foot = Rect::new(PAD + 16.0, foot_y + 2.0, W - PAD - 14.0 - (PAD + 16.0), FOOT_H - 4.0);
                         g.text(&hint, foot, &g.fonts.small, color, Align::Left);
+                    }
+                }
+                if let Some(rect) = pane_rect {
+                    g.fill_rrect(Rect::new(rect.x - 0.5, 10.0, 1.0, (rect.h - 20.0).max(1.0)), 0.0, BORDER);
+                    if let Some(p) = preview {
+                        p.paint(g, rect, scale, accent);
+                    } else {
+                        let hint = if run { "运行模式不支持预览" } else { "选择文件以预览" };
+                        g.text(hint, rect, &g.fonts.small, T3, Align::Center);
                     }
                 }
             });
@@ -2661,6 +2937,27 @@ impl App {
                         }
                         if let Some(l) = self.launcher.as_mut() {
                             l.notice = None;
+                        }
+                        self.render_launcher();
+                    }
+                    T_PREVIEW => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), T_PREVIEW);
+                        }
+                        self.load_launcher_preview();
+                    }
+                    T_PDF => {
+                        let still = {
+                            let Some(l) = self.launcher.as_mut() else { return LRESULT(0) };
+                            match (l.gfx.as_ref(), l.preview.as_mut()) {
+                                (Some(g), Some(p)) => p.poll(g),
+                                _ => false,
+                            }
+                        };
+                        if !still {
+                            unsafe {
+                                let _ = KillTimer(Some(hwnd), T_PDF);
+                            }
                         }
                         self.render_launcher();
                     }
@@ -2710,7 +3007,7 @@ impl App {
             }
             WM_MOUSEWHEEL => {
                 if open {
-                    self.launcher_wheel(wp);
+                    self.launcher_wheel(hwnd, wp, lp);
                 }
                 LRESULT(0)
             }
