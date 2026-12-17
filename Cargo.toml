@@ -15,6 +15,7 @@ default = ["media"]
 media = [
   "windows/Media_Control",
   "windows/Storage_Streams",
+  "windows/Data_Pdf",
   "windows/Foundation",
   "windows/Foundation_Collections",
   "windows/Devices_Radios","windows/Devices_Bluetooth","windows/Devices_Enumeration",
@@ -24,6 +25,7 @@ media = [
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 windows-numerics = "0.3"
 windows-core = "0.62"
+windows-future = "0.3"
 windows = { version = "0.62.2", features = [
   "Win32_Foundation",
   "Win32_Globalization",

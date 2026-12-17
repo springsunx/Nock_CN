@@ -26,6 +26,7 @@ use crate::store::{self, AppEntry, Config, Todo};
 use crate::sys;
 use crate::text_input;
 mod panels;
+mod pdf;
 mod viewer;
 mod shell_preview;
 mod preview_input;

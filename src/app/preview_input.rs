@@ -72,6 +72,11 @@ impl App {
                 VK_SPACE | VK_ESCAPE | VK_RETURN => self.close_preview(),
                 VK_LEFT => self.step_preview(-1),
                 VK_RIGHT => self.step_preview(1),
+                VK_PRIOR | VK_NEXT => {
+                    if let Some(v) = &mut self.preview {
+                        v.turn_page(if vk == VK_PRIOR { -1 } else { 1 });
+                    }
+                }
                 VK_F11 => {
                     if let Some(v) = &mut self.preview {
                         v.toggle_full();
@@ -263,6 +268,11 @@ impl App {
                 VK_ESCAPE | VK_SPACE => self.close_preview(),
                 VK_LEFT | VK_UP => self.step_preview(-1),
                 VK_RIGHT | VK_DOWN => self.step_preview(1),
+                VK_PRIOR | VK_NEXT => {
+                    if let Some(v) = &mut self.preview {
+                        v.turn_page(if vk == VK_PRIOR.0 { -1 } else { 1 });
+                    }
+                }
                 VK_F11 => {
                     if let Some(v) = &mut self.preview {
                         v.toggle_full();

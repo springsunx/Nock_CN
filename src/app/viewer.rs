@@ -8,10 +8,13 @@ const MUTED: Color = Color::rgb(191, 188, 180);
 const LIGHT: Color = Color::rgb(246, 244, 239);
 const GOLD: Color = Color::rgb(240, 211, 137);
 const IDLE: usize = 1;
+/// Polls the background PDF page render until it finishes.
+const RENDER: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Action {
     Step(i32),
+    Page(i32),
     Zoom(i32),
     Full,
     Close,
@@ -184,6 +187,12 @@ fn wrap(lines: &mut Vec<String>, text: &str) {
 
 const TEXT_LIMIT: u64 = 65536;
 
+/// True when the bytes carry a PDF header (the spec allows leading junk before `%PDF-`).
+fn pdf_magic(b: &[u8]) -> bool {
+    let head = &b[..b.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
 /// True when the bytes start with a known image container signature.
 fn image_magic(b: &[u8]) -> bool {
     if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
@@ -334,6 +343,7 @@ pub(super) struct FileData {
     title: String,
     info: String,
     image: Option<Vec<u8>>,
+    pdf: bool,
     lines: Vec<String>,
     plain: bool,
 }
@@ -394,6 +404,10 @@ impl FileData {
                         .push("图片无法解码或超过预览限制（16 MB，6400 万像素）".into());
                     return out;
                 }
+                if pdf_magic(bytes) {
+                    out.pdf = true;
+                    return out;
+                }
                 let truncated = bytes.len() as u64 > TEXT_LIMIT;
                 let sample = &bytes[..bytes.len().min(TEXT_LIMIT as usize)];
                 if let Some(text) = decode_text(sample) {
@@ -407,6 +421,10 @@ impl FileData {
                     out.plain = true;
                     return out;
                 }
+            }
+            if p.extension().is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("ai")) {
+                out.lines.push("此 AI 文件未包含 PDF 兼容内容，无法预览".into());
+                return out;
             }
             wrap(&mut out.lines, path);
         }
@@ -426,6 +444,11 @@ pub(super) struct Viewer {
     icon: Option<ID2D1Bitmap>,
     source: Option<ImageSource>,
     image: Option<ID2D1Bitmap>,
+    /// Loaded PDF document; its current page is shown through the image pipeline.
+    pdf: Option<super::pdf::Pdf>,
+    /// The pending PDF render produces a fresh page (fit to the window) rather
+    /// than a sharper version of the current zoom.
+    fit_render: bool,
     bitmap_px: (u32, u32),
     original: (f32, f32),
     dest: Rect,
@@ -533,12 +556,13 @@ unsafe extern "system" fn viewer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if msg == WM_MOUSEWHEEL {
                 let _ = ScreenToClient(hwnd, &mut at);
             }
-            if msg == WM_TIMER {
+            if msg == WM_TIMER && wp.0 == IDLE {
                 let _ = KillTimer(Some(hwnd), IDLE);
             }
+            let x_bits = if msg == WM_TIMER { wp.0 as u16 } else { at.x as u16 };
             let packed = msg as u64
                 | (wp.0 as u64 & 0xffff0000)
-                | ((at.x as u16 as u64) << 32)
+                | ((x_bits as u64) << 32)
                 | ((at.y as u16 as u64) << 48);
             let _ = PostMessageW(
                 Some(owner),
@@ -594,7 +618,7 @@ impl Viewer {
     fn new(
         owner: HWND,
         monitor: RECT,
-        data: FileData,
+        mut data: FileData,
         bytes: Option<&[u8]>,
         full: bool,
         pos: (usize, usize),
@@ -616,12 +640,42 @@ impl Viewer {
         // can toggle full screen without reallocating.
         let (bw, bh) = (w, h);
         let gfx = Gfx::new(bw, bh, dpi).ok()?;
-        let source = bytes.and_then(|b| gfx.image_source(b, 8192).ok());
-        if data.path.is_empty() && source.is_none() {
+        // PDF pages are rendered asynchronously through Windows.Data.Pdf and then
+        // use the same zoom/pan/full-screen image pipeline as ordinary pictures.
+        let mut pdf = None;
+        let mut pdf_width = 0;
+        if data.pdf {
+            if let Some(doc) = super::pdf::Pdf::open(&data.path) {
+                let (wlog, hlog) = if full {
+                    (w as f32 / dpi, h as f32 / dpi)
+                } else {
+                    (compact.0 as f32 / dpi, compact.1 as f32 / dpi)
+                };
+                let fit = image_rect(wlog, hlog, doc.size.0, doc.size.1);
+                let fit_px = (fit.w * dpi).round() as u32;
+                pdf_width = super::pdf::initial_width(fit_px, doc.size);
+                pdf = Some(doc);
+            }
+        }
+        let source = if pdf.is_some() {
+            None
+        } else {
+            bytes.and_then(|b| gfx.image_source(b, 8192).ok())
+        };
+        if data.pdf && pdf.is_none() {
+            data.lines = vec!["PDF 无法预览（可能已加密或文件损坏）".into()];
+        }
+        if pdf.is_some() {
+            data.lines = vec!["正在渲染…".into()];
+        }
+        if data.path.is_empty() && source.is_none() && pdf.is_none() {
             return None;
         }
-        let original = source.as_ref().map_or((1., 1.), |s| (s.width as f32, s.height as f32));
-        let icon = if source.is_none() && !data.plain && !data.path.is_empty() {
+        let original = match &pdf {
+            Some(doc) => doc.size,
+            None => source.as_ref().map_or((1., 1.), |s| (s.width as f32, s.height as f32)),
+        };
+        let icon = if source.is_none() && pdf.is_none() && !data.plain && !data.path.is_empty() {
             sys::file_icon(Path::new(&data.path)).and_then(|ico| {
                 let bitmap = gfx.bitmap_from_hicon(ico).ok();
                 unsafe {
@@ -677,6 +731,8 @@ impl Viewer {
             full,
             source,
             image: None,
+            pdf,
+            fit_render: false,
             bitmap_px: (0, 0),
             original,
             dest: Rect::new(0., 0., 1., 1.),
@@ -693,6 +749,10 @@ impl Viewer {
             visible: true,
         };
         v.layout();
+        if v.pdf.is_some() && !v.start_fit_render(pdf_width) {
+            v.pdf = None;
+            v.lines = vec!["PDF 无法预览（可能已加密或文件损坏）".into()];
+        }
         if v.source.is_some() && v.image.is_none() {
             return None;
         }
@@ -704,6 +764,74 @@ impl Viewer {
         }
         v.wake();
         Some(v)
+    }
+    /// Starts a render of the current PDF page fitted to the window.
+    fn start_fit_render(&mut self, width: u32) -> bool {
+        let Some(p) = self.pdf.as_mut() else { return false; };
+        if !p.start_render(width) {
+            return false;
+        }
+        self.fit_render = true;
+        unsafe {
+            SetTimer(Some(self.hwnd), RENDER, 12, None);
+        }
+        true
+    }
+    /// Drops the PDF preview after a render or decode failure and shows the
+    /// fallback message instead.
+    fn pdf_failed(&mut self) {
+        self.pdf = None;
+        self.source = None;
+        self.image = None;
+        self.bitmap_px = (0, 0);
+        self.pan = None;
+        self.drag = None;
+        self.lines = vec!["PDF 无法预览（可能已加密或文件损坏）".into()];
+        let _ = self.paint();
+    }
+    /// Checks the pending PDF render; returns true while one is still running.
+    fn poll_render(&mut self) -> bool {
+        let done = match self.pdf.as_mut() {
+            Some(p) => p.poll(),
+            None => return false,
+        };
+        let Some(bytes) = done else {
+            let pending = self.pdf.as_ref().is_some_and(|p| p.is_pending());
+            if !pending
+                && self.pdf.as_ref().is_some_and(|p| p.failed())
+                && std::mem::take(&mut self.fit_render)
+            {
+                self.pdf_failed();
+            }
+            return pending;
+        };
+        let Ok(src) = self.gfx.image_source(&bytes, 8192) else {
+            if let Some(p) = self.pdf.as_mut() {
+                p.fail();
+            }
+            if std::mem::take(&mut self.fit_render) {
+                self.pdf_failed();
+            }
+            return false;
+        };
+        let fit = std::mem::take(&mut self.fit_render);
+        self.source = Some(src);
+        if fit {
+            self.lines.clear();
+            if let Some(p) = self.pdf.as_ref() {
+                self.original = p.size;
+            }
+            self.pan = None;
+            self.drag = None;
+            self.image = None;
+            self.bitmap_px = (0, 0);
+            self.layout();
+        } else {
+            self.refresh_image();
+        }
+        self.wake();
+        let _ = self.paint();
+        self.pdf.as_ref().is_some_and(|p| p.is_pending())
     }
     fn dims(&self) -> (f32, f32) {
         (self.size.0 as f32 / self.dpi, self.size.1 as f32 / self.dpi)
@@ -736,10 +864,24 @@ impl Viewer {
     /// Re-create the bitmap at the destination's exact device-pixel size using
     /// the high-quality WIC filter, and snap the destination to whole pixels.
     fn refresh_image(&mut self) {
-        let Some(source) = self.source.as_ref() else { return; };
         let dpi = self.dpi;
         let tw = ((self.dest.w * dpi).round() as u32).max(1);
         let th = ((self.dest.h * dpi).round() as u32).max(1);
+        // Zooming a PDF past the rendered page resolution re-renders it sharper
+        // in the background; the current bitmap is scaled up until it arrives.
+        if let Some(p) = self.pdf.as_mut() {
+            let (rw, _) = p.rendered();
+            if tw > rw && !p.failed() && !p.is_pending() {
+                let want = (tw.max(rw + rw / 2)).min(super::pdf::max_width(p.size));
+                if want > rw && p.start_render(want) {
+                    self.fit_render = false;
+                    unsafe {
+                        SetTimer(Some(self.hwnd), RENDER, 12, None);
+                    }
+                }
+            }
+        }
+        let Some(source) = self.source.as_ref() else { return; };
         if self.image.is_none() || self.bitmap_px != (tw, th) {
             let Ok(bitmap) = self.gfx.image_bitmap(source, tw, th) else { return; };
             self.image = Some(bitmap);
@@ -749,6 +891,33 @@ impl Viewer {
         self.dest.h = th as f32 / dpi;
         self.dest.x = (self.dest.x * dpi).round() / dpi;
         self.dest.y = (self.dest.y * dpi).round() / dpi;
+    }
+    /// Shows another page of a PDF, fitted to the window again.
+    pub fn turn_page(&mut self, d: i32) -> bool {
+        let Some(p) = self.pdf.as_mut() else { return false; };
+        if !p.turn(d) {
+            return false;
+        }
+        let size = p.size;
+        let (w, h) = self.dims();
+        let fit = image_rect(w, h, size.0, size.1);
+        let fit_px = (fit.w * self.dpi).round() as u32;
+        let width = super::pdf::initial_width(fit_px, size);
+        self.original = size;
+        self.source = None;
+        self.image = None;
+        self.bitmap_px = (0, 0);
+        self.pan = None;
+        self.drag = None;
+        self.lines = vec!["正在渲染…".into()];
+        self.layout();
+        self.wake();
+        if !self.start_fit_render(width) {
+            self.pdf_failed();
+            return false;
+        }
+        let _ = self.paint();
+        true
     }
     /// Destination snapped to whole device pixels; the bitmap is already at
     /// that exact pixel size, so it is drawn 1:1 with no extra resampling.
@@ -791,7 +960,27 @@ impl Viewer {
         }
         b.push(button(Full, 296., if self.full { '\u{e73f}' } else { '\u{e740}' }));
         b.push(button(Close, r.w - 40., '\u{e711}'));
+        b.extend(self.page_buttons());
         b
+    }
+    fn page_label(&self) -> Option<String> {
+        let p = self.pdf.as_ref()?;
+        Some(format!("{}    第 {} / {} 页", self.title, p.page + 1, p.pages))
+    }
+    /// Floating pill above the toolbar with the file name and PDF page indicator.
+    fn page_bar(&self) -> Option<Rect> {
+        let label = self.page_label()?;
+        let (w, _) = self.dims();
+        let r = self.bar();
+        let length = (self.gfx.text_width(&label, &self.gfx.fonts.small) + 28. + 68.).min(w - 40.);
+        Some(Rect::new((w - length) / 2., r.y - 37., length, 29.))
+    }
+    fn page_buttons(&self) -> Vec<(Action, Rect, char)> {
+        let Some(pill) = self.page_bar() else { return Vec::new() };
+        vec![
+            (Action::Page(-1), Rect::new(pill.x + 2., pill.y + 2., 28., 25.), '\u{e76b}'),
+            (Action::Page(1), Rect::new(pill.x + pill.w - 30., pill.y + 2., 28., 25.), '\u{e76c}'),
+        ]
     }
     fn rows(&self) -> usize {
         let h = if self.full && self.image.is_none() {
@@ -893,25 +1082,47 @@ impl Viewer {
                     GOLD,
                     Align::Center,
                 );
-                let label = format!(
-                    "{}    {} × {}",
-                    self.title, self.original.0, self.original.1
-                );
-                let length = (g.text_width(&label, &f.small) + 28.).min(w - 40.);
-                let name = Rect::new((w - length) / 2., r.y - 37., length, 29.);
-                g.fill_rrect(name, 14., Color(0., 0., 0., 0.72));
-                g.text(
-                    &label,
-                    Rect::new(name.x + 10., name.y, name.w - 20., name.h),
-                    &f.small,
-                    LIGHT,
-                    Align::Center,
-                );
+                if let Some(pill) = self.page_bar() {
+                    g.fill_rrect(pill, 14., Color(0., 0., 0., 0.72));
+                    g.stroke_rrect(pill, 14., Color::white(0.14), 1.);
+                    if let Some(label) = self.page_label() {
+                        g.text(
+                            &label,
+                            Rect::new(pill.x + 34., pill.y, pill.w - 68., pill.h),
+                            &f.small,
+                            LIGHT,
+                            Align::Center,
+                        );
+                    }
+                } else {
+                    let label = format!(
+                        "{}    {} × {}",
+                        self.title, self.original.0, self.original.1
+                    );
+                    let length = (g.text_width(&label, &f.small) + 28.).min(w - 40.);
+                    let name = Rect::new((w - length) / 2., r.y - 37., length, 29.);
+                    g.fill_rrect(name, 14., Color(0., 0., 0., 0.72));
+                    g.text(
+                        &label,
+                        Rect::new(name.x + 10., name.y, name.w - 20., name.h),
+                        &f.small,
+                        LIGHT,
+                        Align::Center,
+                    );
+                }
             }
             for (a, b, glyph) in self.buttons() {
-                let enabled = !matches!(a,Action::Step(d) if (d<0&&index<=1)||(d>0&&index>=total));
+                let enabled = match a {
+                    Action::Step(d) => !((d < 0 && index <= 1) || (d > 0 && index >= total)),
+                    Action::Page(d) => self.pdf.as_ref().is_some_and(|p| {
+                        let next = p.page as i64 + d as i64;
+                        next >= 0 && next < p.pages as i64
+                    }),
+                    _ => true,
+                };
                 if self.hover == Some(a) && enabled {
-                    g.fill_rrect(b, 17., Color::white(0.13));
+                    let radius = if matches!(a, Action::Page(_)) { 8. } else { 17. };
+                    g.fill_rrect(b, radius, Color::white(0.13));
                 }
                 g.icon(
                     glyph,
@@ -958,6 +1169,14 @@ impl Viewer {
         let y = py as f32 / self.dpi;
         let (w, h) = self.dims();
         if msg == WM_TIMER {
+            if px as usize == RENDER {
+                if !self.poll_render() {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), RENDER);
+                    }
+                }
+                return None;
+            }
             if self.pan.is_none()
                 && self.drag.is_none()
                 && self.pressed.is_none()
@@ -1057,6 +1276,10 @@ impl Viewer {
                 if let Some(a) = self.pressed.take().filter(|a| Some(*a) == self.hover) {
                     match a {
                         Action::Zoom(d) => self.magnify(w / 2., h / 2., Some(1.2f32.powi(d))),
+                        Action::Page(d) => {
+                            self.turn_page(d);
+                            return None;
+                        }
                         Action::Full => {
                             self.toggle_full();
                             return None;
@@ -1226,6 +1449,11 @@ mod tests {
         bmp[1] = b'M';
         bmp[14] = 0x28;
         assert!(image_magic(&bmp));
+        assert!(pdf_magic(b"%PDF-1.7\n"));
+        assert!(pdf_magic(b"junk\r\n%PDF-1.4\n"));
+        assert!(!pdf_magic(b"PDF is not a header"));
+        let late = [vec![b' '; 1100], b"%PDF-1.4".to_vec()].concat();
+        assert!(!pdf_magic(&late), "header must be within the first 1024 bytes");
     }
 
     #[test]
@@ -1250,6 +1478,128 @@ mod tests {
         assert!(renamed.plain && renamed.lines[0] == "其实是文本");
         let picture = read(&pic);
         assert!(!picture.plain && picture.image.is_some());
+        let fake_pdf = dir.join("report.txt");
+        std::fs::write(&fake_pdf, b"%PDF-1.4\nnot really a pdf").unwrap();
+        let pdf = read(&fake_pdf);
+        assert!(pdf.pdf && pdf.lines.is_empty() && !pdf.plain && pdf.image.is_none());
+        // PDF-compatible Illustrator files are recognized by their header alone.
+        let ai_pdf = dir.join("artwork.ai");
+        std::fs::write(&ai_pdf, b"%PDF-1.6\n%....").unwrap();
+        assert!(read(&ai_pdf).pdf);
+        // Illustrator files saved without PDF compatibility cannot be rendered.
+        let ai_raw = dir.join("private.ai");
+        std::fs::write(&ai_raw, [0x25, 0x21, 0x50, 0x53, 0x00, 0x01, 0x02, 0x03, 0xff]).unwrap();
+        let raw = read(&ai_raw);
+        assert!(!raw.pdf && !raw.plain && raw.lines.iter().any(|l| l.contains("PDF 兼容")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_pdf() -> Vec<u8> {
+        let page1 = "BT /F1 24 Tf 24 350 Td (Page One) Tj ET";
+        let page2 = "BT /F1 24 Tf 24 250 Td (Page Two) Tj ET";
+        let objects: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{page1}\nendstream", page1.len()),
+            format!("<< /Length {} >>\nstream\n{page2}\nendstream", page2.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", i + 1, obj));
+        }
+        let xref = pdf.len();
+        pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+        for off in &offsets {
+            pdf.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        pdf.into_bytes()
+    }
+
+    #[test]
+    #[ignore = "requires Windows.Data.Pdf and a hidden owner window"]
+    fn pdf_preview_renders_and_turns_pages() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let dir = std::env::temp_dir().join(format!("nock-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.pdf");
+        std::fs::write(&path, sample_pdf()).unwrap();
+        let owner = unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap()
+        };
+        let bounds = RECT { left: 0, top: 0, right: 1200, bottom: 800 };
+        let mut v = Viewer::file(owner, bounds, path.to_string_lossy().as_ref(), false, (1, 1), None).unwrap();
+        let pump = |v: &mut Viewer| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while v.pdf.as_ref().is_some_and(|p| p.is_pending()) {
+                assert!(std::time::Instant::now() < deadline, "PDF render timed out");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                // Drive the real render timer path through the viewer window.
+                let mut event = MSG::default();
+                unsafe {
+                    SendMessageW(v.hwnd, WM_TIMER, Some(WPARAM(RENDER)), Some(LPARAM(0)));
+                    while PeekMessageW(&mut event, Some(owner), WM_VIEW_INPUT, WM_VIEW_INPUT, PM_REMOVE).as_bool() {
+                        v.input(event.lParam.0);
+                    }
+                }
+            }
+        };
+        assert!(v.pdf.is_some() && v.image.is_none(), "page renders asynchronously");
+        assert!(v.lines.iter().any(|l| l.contains("正在渲染")), "{:?}", v.lines);
+        pump(&mut v);
+        assert!(v.pdf.is_some() && v.image.is_some(), "PDF page should render through the image pipeline");
+        assert!(v.lines.is_empty(), "{:?}", v.lines);
+        let p = v.pdf.as_ref().unwrap();
+        assert_eq!((p.pages, p.page), (2, 0));
+        let close = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1;
+        // PdfPage.Size() reports 96-DPI DIPs: a 300 x 400 pt page is 400 x 533.3 DIP.
+        assert!(close(v.original, (400., 533.3333)), "{:?}", v.original);
+        assert!(v.page_bar().is_some());
+        assert!(v.buttons().iter().any(|b| b.0 == Action::Page(1)));
+        let click = |v: &mut Viewer, x: i32, y: i32| {
+            let lp = LPARAM((x as isize) | ((y as isize) << 16));
+            for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                let mut event = MSG::default();
+                unsafe {
+                    SendMessageW(v.hwnd, msg, None, Some(lp));
+                    assert!(PeekMessageW(&mut event, Some(owner), WM_VIEW_INPUT, WM_VIEW_INPUT, PM_REMOVE).as_bool());
+                }
+                v.input(event.lParam.0);
+            }
+        };
+        let next = v.page_buttons().into_iter().find(|b| b.0 == Action::Page(1)).unwrap().1;
+        click(&mut v, next.cx() as i32, next.cy() as i32);
+        assert_eq!(v.pdf.as_ref().unwrap().page, 1, "page button click should turn the page");
+        assert!(close(v.original, (533.3333, 400.)), "{:?}", v.original);
+        pump(&mut v);
+        assert!(v.image.is_some());
+        assert!(!v.turn_page(1));
+        assert!(v.turn_page(-1));
+        assert_eq!(v.pdf.as_ref().unwrap().page, 0);
+        assert!(close(v.original, (400., 533.3333)), "{:?}", v.original);
+        pump(&mut v);
+        assert!(v.image.is_some());
+        assert!(!v.turn_page(-1));
+        // Zooming past the rendered page resolution re-renders it sharper.
+        let before = v.pdf.as_ref().unwrap().rendered().0;
+        let (w, h) = v.dims();
+        for _ in 0..6 {
+            v.magnify(w / 2., h / 2., Some(1.5));
+        }
+        pump(&mut v);
+        assert!(v.pdf.as_ref().unwrap().rendered().0 > before, "expected a sharper page render");
+        drop(v);
+        unsafe { let _ = DestroyWindow(owner); }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

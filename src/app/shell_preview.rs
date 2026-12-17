@@ -74,7 +74,7 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         && (active == 0
             || !matches!(
                 vk,
-                VK_ESCAPE | VK_F11 | VK_RETURN | VK_LEFT | VK_RIGHT | VK_DOWN | VK_UP
+                VK_ESCAPE | VK_F11 | VK_RETURN | VK_LEFT | VK_RIGHT | VK_DOWN | VK_UP | VK_PRIOR | VK_NEXT
             ))
     {
         return pass();
@@ -111,7 +111,7 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             SPACE.set(id);
             return LRESULT(1);
         }
-    } else if active == id && send(vk, id) && matches!(vk, VK_ESCAPE | VK_F11 | VK_LEFT | VK_RIGHT)
+    } else if active == id && send(vk, id) && matches!(vk, VK_ESCAPE | VK_F11 | VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT)
     {
         return LRESULT(1);
     }
