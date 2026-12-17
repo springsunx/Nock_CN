@@ -53,6 +53,7 @@ const T_ANIM: usize = 2;
 const T_NOTICE: usize = 3;
 const T_PREVIEW: usize = 4;
 const T_PDF: usize = 5;
+const T_TIP: usize = 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const BG: Color = Color(0.098, 0.094, 0.082, 0.97);
@@ -63,6 +64,12 @@ const T3: Color = Color::white(0.38);
 const SEL: Color = Color::white(0.10);
 const BTN: Color = Color::white(0.08);
 const BTN_HOT: Color = Color::white(0.15);
+const TIP_BG: Color = Color::rgb(45, 43, 37);
+/// Header icon buttons: 32×32 squares, 6px apart, 16px from the card's right edge.
+const HEADER_BTN: f32 = 32.0;
+const HEADER_GAP: f32 = 6.0;
+const HEADER_RIGHT: f32 = 16.0;
+const TIP_H: f32 = 24.0;
 
 const SEARCH_HINT: &str = "搜索文件、应用或命令  ·  输入 > 运行";
 const RUN_HINT: &str = "键入程序、文件夹、文档或网站";
@@ -788,23 +795,28 @@ enum Button {
     Clear,
 }
 
-fn button_rect(b: Button) -> Rect {
-    match b {
-        Button::Preview => Rect::new(W - 222.0, 16.0, 52.0, 32.0),
-        Button::History => Rect::new(W - 164.0, 16.0, 78.0, 32.0),
-        Button::Clear => Rect::new(W - 80.0, 16.0, 64.0, 32.0),
-    }
+fn button_rect(b: Button, run: bool) -> Rect {
+    let last = W - HEADER_RIGHT - HEADER_BTN;
+    let step = HEADER_BTN + HEADER_GAP;
+    let x = match b {
+        Button::Preview => last,
+        Button::History => if run { last } else { last - step },
+        Button::Clear => if run { last - step } else { last - 2.0 * step },
+    };
+    Rect::new(x, 16.0, HEADER_BTN, HEADER_BTN)
 }
 
 fn button_at(x: f32, y: f32, run: bool) -> Option<Button> {
-    [Button::Preview, Button::History, Button::Clear]
+    [Button::Clear, Button::History, Button::Preview]
         .into_iter()
         .filter(|b| !(run && matches!(b, Button::Preview)))
-        .find(|b| button_rect(*b).contains(x, y))
+        .find(|b| button_rect(*b, run).contains(x, y))
 }
 
-fn input_area() -> Rect {
-    Rect::new(58.0, INPUT_H / 2.0 - 18.0, 292.0, 36.0)
+fn input_area(run: bool) -> Rect {
+    let buttons = if run { 2.0 } else { 3.0 };
+    let right = W - HEADER_RIGHT - (buttons * HEADER_BTN + (buttons - 1.0) * HEADER_GAP) - 8.0;
+    Rect::new(58.0, INPUT_H / 2.0 - 18.0, (right - 58.0).max(80.0), 36.0)
 }
 
 fn history_row_rect(row: usize) -> Rect {
@@ -1005,6 +1017,8 @@ pub struct Launcher {
     restored_fg: Option<HWND>,
     mouse: (i32, i32),
     hover_btn: Option<Button>,
+    /// Button whose hover tooltip is currently shown.
+    tip: Option<Button>,
     press_btn: Option<Button>,
     press_row: Option<usize>,
     /// Pointer position (logical, client) where the pressed row went down.
@@ -1070,6 +1084,7 @@ impl Launcher {
             restored_fg: None,
             mouse: (0, 0),
             hover_btn: None,
+            tip: None,
             press_btn: None,
             press_row: None,
             press_pos: None,
@@ -1096,6 +1111,7 @@ impl Launcher {
                 self.icons.clear();
                 self.icon_pending.clear();
                 self.preview = None;
+                self.tip = None;
                 true
             }
             Err(_) => false,
@@ -1326,9 +1342,11 @@ impl App {
         l.work = work;
         l.fixed_height = fixed_height;
         l.preview = None;
+        l.tip = None;
         unsafe {
             let _ = KillTimer(Some(l.hwnd), T_PREVIEW);
             let _ = KillTimer(Some(l.hwnd), T_PDF);
+            let _ = KillTimer(Some(l.hwnd), T_TIP);
         }
         let target = l.target_height();
         l.target_h = target;
@@ -1479,12 +1497,14 @@ impl App {
         l.icons.clear();
         l.icon_pending.clear();
         l.preview = None;
+        l.tip = None;
         l.gfx = None;
         let hwnd = l.hwnd;
         unsafe {
             let _ = KillTimer(Some(hwnd), T_ANIM);
             let _ = KillTimer(Some(hwnd), T_PREVIEW);
             let _ = KillTimer(Some(hwnd), T_PDF);
+            let _ = KillTimer(Some(hwnd), T_TIP);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
@@ -1511,6 +1531,7 @@ impl App {
         l.press_btn = None;
         l.notice = None;
         l.hover_btn = None;
+        l.tip = None;
         l.last = None;
         l.preview = None;
         launcher_activatable(hwnd, false);
@@ -1519,6 +1540,7 @@ impl App {
             let _ = KillTimer(Some(hwnd), T_NOTICE);
             let _ = KillTimer(Some(hwnd), T_PREVIEW);
             let _ = KillTimer(Some(hwnd), T_PDF);
+            let _ = KillTimer(Some(hwnd), T_TIP);
         }
         self.ime.clear(hwnd);
         unsafe {
@@ -1557,11 +1579,13 @@ impl App {
         l.sel = 0;
         l.sel_f = 0.0;
         l.preview = None;
+        l.tip = None;
         QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
         unsafe {
             let _ = KillTimer(Some(l.hwnd), T_DEBOUNCE);
             let _ = KillTimer(Some(l.hwnd), T_PREVIEW);
             let _ = KillTimer(Some(l.hwnd), T_PDF);
+            let _ = KillTimer(Some(l.hwnd), T_TIP);
         }
         if run {
             l.programs = run::programs();
@@ -2326,6 +2350,13 @@ impl App {
             let hover = if x <= W && (0.0..INPUT_H).contains(&y) { button_at(x, y, l.run) } else { None };
             if hover != l.hover_btn {
                 l.hover_btn = hover;
+                l.tip = None;
+                unsafe {
+                    let _ = KillTimer(Some(l.hwnd), T_TIP);
+                    if hover.is_some() {
+                        SetTimer(Some(l.hwnd), T_TIP, 450, None);
+                    }
+                }
                 changed = true;
             }
             if l.history_hot.is_some() {
@@ -2409,7 +2440,7 @@ impl App {
         if (0.0..INPUT_H).contains(&y) && btn.is_none() {
             let (text, cursor, area) = {
                 let Some(l) = self.launcher.as_ref() else { return };
-                (String::from_utf16_lossy(&l.input.units), l.input.cursor, input_area())
+                (String::from_utf16_lossy(&l.input.units), l.input.cursor, input_area(l.run))
             };
             let idx = self
                 .launcher
@@ -2439,6 +2470,10 @@ impl App {
             l.press_btn = btn;
             l.press_row = None;
             l.history_delete_press = None;
+            l.tip = None;
+            unsafe {
+                let _ = KillTimer(Some(l.hwnd), T_TIP);
+            }
             return;
         }
         if history_open {
@@ -2646,7 +2681,7 @@ impl App {
 
     fn launcher_paste_menu(&mut self, hwnd: HWND) {
         let Some(l) = self.launcher.as_ref() else { return };
-        let area = input_area();
+        let area = input_area(l.run);
         let at = POINT {
             x: l.x + (area.x * l.scale) as i32,
             y: l.y + l.slide.round() as i32 + (INPUT_H * l.scale) as i32,
@@ -2739,23 +2774,40 @@ impl App {
         let history: Option<(Vec<String>, usize)> = l.history_hot.map(|hot| (l.history.entries().to_vec(), hot));
         let notice = l.notice.clone();
         let hover_btn = l.hover_btn;
+        let tip = l.tip;
         let alpha = l.alpha;
         let slide = l.slide.round() as i32;
         let height = l.height.max(1.0);
         let fixed_height = l.fixed_height;
         let y = l.y;
         let h_logical = (height / scale).min(MAX_H);
+        let tip_active = tip.is_some_and(|b| hover_btn == Some(b) && !(run && b == Button::Preview));
+        // Tooltips normally sit under the header buttons. On a short card (empty
+        // query) they hang below the card instead; the layered window temporarily
+        // grows by a transparent strip so the tip is not clipped.
+        let tip_below = 16.0 + HEADER_BTN + 6.0;
+        let tip_y = if tip_below + TIP_H <= h_logical - 4.0 {
+            tip_below
+        } else {
+            h_logical + 4.0
+        };
+        let tip_extra = if tip_active {
+            ((tip_y + TIP_H + 4.0 - h_logical).max(0.0) * scale).ceil() as i32
+        } else {
+            0
+        };
+        let ph_card = height.round() as i32;
         let (pane_rect, pw, ph) = if preview_on {
             match l.pane_metrics() {
                 Some((pane_w, _)) => {
                     let rect = Rect::new(W, 0.5, pane_w, (h_logical - 1.0).max(1.0));
                     let pw_total = ((W + pane_w) * scale).round() as i32;
-                    (Some(rect), pw_total, height.round() as i32)
+                    (Some(rect), pw_total, ph_card + tip_extra)
                 }
-                None => (None, l.width_px, height.round() as i32),
+                None => (None, l.width_px, ph_card + tip_extra),
             }
         } else {
-            (None, l.width_px, height.round() as i32)
+            (None, l.width_px, ph_card + tip_extra)
         };
         let total_w = pane_rect.map_or(W, |r| r.x + r.w);
         let total_px = (total_w * scale).round() as i32;
@@ -2819,7 +2871,7 @@ impl App {
                 let mid = INPUT_H / 2.0;
                 let (glyph, gc) = if run { ('\u{E756}', accent) } else { ('\u{E721}', T2) };
                 g.icon(glyph, Rect::new(22.0, mid - 14.0, 30.0, 28.0), &g.fonts.icon18, gc);
-                let area = input_area();
+                let area = input_area(run);
                 let shown = String::from_utf16_lossy(&input.units);
                 if shown.is_empty() {
                     let hint = if run { RUN_HINT } else { SEARCH_HINT };
@@ -2829,11 +2881,11 @@ impl App {
                     g.fill_rrect(Rect::new(area.x, mid - 11.0, w, 22.0), 4.0, Color::white(0.16));
                 }
                 g.edit_text_at(&shown, "", area, &g.fonts.input, T1, Some(input.cursor.min(input.units.len())));
-                for b in [Button::Preview, Button::History, Button::Clear] {
+                for b in [Button::Clear, Button::History, Button::Preview] {
                     if matches!(b, Button::Preview) && run {
                         continue;
                     }
-                    let r = button_rect(b);
+                    let r = button_rect(b, run);
                     let active = match b {
                         Button::History => history_open,
                         Button::Preview => preview_on,
@@ -2847,23 +2899,23 @@ impl App {
                         BTN
                     };
                     g.fill_rrect(r, 6.0, bg);
-                    let label = match b {
-                        Button::Preview => "预览",
+                    let glyph = match b {
+                        Button::Clear => '\u{E711}',
                         Button::History => {
                             if run {
-                                "搜索"
+                                '\u{E721}'
                             } else {
-                                "历史 ▾"
+                                '\u{E81C}'
                             }
                         }
-                        Button::Clear => "清除",
+                        Button::Preview => '\u{E7B3}',
                     };
                     let ink = match b {
                         Button::Preview if preview_on => accent,
                         Button::Clear if shown.is_empty() => T3,
                         _ => T1,
                     };
-                    g.text(label, r, &g.fonts.small, ink, Align::Center);
+                    g.icon(glyph, r, &g.fonts.icon18, ink);
                 }
                 if !shown.is_empty() || history_open || results_len > 0 {
                     g.fill_rrect(Rect::new(PAD + 6.0, INPUT_H - 1.0, W - 2.0 * (PAD + 6.0), 1.0), 0.0, BORDER);
@@ -2880,7 +2932,12 @@ impl App {
                         }
                         let del = history_delete_rect(r);
                         g.fill_rrect(del, 6.0, if i == *hot { BTN_HOT } else { BTN });
-                        g.text("×", del, &g.fonts.small, T1, Align::Center);
+                        g.icon(
+                            '\u{E711}',
+                            del,
+                            &g.fonts.icon14,
+                            if i == *hot { T1 } else { T3 },
+                        );
                         let label = Rect::new(r.x + 12.0, r.y, r.w - 12.0 - 40.0, r.h);
                         g.text(entry, label, &g.fonts.small, T1, Align::Left);
                     }
@@ -2967,6 +3024,29 @@ impl App {
                 }
             });
             g.stroke_rrect(card, RADIUS, BORDER, 1.0);
+            if let Some(b) = tip.filter(|_| tip_active) {
+                let label = match b {
+                    Button::Clear => "清空输入框",
+                    Button::History if run => "返回搜索模式",
+                    Button::History if history_open => "收起搜索历史 (F4)",
+                    Button::History => "搜索历史 (F4)",
+                    Button::Preview if preview_on => "关闭预览面板",
+                    Button::Preview => "开启预览面板",
+                };
+                let r = button_rect(b, run);
+                let tw = (g.text_width(label, &g.fonts.tiny) + 18.0).min(240.0);
+                let tx = (r.cx() - tw / 2.0).clamp(PAD, W - PAD - tw);
+                let tip_rect = Rect::new(tx, tip_y, tw, TIP_H);
+                g.fill_rrect(tip_rect, 6.0, TIP_BG);
+                g.stroke_rrect(tip_rect, 6.0, BORDER, 1.0);
+                g.text(
+                    label,
+                    Rect::new(tip_rect.x + 8.0, tip_rect.y, tip_rect.w - 16.0, tip_rect.h),
+                    &g.fonts.tiny,
+                    T1,
+                    Align::Center,
+                );
+            }
             let caret = g.caret_rect();
             let _ = g.end();
             g.set_alpha(hwnd, alpha);
@@ -3005,6 +3085,17 @@ impl App {
                             let _ = KillTimer(Some(hwnd), T_PREVIEW);
                         }
                         self.load_launcher_preview();
+                    }
+                    T_TIP => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), T_TIP);
+                        }
+                        if let Some(l) = self.launcher.as_mut() {
+                            if l.hover_btn.is_some() {
+                                l.tip = l.hover_btn;
+                            }
+                        }
+                        self.render_launcher();
                     }
                     T_PDF => {
                         let still = {
@@ -3047,6 +3138,10 @@ impl App {
                 if let Some(l) = self.launcher.as_mut() {
                     l.tracking = false;
                     l.hover_btn = None;
+                    l.tip = None;
+                    unsafe {
+                        let _ = KillTimer(Some(l.hwnd), T_TIP);
+                    }
                 }
                 if open {
                     self.render_launcher();
@@ -3426,5 +3521,27 @@ mod tests {
         assert_eq!(run_labels("C:\\Users\\", Some(run::Src::Folder), &[]), ("Users\\".into(), "C:".into()));
         assert_eq!(run_labels("notepad", Some(run::Src::Program), &[]), ("notepad".into(), "程序".into()));
         assert_eq!(run_labels("cmd", None, &[]), ("cmd".into(), "最近  ·  命令提示符".into()));
+    }
+
+    #[test]
+    fn header_icon_buttons_follow_input_and_fit_the_card() {
+        let clear = button_rect(Button::Clear, false);
+        let history = button_rect(Button::History, false);
+        let preview = button_rect(Button::Preview, false);
+        assert!(clear.x < history.x && history.x < preview.x);
+        assert_eq!((clear.w, history.w, preview.w), (HEADER_BTN, HEADER_BTN, HEADER_BTN));
+        assert!(input_area(false).x + input_area(false).w < clear.x);
+        assert!((preview.x + preview.w - (W - HEADER_RIGHT)).abs() < 0.01);
+        assert_eq!(button_at(clear.cx(), clear.cy(), false), Some(Button::Clear));
+        assert_eq!(button_at(history.cx(), history.cy(), false), Some(Button::History));
+        assert_eq!(button_at(preview.cx(), preview.cy(), false), Some(Button::Preview));
+        // In Run mode the rightmost slot is the search-mode (history) button.
+        assert_eq!(button_at(preview.cx(), preview.cy(), true), Some(Button::History));
+        // Run mode hides the preview button and keeps the remaining two right-aligned.
+        let run_clear = button_rect(Button::Clear, true);
+        let run_history = button_rect(Button::History, true);
+        assert!(run_clear.x < run_history.x);
+        assert!((run_history.x + run_history.w - (W - HEADER_RIGHT)).abs() < 0.01);
+        assert!(input_area(true).x + input_area(true).w < run_clear.x);
     }
 }
