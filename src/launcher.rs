@@ -2256,6 +2256,26 @@ impl App {
         }
         let scale = l.scale;
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
+        // Dragging a zoomed picture or the preview scrollbar owns the pointer
+        // until release, so the card's hover/drag logic must stay out of it.
+        if self
+            .launcher
+            .as_ref()
+            .is_some_and(|l| l.preview.as_ref().is_some_and(|p| p.dragging()))
+        {
+            let Some((pane_w, pane_h)) = self.launcher.as_ref().and_then(|l| l.pane_metrics()) else {
+                return;
+            };
+            let moved = self
+                .launcher
+                .as_mut()
+                .and_then(|l| l.preview.as_mut())
+                .is_some_and(|p| p.pointer_move(pane_w, pane_h, x - W, y - 0.5));
+            if moved {
+                self.render_launcher();
+            }
+            return;
+        }
         // Pressing a file result and moving past a small threshold drags it out
         // (CF_HDROP) into Explorer, another app or the desktop.
         let drag_path = {
@@ -2358,15 +2378,30 @@ impl App {
     }
 
     fn launcher_lbutton_down(&mut self, hwnd: HWND, lp: LPARAM) {
-        let Some(l) = self.launcher.as_ref() else { return };
-        if !l.open {
+        let Some((scale, open)) = self.launcher.as_ref().map(|l| (l.scale, l.open)) else { return };
+        if !open {
             return;
         }
-        let scale = l.scale;
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
         if x > W {
+            let Some((pane_w, pane_h)) = self.launcher.as_ref().and_then(|l| l.pane_metrics()) else {
+                return;
+            };
+            let started = self
+                .launcher
+                .as_mut()
+                .and_then(|l| l.preview.as_mut())
+                .is_some_and(|p| p.pointer_down(pane_w, pane_h, x - W, y - 0.5));
+            if started {
+                // Keep receiving moves when the pointer leaves the pane.
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+                self.render_launcher();
+            }
             return;
         }
+        let Some(l) = self.launcher.as_ref() else { return };
         let btn = if (0.0..INPUT_H).contains(&y) { button_at(x, y, l.run) } else { None };
         let history_open = l.history_hot.is_some();
         let hist_row = if history_open { history_row_at(l, y) } else { None };
@@ -2444,15 +2479,29 @@ impl App {
     }
 
     fn launcher_lbutton_up(&mut self, _hwnd: HWND, lp: LPARAM) {
-        let Some(l) = self.launcher.as_ref() else { return };
-        if !l.open {
+        let Some((open, scale)) = self.launcher.as_ref().map(|l| (l.open, l.scale)) else { return };
+        if !open {
+            return;
+        }
+        if self
+            .launcher
+            .as_ref()
+            .is_some_and(|l| l.preview.as_ref().is_some_and(|p| p.dragging()))
+        {
+            if let Some(p) = self.launcher.as_mut().and_then(|l| l.preview.as_mut()) {
+                p.pointer_up();
+            }
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.render_launcher();
             return;
         }
         unsafe {
             let _ = ReleaseCapture();
         }
-        let scale = l.scale;
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
+        let Some(l) = self.launcher.as_ref() else { return };
         let press_btn = l.press_btn;
         let press_row = l.press_row;
         let del_press = l.history_delete_press;
@@ -2528,16 +2577,27 @@ impl App {
         }
         let scale = self.launcher.as_ref().map_or(1.0, |l| l.scale);
         if pt.x as f32 / scale > W {
-            let metrics = self.launcher.as_ref().and_then(|l| l.pane_metrics());
-            if let Some((_, pane_h)) = metrics {
-                let moved = self
-                    .launcher
-                    .as_mut()
-                    .and_then(|l| l.preview.as_mut())
-                    .is_some_and(|p| p.scroll_by(if up { -3 } else { 3 }, pane_h));
-                if moved {
-                    self.render_launcher();
+            let Some((pane_w, pane_h)) = self.launcher.as_ref().and_then(|l| l.pane_metrics()) else {
+                return;
+            };
+            let lx = pt.x as f32 / scale - W;
+            let ly = pt.y as f32 / scale - 0.5;
+            let (moved, pending) = match self.launcher.as_mut().and_then(|l| l.preview.as_mut()) {
+                Some(p) => {
+                    let moved = p.wheel(pane_w, pane_h, lx, ly, up);
+                    (moved, p.pending())
                 }
+                None => (false, false),
+            };
+            if pending {
+                if let Some(l) = self.launcher.as_ref() {
+                    unsafe {
+                        SetTimer(Some(l.hwnd), T_PDF, 15, None);
+                    }
+                }
+            }
+            if moved {
+                self.render_launcher();
             }
             return;
         }
