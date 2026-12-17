@@ -198,7 +198,7 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene }
+enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -284,6 +284,10 @@ impl Category {
                     row("编辑固定的应用", Action::Run(Command::EditApps)),
                     row("重新加载固定的应用", Action::Run(Command::ReloadApps)),
                     row("查看上游版本", Action::Run(Command::CheckUpdate)),
+                ] },
+                Group { title: "搜索服务", rows: &[
+                    Row { label: "安装搜索服务", detail: "安装并启动 rs.exe 后台索引，需要管理员权限", action: Action::Run(Command::InstallSearch) },
+                    Row { label: "卸载搜索服务", detail: "停止并移除 rs.exe 后台索引服务", action: Action::Run(Command::UninstallSearch) },
                 ] },
             ] },
         }
@@ -794,6 +798,20 @@ fn activate(app: &mut App, hit: Hit) {
                 options.status = "正在查询上游版本…";
                 sys::check_update(app.hwnd.0 as isize);
             }
+            Command::InstallSearch | Command::UninstallSearch => {
+                let uninstall = matches!(command, Command::UninstallSearch);
+                match sys::search_service_exe() {
+                    Some(exe) => {
+                        options.status = if uninstall {
+                            "正在请求管理员权限卸载搜索服务…"
+                        } else {
+                            "正在请求管理员权限安装搜索服务…"
+                        };
+                        sys::search_service(app.hwnd.0 as isize, &exe, uninstall);
+                    }
+                    None => options.status = "未找到 rs.exe，请将其与 Nock.exe 放在同一目录",
+                }
+            }
             Command::PlayScene => app.play_scene(scene as usize),
         },
     }
@@ -802,6 +820,18 @@ fn activate(app: &mut App, hit: Hit) {
 
 pub(crate) fn update_finished(app: &mut App) {
     if let Some(options) = &mut app.options { options.status = ""; }
+    if visible_window(app).is_some() { redraw(app); }
+}
+
+pub(crate) fn search_service_finished(app: &mut App, wp: usize) {
+    let uninstall = (wp >> 8) != 0;
+    let status = match (wp & 0xff, uninstall) {
+        (0, false) => "搜索服务已安装并启动",
+        (0, true) => "搜索服务已卸载",
+        (1, _) => "已取消搜索服务操作",
+        _ => "搜索服务操作失败",
+    };
+    if let Some(options) = &mut app.options { options.status = status; }
     if visible_window(app).is_some() { redraw(app); }
 }
 

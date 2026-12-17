@@ -1972,6 +1972,94 @@ pub fn open_releases() {
     open(&format!("https://github.com/{REPO}/releases/latest"), "");
 }
 
+// ---------------------------------------------------------- search service ----
+
+/// Posted when the elevated `rs.exe --install` / `--uninstall` has finished.
+/// WPARAM: low byte 0 = done, 1 = UAC cancelled, 2 = failed; bit 8 = uninstall.
+pub const WM_SEARCH_SVC: u32 = 0x8000 + 45; // WM_APP + 45
+
+/// `rs.exe` that installs or uninstalls the search service: the copy next to
+/// Nock.exe, or the already installed one under Program Files.
+pub fn search_service_exe() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    search_service_exe_in(&dir, program_files.as_deref())
+}
+
+fn search_service_exe_in(dir: &Path, program_files: Option<&Path>) -> Option<PathBuf> {
+    let sibling = dir.join("rs.exe");
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    let installed = program_files?.join("rs-search").join("rs.exe");
+    installed.is_file().then_some(installed)
+}
+
+/// Runs `rs.exe --install` or `--uninstall` elevated (UAC) in the background and
+/// posts WM_SEARCH_SVC with the result.
+pub fn search_service(hwnd: isize, exe: &Path, uninstall: bool) {
+    let exe = exe.to_path_buf();
+    std::thread::spawn(move || {
+        let code = run_elevated(&exe, if uninstall { "--uninstall" } else { "--install" });
+        let wp = code | (usize::from(uninstall) << 8);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SEARCH_SVC, WPARAM(wp), LPARAM(0));
+        }
+    });
+}
+
+fn run_elevated(exe: &Path, args: &str) -> usize {
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let verb = HSTRING::from("runas");
+    let file = HSTRING::from(exe.as_os_str().to_string_lossy().as_ref());
+    let params = HSTRING::from(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    if unsafe { ShellExecuteExW(&mut info) }.is_err() {
+        return if unsafe { GetLastError() } == ERROR_CANCELLED { 1 } else { 2 };
+    }
+    if info.hProcess.is_invalid() {
+        return 2;
+    }
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1u32;
+        let ok = GetExitCodeProcess(info.hProcess, &mut code).is_ok();
+        let _ = CloseHandle(info.hProcess);
+        if ok && code == 0 { 0 } else { 2 }
+    }
+}
+
+#[cfg(test)]
+mod search_service_tests {
+    use super::search_service_exe_in;
+
+    #[test]
+    fn search_service_prefers_sibling_then_installed_copy() {
+        let base = std::env::temp_dir().join("nock-rs-exe-test-7c31");
+        let _ = std::fs::remove_dir_all(&base);
+        let app = base.join("app");
+        let pf = base.join("pf");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(pf.join("rs-search")).unwrap();
+        assert_eq!(search_service_exe_in(&app, Some(&pf)), None);
+        std::fs::write(pf.join("rs-search").join("rs.exe"), b"").unwrap();
+        assert_eq!(search_service_exe_in(&app, Some(&pf)), Some(pf.join("rs-search").join("rs.exe")));
+        std::fs::write(app.join("rs.exe"), b"").unwrap();
+        assert_eq!(search_service_exe_in(&app, Some(&pf)), Some(app.join("rs.exe")));
+        assert_eq!(search_service_exe_in(&app, None), Some(app.join("rs.exe")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 #[cfg(test)]
 mod update_tests {
     use super::is_newer;

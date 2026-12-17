@@ -263,6 +263,20 @@ fn on_update(hwnd: HWND, code: usize) {
     }
 }
 
+/// Result of the elevated rs.exe install / uninstall (see sys::search_service).
+fn on_search_service(hwnd: HWND, wp: usize) {
+    let uninstall = (wp >> 8) != 0;
+    let verb = if uninstall { "卸载" } else { "安装" };
+    let (text, flags) = match wp & 0xff {
+        0 => (format!("搜索服务已{verb}。"), MB_OK | MB_ICONINFORMATION),
+        1 => (format!("已取消{verb}搜索服务。"), MB_OK | MB_ICONINFORMATION),
+        _ => (format!("{verb}搜索服务失败。请确认 rs.exe 可以正常运行，或稍后重试。"), MB_OK | MB_ICONWARNING),
+    };
+    unsafe {
+        MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("Nock 简体中文版"), flags | MB_SETFOREGROUND);
+    }
+}
+
 fn quit_now(hwnd: HWND) -> ! {
     unsafe {
         remove_tray(hwnd);
@@ -393,6 +407,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == sys::WM_UPDATE => {
             options::update_finished(a);
             on_update(options::visible_window(a).unwrap_or(hwnd), wp.0);
+        }
+        m if m == sys::WM_SEARCH_SVC => {
+            options::search_service_finished(a, wp.0);
+            on_search_service(options::visible_window(a).unwrap_or(hwnd), wp.0);
         }
         m if m == sys::WM_MIC => a.update_call(),
         m if m == sys::WM_BRIGHT => a.on_brightness(wp.0 != 0, lp.0 as u32),
@@ -564,6 +582,7 @@ mod tests {
             ("bluetooth done", radio::WM_BTDONE),
             ("app list", sys::WM_APPLIST),
             ("update", sys::WM_UPDATE),
+            ("search service", sys::WM_SEARCH_SVC),
             ("mic", sys::WM_MIC),
             ("frame", app::WM_FRAME),
             ("preview close", app::WM_PREVIEW_CLOSE),
