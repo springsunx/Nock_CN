@@ -23,7 +23,7 @@
 
 如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=0.13.0 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
 
-「选项 → 应用与系统」提供「随 Windows 启动」「在开始菜单和搜索中显示」「查看上游版本」、搜索服务的安装与卸载，以及文件管理器的「用 Total Commander 显示文件」与程序路径选择。「查看上游版本」会查询上游并提供发布页入口，汉化版的更新通过本仓库获取。
+「选项 → 应用与系统」提供「随 Windows 启动」「在开始菜单和搜索中显示」「查看上游版本」、搜索服务的安装与卸载，以及文件管理器的「用 Total Commander 显示文件」、程序路径选择与自定义参数模板。「查看上游版本」会查询上游并提供发布页入口，汉化版的更新通过本仓库获取。
 
 ## 选项面板
 
@@ -182,7 +182,7 @@ Chrome、Edge 或 Firefox 当前标签中的 Audiobookshelf 使用 `/audiobooksh
 
 搜索框会预填上一次搜索并全选；清空搜索框或在运行模式中关闭卡片后，下次打开搜索框为空（历史记录仍保留在「历史 ▾」中）。卡片失焦时自动关闭；按 `Ctrl+Alt+N` 展开面板、打开选项或截图时也会先收起启动器。
 
-开启「选项 → 应用与系统 → 文件管理器」中的「用 Total Commander 显示文件」后，「在文件夹中显示」与 `Ctrl+Enter`，以及暂存区的「打开所在位置」、剪贴板的「在资源管理器中选中」都会改用 Total Commander 打开父目录并定位到该文件（参数 `/O /T /P`，复用已打开的窗口并新开标签页）。未指定程序时自动查找运行中的 Total Commander 或默认安装目录，也可点击「选择 Total Commander 程序」指定 `TOTALCMD64.EXE`；路径保存在 `config.ini` 的 `tc_path`，开关为 `reveal_tc`。找不到程序时回退到资源管理器。
+开启「选项 → 应用与系统 → 文件管理器」中的「用 Total Commander 显示文件」后，「在文件夹中显示」与 `Ctrl+Enter`，以及暂存区的「打开所在位置」、剪贴板的「在资源管理器中选中」都会改用 Total Commander 打开父目录并定位到该文件（默认参数模板 `/O /T /P {path}`，即 `/O /T /P "完整路径"`，复用已打开的窗口并新开标签页）。未指定程序时自动查找运行中的 Total Commander 或默认安装目录，也可点击「选择 Total Commander 程序」指定 `TOTALCMD64.EXE`；「自定义 Total Commander 参数」可修改命令行模板，支持 `{path}`（完整路径）与 `{dir}`（所在文件夹，若条目本身是文件夹则为其自身），占位符会自动加引号并处理结尾反斜杠；模板不含占位符时会在末尾附加完整路径。路径、参数模板分别保存在 `config.ini` 的 `tc_path` 与 `tc_args`（留空为默认），开关为 `reveal_tc`。找不到程序时回退到资源管理器。
 
 #### 运行模式
 

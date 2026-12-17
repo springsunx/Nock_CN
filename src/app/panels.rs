@@ -302,7 +302,7 @@ impl App {
                 self.modal_open = true;
                 match forms::menu(h, &items) {
                     1 => self.shelf_open(self.shelf_selection.clone()),
-                    3 => sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path),
+                    3 => sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path, &self.cfg.tc_args),
                     4 => {
                         crate::shelf::copy_files(&self.selected_paths());
                     }

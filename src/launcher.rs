@@ -2065,7 +2065,7 @@ impl App {
             return;
         }
         if reveal {
-            sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path);
+            sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path, &self.cfg.tc_args);
         } else {
             sys::open(&p, "");
         }

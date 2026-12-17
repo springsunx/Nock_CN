@@ -219,7 +219,7 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc }
+enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -313,6 +313,7 @@ impl Category {
                 Group { title: "文件管理器", rows: &[
                     detail("用 Total Commander 显示文件", "右键“在文件夹中显示”、Ctrl+Enter 等改用 Total Commander 定位", Switch::RevealTc),
                     Row { label: "选择 Total Commander 程序", detail: "未指定时自动查找运行中的程序或默认安装位置", action: Action::Run(Command::PickTc) },
+                    Row { label: "自定义 Total Commander 参数", detail: "支持 {path} 与 {dir} 占位符，留空使用默认参数", action: Action::Run(Command::EditTcArgs) },
                 ] },
             ] },
         }
@@ -843,6 +844,41 @@ fn activate(app: &mut App, hit: Hit) {
                     app.cfg.reveal_tc = true;
                     store::save_config(&app.cfg);
                     if let Some(options) = &mut app.options { options.status = "已选择 Total Commander 程序"; }
+                }
+            }
+            Command::EditTcArgs => {
+                let shown = sys::tc_args_template(&app.cfg.tc_args).to_string();
+                let hint = "占位符 {path} 完整路径，{dir} 所在文件夹（自动加引号）\n\
+                    留空恢复默认 /O /T /P {path}；无占位符时末尾附加路径";
+                if let Some(values) = crate::forms::edit(
+                    options.hwnd,
+                    "Total Commander 参数",
+                    '\u{E756}',
+                    vec![crate::forms::text("参数模板", &shown)],
+                    hint,
+                    |_| None,
+                ) {
+                    let raw = values[0]
+                        .replace(['\r', '\n'], " ")
+                        .trim()
+                        .to_string();
+                    app.cfg.tc_args = if raw.is_empty() || raw == sys::DEFAULT_TC_ARGS {
+                        String::new()
+                    } else {
+                        raw
+                    };
+                    let custom = !app.cfg.tc_args.is_empty();
+                    if custom {
+                        app.cfg.reveal_tc = true;
+                    }
+                    store::save_config(&app.cfg);
+                    if let Some(options) = &mut app.options {
+                        options.status = if custom {
+                            "已保存 Total Commander 参数"
+                        } else {
+                            "已恢复默认 Total Commander 参数"
+                        };
+                    }
                 }
             }
             Command::PlayScene => app.play_scene(scene as usize),

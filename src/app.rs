@@ -2278,7 +2278,7 @@ impl App {
                     return;
                 }
                 ("Path copied", Some(AlertAct::Reveal(p))) => {
-                    sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path);
+                    sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path, &self.cfg.tc_args);
                     self.alert_until = None;
                     self.retarget();
                     return;
