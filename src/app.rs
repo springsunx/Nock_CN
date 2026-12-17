@@ -3427,6 +3427,11 @@ impl App {
         self.entering.is_some()
     }
 
+    /// The to-do editor is open with an unsaved item.
+    fn todo_editing(&self) -> bool {
+        self.page == Page::Todo && self.entering.is_some() && !self.entry_search && !self.entry_timer
+    }
+
     /// Caret position in `entering` (UTF-16 units); defaults to the end.
     pub(crate) fn entry_cursor(&self) -> usize {
         let len = self.entering.as_ref().map_or(0, Vec::len);
@@ -3579,7 +3584,7 @@ impl App {
         if commit && self.hotkey_editor.is_some() && !self.save_hotkey() {
             return;
         }
-        let todo = self.page==Page::Todo && self.entering.is_some() && !self.entry_search && !self.entry_timer;
+        let todo = self.todo_editing();
         if todo && commit && !self.save_todo(){self.render();return}
         if todo {self.draft=Default::default();}
         let Some(buf) = self.entering.take() else {
@@ -3713,10 +3718,14 @@ impl App {
     pub fn on_kill_focus(&mut self) {
         self.close_preview();
         if text_input::menu_open() { return; }
-        if !self.modal_open {
-            self.release_panel_focus(false);
+        if self.modal_open { return; }
+        // An unsaved to-do keeps its editor and the panel visible while another
+        // window has the foreground; Esc or 取消 still discards it.
+        if self.todo_editing() {
+            self.render();
+            return;
         }
-        if self.modal_open {return}
+        self.release_panel_focus(false);
         if self.clock.editing.take().is_some() { self.render(); }
         if self.entering.is_some() {
             self.finish_entry(false, false);
@@ -5443,6 +5452,39 @@ mod preview {
         render(&mut a, Page::Usage, "usage");
         click(&mut a, Act::UsageRange(3));
         assert_eq!(a.usage.period, 3);
+    }
+
+    #[test]
+    #[ignore = "requires Windows and isolated NOCK_TEST_APPDATA"]
+    fn unsaved_todo_editor_stays_open_when_focus_is_lost() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let window = TestWindow::new();
+        let mut a = App::new(window.0, 1.0).unwrap();
+        a.cfg.auto_close = true;
+        a.cfg.auto_hide = false;
+        a.cfg.smart_hide = false;
+        a.cfg.fs_hide = false;
+        a.cfg.top_bar = false;
+        a.cfg.buddy = 0;
+        a.expanded = true;
+        a.page = Page::Todo;
+        a.begin_todo(None, false);
+        for c in "待办草稿".encode_utf16() {
+            a.on_char(c);
+        }
+        assert!(a.is_entering() && a.todo_editing());
+        a.on_kill_focus();
+        assert!(a.is_entering(), "unsaved todo editor must stay open");
+        assert!(a.expanded && !a.can_auto_close());
+        assert_eq!(String::from_utf16_lossy(a.entering.as_deref().unwrap()), "待办草稿");
+        // Another window taking the foreground must not collapse the panel either.
+        a.update_foreground_visibility(HWND::default());
+        assert!(a.expanded && !a.hidden);
+        // Explicit cancel still drops the draft and lets the panel auto-close again.
+        a.finish_entry(false, false);
+        assert!(!a.is_entering() && a.can_auto_close());
     }
 
     #[test]
