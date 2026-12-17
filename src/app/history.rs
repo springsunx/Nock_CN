@@ -276,7 +276,7 @@ impl App {
             self.mouse_down = false;
             return;
         }
-        sys::open("explorer.exe", &format!("/select,\"{path}\""));
+        sys::reveal(path, self.cfg.reveal_tc, &self.cfg.tc_path);
     }
 
     pub(super) fn press_clip(&mut self, act: Act, x: f32, y: f32) {

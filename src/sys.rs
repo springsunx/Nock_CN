@@ -1286,6 +1286,97 @@ fn shell_open(target: &str, args: &str, directory: Option<&Path>) {
     }
 }
 
+/// Locates the Total Commander executable: an explicitly configured path, a
+/// running instance, or a default installation directory.
+pub fn resolve_tc(configured: &str) -> Option<PathBuf> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let p = PathBuf::from(configured);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    running_tc().or_else(installed_tc)
+}
+
+fn running_tc() -> Option<PathBuf> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                let lower = name.to_ascii_lowercase();
+                if lower == "totalcmd64.exe" || lower == "totalcmd.exe" {
+                    if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID) {
+                        let mut buf = [0u16; 1024];
+                        let mut n = buf.len() as u32;
+                        let ok = QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+                        let _ = CloseHandle(proc);
+                        if ok {
+                            let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+                            if path.is_file() {
+                                found = Some(path);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+fn installed_tc() -> Option<PathBuf> {
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(dir) = std::env::var_os(var) {
+            for name in ["TOTALCMD64.EXE", "TOTALCMD.EXE", "totalcmd64.exe", "totalcmd.exe"] {
+                let p = PathBuf::from(&dir).join("Total Commander").join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Arguments that make Total Commander reuse the running window, open a tab in
+/// the parent folder and put the cursor on `path`.
+fn tc_reveal_args(path: &str) -> String {
+    let mut p = path.to_string();
+    // A trailing backslash would escape the closing quote.
+    if p.ends_with('\\') {
+        p.push('\\');
+    }
+    format!("/O /T /P \"{p}\"")
+}
+
+/// Shows `path` selected in Total Commander when enabled, otherwise reveals it
+/// in File Explorer.
+pub fn reveal(path: &str, use_tc: bool, tc_path: &str) {
+    if use_tc {
+        if let Some(tc) = resolve_tc(tc_path) {
+            open(&tc.to_string_lossy(), &tc_reveal_args(path));
+            return;
+        }
+    }
+    open("explorer.exe", &format!("/select,\"{path}\""));
+}
+
 pub fn lock_pc() {
     unsafe {
         let _ = LockWorkStation();
@@ -2073,3 +2164,25 @@ mod update_tests {
         assert!(!is_newer("v0.8.1", "0.9.0"));
     }
 }
+
+#[cfg(test)]
+mod tc_tests {
+    use super::*;
+
+    #[test]
+    fn tc_reveal_args_quote_paths() {
+        assert_eq!(tc_reveal_args(r"C:\a b\c.txt"), r#"/O /T /P "C:\a b\c.txt""#);
+        assert_eq!(tc_reveal_args(r"C:\dir\"), r#"/O /T /P "C:\dir\\""#);
+    }
+
+    #[test]
+    fn resolve_tc_prefers_existing_configured_path() {
+        let file = std::env::temp_dir().join(format!("nock-tc-path-{}.exe", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(resolve_tc(&file.to_string_lossy()), Some(file.clone()));
+        let _ = std::fs::remove_file(&file);
+        // Falls back to auto-detection instead of returning the stale path.
+        assert_ne!(resolve_tc(&file.to_string_lossy()), Some(file));
+    }
+}
+

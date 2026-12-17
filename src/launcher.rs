@@ -2065,7 +2065,7 @@ impl App {
             return;
         }
         if reveal {
-            sys::open("explorer.exe", &format!("/select,\"{p}\""));
+            sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path);
         } else {
             sys::open(&p, "");
         }

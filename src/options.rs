@@ -49,7 +49,7 @@ const CATEGORIES: [(Category, &str, char); 8] = [
 enum Switch {
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
     FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound, CountdownSound,
-    PanelPreview, ShellPreview, HoldPreview, PreviewFullscreen,
+    PanelPreview, ShellPreview, HoldPreview, PreviewFullscreen, RevealTc,
     AutoBreak, Peek, Scenes, Autostart, StartMenu,
 }
 
@@ -60,6 +60,7 @@ impl Switch {
             Self::ShellPreview => config.shell_preview,
             Self::HoldPreview => config.hold_preview,
             Self::PreviewFullscreen => config.preview_fullscreen,
+            Self::RevealTc => config.reveal_tc,
             Self::AutoHide => config.auto_hide,
             Self::Fullscreen => config.fs_hide,
             Self::Covered => config.smart_hide,
@@ -89,6 +90,26 @@ impl Switch {
             Self::ShellPreview => { app.cfg.shell_preview = !app.cfg.shell_preview; app.sync_preview_hook(); store::save_config(&app.cfg); },
             Self::HoldPreview => { app.cfg.hold_preview = !app.cfg.hold_preview; store::save_config(&app.cfg); },
             Self::PreviewFullscreen => { app.cfg.preview_fullscreen = !app.cfg.preview_fullscreen; store::save_config(&app.cfg); },
+            Self::RevealTc => {
+                app.cfg.reveal_tc = !app.cfg.reveal_tc;
+                let mut found = false;
+                if app.cfg.reveal_tc {
+                    if let Some(tc) = sys::resolve_tc(&app.cfg.tc_path) {
+                        app.cfg.tc_path = tc.to_string_lossy().into_owned();
+                        found = true;
+                    }
+                }
+                store::save_config(&app.cfg);
+                if let Some(options) = &mut app.options {
+                    options.status = if !app.cfg.reveal_tc {
+                        "已改用资源管理器显示文件"
+                    } else if found {
+                        "已启用 Total Commander 定位"
+                    } else {
+                        "未找到 Total Commander，请选择程序"
+                    };
+                }
+            }
             Self::AutoHide => app.toggle_auto_hide(),
             Self::Fullscreen => app.toggle_fs_hide(),
             Self::Covered => app.toggle_smart_hide(),
@@ -198,7 +219,7 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch }
+enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -288,6 +309,10 @@ impl Category {
                 Group { title: "搜索服务", rows: &[
                     Row { label: "安装搜索服务", detail: "安装并启动 rs.exe 后台索引，需要管理员权限", action: Action::Run(Command::InstallSearch) },
                     Row { label: "卸载搜索服务", detail: "停止并移除 rs.exe 后台索引服务", action: Action::Run(Command::UninstallSearch) },
+                ] },
+                Group { title: "文件管理器", rows: &[
+                    detail("用 Total Commander 显示文件", "右键“在文件夹中显示”、Ctrl+Enter 等改用 Total Commander 定位", Switch::RevealTc),
+                    Row { label: "选择 Total Commander 程序", detail: "未指定时自动查找运行中的程序或默认安装位置", action: Action::Run(Command::PickTc) },
                 ] },
             ] },
         }
@@ -810,6 +835,14 @@ fn activate(app: &mut App, hit: Hit) {
                         sys::search_service(app.hwnd.0 as isize, &exe, uninstall);
                     }
                     None => options.status = "未找到 rs.exe，请将其与 Nock.exe 放在同一目录",
+                }
+            }
+            Command::PickTc => {
+                if let Some(exe) = crate::shelf::pick_totalcmd(options.hwnd, &app.cfg.tc_path) {
+                    app.cfg.tc_path = exe;
+                    app.cfg.reveal_tc = true;
+                    store::save_config(&app.cfg);
+                    if let Some(options) = &mut app.options { options.status = "已选择 Total Commander 程序"; }
                 }
             }
             Command::PlayScene => app.play_scene(scene as usize),

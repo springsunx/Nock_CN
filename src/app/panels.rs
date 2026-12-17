@@ -302,7 +302,7 @@ impl App {
                 self.modal_open = true;
                 match forms::menu(h, &items) {
                     1 => self.shelf_open(self.shelf_selection.clone()),
-                    3 => sys::open("explorer.exe", &format!("/select,\"{p}\"")),
+                    3 => sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path),
                     4 => {
                         crate::shelf::copy_files(&self.selected_paths());
                     }

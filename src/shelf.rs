@@ -425,6 +425,29 @@ pub fn pick_one(hwnd: HWND, icon: bool) -> Option<String> {
     }
 }
 
+/// Picks the Total Commander executable used for revealing files.
+pub fn pick_totalcmd(hwnd: HWND, current: &str) -> Option<String> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog.SetTitle(w!("选择 Total Commander 程序")).ok()?;
+        use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+        dialog.SetFileTypes(&[
+            COMDLG_FILTERSPEC { pszName: w!("Total Commander"), pszSpec: w!("TOTALCMD64.EXE;TOTALCMD.EXE") },
+            COMDLG_FILTERSPEC { pszName: w!("程序 (*.exe)"), pszSpec: w!("*.exe") },
+        ]).ok()?;
+        dialog.SetOptions(dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR).ok()?;
+        if !current.is_empty() {
+            let h = HSTRING::from(current);
+            let _ = dialog.SetFileName(PCWSTR(h.as_ptr()));
+        }
+        dialog.Show(Some(hwnd)).ok()?;
+        let path = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let name = path.to_string().ok();
+        CoTaskMemFree(Some(path.0.cast()));
+        name
+    }
+}
+
 pub fn pick_files(hwnd: HWND) -> Vec<String> {
     fn pick(hwnd: HWND) -> Result<Vec<String>> {
         unsafe {

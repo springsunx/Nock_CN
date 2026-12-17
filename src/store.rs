@@ -131,6 +131,12 @@ pub struct Config {
     /// Show a preview pane to the right of the global search card.
     #[cfg(windows)]
     pub search_preview: bool,
+    /// Reveal files in Total Commander instead of File Explorer.
+    #[cfg(windows)]
+    pub reveal_tc: bool,
+    /// Explicit path to TOTALCMD64.EXE / TOTALCMD.EXE; empty auto-detects.
+    #[cfg(windows)]
+    pub tc_path: String,
     #[cfg(windows)]
     pub shelf_double_click: bool,
     #[cfg(windows)]
@@ -271,6 +277,10 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         search_preview: false,
         #[cfg(windows)]
+        reveal_tc: false,
+        #[cfg(windows)]
+        tc_path: String::new(),
+        #[cfg(windows)]
         shelf_double_click: false,
         #[cfg(windows)]
         shelf_browse_folders: true,
@@ -333,6 +343,10 @@ pub fn load_config() -> Config {
                 "preview_fullscreen" | "fullscreen_images" => cfg.preview_fullscreen = on,
                 #[cfg(windows)]
                 "search_preview" => cfg.search_preview = on,
+                #[cfg(windows)]
+                "reveal_tc" => cfg.reveal_tc = on,
+                #[cfg(windows)]
+                "tc_path" => cfg.tc_path = v.trim().to_string(),
                 #[cfg(windows)]
                 "shelf_double_click" => cfg.shelf_double_click = on,
                 #[cfg(windows)]
@@ -494,8 +508,8 @@ pub fn save_config(c: &Config) {
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\nmedia_pause_seconds={}\n",
         b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order, c.media_pause_seconds);
     #[cfg(windows)]
-    let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\npreview_fullscreen={}\nsearch_preview={}\n",
-        b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen), b(c.search_preview));
+    let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\npreview_fullscreen={}\nsearch_preview={}\nreveal_tc={}\ntc_path={}\n",
+        b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen), b(c.search_preview), b(c.reveal_tc), c.tc_path);
     #[cfg(windows)]
     let text = text + &format!("countdown_sound={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
     let _ = fs::write(data_dir().join("config.ini"), text);
