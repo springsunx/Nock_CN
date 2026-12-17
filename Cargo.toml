@@ -1,3 +1,8 @@
+[workspace]
+members = ["rs"]
+default-members = [".", "rs"]
+resolver = "2"
+
 [package]
 name = "nock"
 version = "0.13.0"
@@ -83,5 +88,7 @@ winresource = "0.1"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+# rs.exe shares this profile; its search service runs one process per drive and
+# is restarted by Task Scheduler if it ever aborts.
 panic = "abort"
 strip = true

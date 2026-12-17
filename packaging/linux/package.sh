@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.."
 VER="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 VER="${VER#v}"
 BIN=target/release/nock
-[ -x "$BIN" ] || { echo "build first: cargo build --release" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "build first: cargo build --release -p nock" >&2; exit 1; }
 OUT=packaging/linux/out
 mkdir -p "$OUT"
 STAGE="$(mktemp -d)"

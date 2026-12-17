@@ -95,7 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
+      - run: cargo build --release -p nock
       - name: Build packages
         run: packaging/linux/package.sh "${{ github.ref_name }}"
       - uses: softprops/action-gh-release@v2
