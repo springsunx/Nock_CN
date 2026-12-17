@@ -17,11 +17,13 @@
    cargo build --release --locked
    ```
 
-3. 运行 `target\release\nock.exe`。便携程序可放在固定目录使用，应用数据保存在 `%APPDATA%\Nock\`。
+   构建会同时生成 `target\release\nock.exe` 和 `target\release\rs.exe`。`rs.exe` 是文件搜索服务（源码位于 `rs\` 目录），供启动器的文件搜索使用。
+
+3. 运行 `target\release\nock.exe`。便携程序可放在固定目录使用，应用数据保存在 `%APPDATA%\Nock\`。如需文件搜索，请将 `rs.exe` 与 `nock.exe` 放在同一目录，并在「选项 → 应用与系统」中点击「安装搜索服务」。
 
 如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=0.13.0 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
 
-「选项 → 应用与系统」提供「随 Windows 启动」「在开始菜单和搜索中显示」和「查看上游版本」。「查看上游版本」会查询上游并提供发布页入口，汉化版的更新通过本仓库获取。
+「选项 → 应用与系统」提供「随 Windows 启动」「在开始菜单和搜索中显示」「查看上游版本」以及搜索服务的安装与卸载。「查看上游版本」会查询上游并提供发布页入口，汉化版的更新通过本仓库获取。
 
 ## 选项面板
 
@@ -37,7 +39,7 @@
 | 快捷键 | 自定义全局快捷键，直接打开面板、选项、搜索启动器和各个标签页，快速添加待办或切换刘海显示状态 |
 | 提醒与专注 | 智能提示、提示音、自动休息、喝水和远眺提醒 |
 | 桌面伙伴 | 伙伴角色、偶尔探头、自动播放小剧场，也可手动播放指定场景 |
-| 应用与系统 | 开机启动、开始菜单与搜索、编辑或重新加载固定应用、查看上游版本 |
+| 应用与系统 | 开机启动、开始菜单与搜索、编辑或重新加载固定应用、查看上游版本、安装或卸载搜索服务（`rs.exe`） |
 
 选项窗口底部的「打开设置文件夹」可直接打开数据目录。还可以用 `Tab` 移动焦点，`Enter` 或空格操作当前选项，`Esc` 关闭窗口。
 
@@ -154,6 +156,8 @@ Chrome、Edge 或 Firefox 当前标签中的 Audiobookshelf 使用 `/audiobooksh
 ### 搜索启动器
 
 按 `Alt+Space`（可在「选项 → 快捷键」修改）在刘海所在显示器顶部居中呼出搜索卡片，再按一次或按 `Esc` 关闭。输入文字即可搜索文件，结果来自正在运行的 `rs.exe` 搜索服务；卡片同时显示计算器结果和 Windows 常用工具，例如输入 `2+2` 或「注册表」。未运行 `rs.exe` 时仍可使用计算器、常用工具和运行模式。
+
+「选项 → 应用与系统」的「安装搜索服务」会以管理员权限运行 `Nock.exe` 同目录下的 `rs.exe --install`：复制到 `Program Files\rs-search`，为每个固定 NTFS 磁盘注册开机启动的后台索引服务并立即启动，之后启动器即可按文件名搜索各磁盘。「卸载搜索服务」会停止并移除这些服务。
 
 #### 搜索模式
 
@@ -301,7 +305,7 @@ Linux 需要 X11 或 XWayland，以及 DejaVu Sans 字体（Debian / Ubuntu 的 
 
 ```sh
 sudo apt install build-essential fonts-dejavu-core
-cargo build --release --locked
+cargo build --release --locked -p nock
 # 可选：构建 .deb 和 tar.gz 包
 packaging/linux/package.sh
 ```
