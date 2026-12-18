@@ -829,6 +829,52 @@ fn history_delete_rect(row: Rect) -> Rect {
     Rect::new(row.x + row.w - 36.0, row.y + 2.0, 30.0, row.h - 4.0)
 }
 
+/// Results scrollbar track, thumb and maximum first-row index; None when all
+/// result rows fit.
+fn result_scrollbar(
+    col_w: f32,
+    rows_top: f32,
+    rows: usize,
+    total: usize,
+    top: usize,
+) -> Option<(Rect, Rect, usize)> {
+    if total <= rows || rows == 0 {
+        return None;
+    }
+    let track = Rect::new(
+        col_w - PAD - 4.0,
+        rows_top + 4.0,
+        4.0,
+        (rows as f32 * ROW_H - 8.0).max(8.0),
+    );
+    let max_top = total - rows;
+    let thumb_h = (track.h * rows as f32 / total as f32).max(18.0).min(track.h);
+    let t = top.min(max_top) as f32 / max_top as f32;
+    let thumb = Rect::new(track.x, track.y + (track.h - thumb_h) * t, track.w, thumb_h);
+    Some((track, thumb, max_top))
+}
+
+fn result_top_from_y(track: Rect, thumb_h: f32, grab: f32, y: f32, max_top: usize) -> usize {
+    let travel = (track.h - thumb_h).max(0.0);
+    if travel <= 0.0 || max_top == 0 {
+        return 0;
+    }
+    let t = ((y - grab - track.y) / travel).clamp(0.0, 1.0);
+    (t * max_top as f32).round() as usize
+}
+
+/// Scrolls the visible results to `top`, keeping the selected row on screen.
+fn set_result_top(l: &mut Launcher, top: usize, rows: usize) {
+    let max_top = l.results.len().saturating_sub(rows);
+    l.top = top.min(max_top);
+    if l.sel < l.top {
+        l.sel = l.top;
+    } else if rows > 0 && l.sel >= l.top + rows {
+        l.sel = l.top + rows - 1;
+    }
+    l.sel_f = l.sel.saturating_sub(l.top) as f32;
+}
+
 fn is_app(path: &str) -> bool {
     let l = path.to_lowercase();
     l.ends_with(".lnk") && l.contains("\\start menu\\programs\\")
@@ -1029,6 +1075,8 @@ pub struct Launcher {
     /// True while an OLE drag of a result is in flight; auto-close waits for it.
     dragging: bool,
     history_delete_press: Option<usize>,
+    /// Pointer drag offset inside the results scrollbar thumb.
+    result_scroll_grab: Option<f32>,
     tracking: bool,
     menu_open: bool,
     /// Preview pane shown to the right of the card while enabled.
@@ -1105,6 +1153,7 @@ impl Launcher {
             press_pos: None,
             dragging: false,
             history_delete_press: None,
+            result_scroll_grab: None,
             tracking: false,
             menu_open: false,
             preview: None,
@@ -1402,6 +1451,7 @@ impl App {
         l.press_pos = None;
         l.press_btn = None;
         l.hover_btn = None;
+        l.result_scroll_grab = None;
         l.notice = None;
         l.menu_open = false;
         l.tracking = false;
@@ -1659,6 +1709,7 @@ impl App {
         l.icon_pending.clear();
         l.preview = None;
         l.tip = None;
+        l.result_scroll_grab = None;
         l.gfx = None;
         let hwnd = l.hwnd;
         unsafe {
@@ -1693,6 +1744,7 @@ impl App {
         l.notice = None;
         l.hover_btn = None;
         l.tip = None;
+        l.result_scroll_grab = None;
         l.last = None;
         l.preview = None;
         launcher_activatable(hwnd, false);
@@ -1736,6 +1788,7 @@ impl App {
         l.history_delete_press = None;
         l.press_row = None;
         l.press_pos = None;
+        l.result_scroll_grab = None;
         l.top = 0;
         l.sel = 0;
         l.sel_f = 0.0;
@@ -2451,6 +2504,28 @@ impl App {
         let scale = l.scale;
         let col_w = l.col_w();
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
+        if self
+            .launcher
+            .as_ref()
+            .is_some_and(|l| l.result_scroll_grab.is_some())
+        {
+            let Some(l) = self.launcher.as_mut() else { return };
+            let rows = l.rows_visible();
+            let Some((track, thumb, max_top)) =
+                result_scrollbar(l.col_w(), INPUT_H + PAD, rows, l.results.len(), l.top)
+            else {
+                return;
+            };
+            if let Some(grab) = l.result_scroll_grab {
+                let top = result_top_from_y(track, thumb.h, grab, y, max_top);
+                if top != l.top {
+                    set_result_top(l, top, rows);
+                    self.render_launcher();
+                    self.sync_launcher_preview(false);
+                }
+            }
+            return;
+        }
         // Dragging a zoomed picture or the preview scrollbar owns the pointer
         // until release, so the card's hover/drag logic must stay out of it.
         if self
@@ -2668,6 +2743,37 @@ impl App {
             }
             return;
         }
+        {
+            let rows = l.rows_visible();
+            if let Some((track, thumb, max_top)) =
+                result_scrollbar(l.col_w(), INPUT_H + PAD, rows, l.results.len(), l.top)
+            {
+                if x >= track.x - 5.0
+                    && x <= track.x + track.w + 5.0
+                    && y >= track.y - 2.0
+                    && y <= track.y + track.h + 2.0
+                {
+                    let grab = if y >= thumb.y && y <= thumb.y + thumb.h {
+                        y - thumb.y
+                    } else {
+                        thumb.h / 2.0
+                    };
+                    l.result_scroll_grab = Some(grab);
+                    let top = result_top_from_y(track, thumb.h, grab, y, max_top);
+                    set_result_top(l, top, rows);
+                    l.press_row = None;
+                    l.press_pos = None;
+                    l.press_btn = None;
+                    l.history_delete_press = None;
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                    self.render_launcher();
+                    self.sync_launcher_preview(false);
+                    return;
+                }
+            }
+        }
         if let Some(r) = row {
             l.sel = r;
             l.result_focused = true;
@@ -2688,6 +2794,20 @@ impl App {
     fn launcher_lbutton_up(&mut self, _hwnd: HWND, lp: LPARAM) {
         let Some((open, scale)) = self.launcher.as_ref().map(|l| (l.open, l.scale)) else { return };
         if !open {
+            return;
+        }
+        if self
+            .launcher
+            .as_ref()
+            .is_some_and(|l| l.result_scroll_grab.is_some())
+        {
+            if let Some(l) = self.launcher.as_mut() {
+                l.result_scroll_grab = None;
+            }
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.render_launcher();
             return;
         }
         if self
@@ -2951,6 +3071,8 @@ impl App {
         let notice = l.notice.clone();
         let hover_btn = l.hover_btn;
         let tip = l.tip;
+        let result_top = l.top;
+        let result_dragging = l.result_scroll_grab.is_some();
         let alpha = l.alpha;
         let slide = l.slide.round() as i32;
         let height = l.height.max(1.0);
@@ -3174,6 +3296,20 @@ impl App {
                             let width = col_w - left - (PAD + 14.0);
                             g.text(&row.name, Rect::new(left, y0 + 7.0, width, 22.0), &g.fonts.body, T1, Align::Left);
                             g.text(&row.sub, Rect::new(left, y0 + 29.0, width, 18.0), &g.fonts.tiny, T2, Align::Left);
+                        }
+                        if let Some((track, thumb, _)) = result_scrollbar(
+                            col_w,
+                            rows_top,
+                            rows_visible,
+                            results_len,
+                            result_top,
+                        ) {
+                            g.fill_rrect(track, 2.0, Color::white(0.06));
+                            g.fill_rrect(
+                                thumb,
+                                2.0,
+                                accent.fade(if result_dragging { 1.0 } else { 0.7 }),
+                            );
                         }
                         let foot_y = if fixed_height || fullscreen {
                             h_logical - FOOT_H
@@ -3745,4 +3881,22 @@ mod tests {
         assert!(input_area(true, W).x + input_area(true, W).w < run_clear.x);
     }
 
+    #[test]
+    fn result_scrollbar_maps_drag_to_top() {
+        let (track, thumb, max_top) = result_scrollbar(580.0, 72.0, 7, 50, 0).unwrap();
+        assert_eq!(max_top, 43);
+        assert!(track.x > 560.0 && track.x + track.w < 580.0);
+        assert!((thumb.y - track.y).abs() < 0.01);
+        let grab = thumb.h / 2.0;
+        assert_eq!(result_top_from_y(track, thumb.h, grab, track.y + grab, max_top), 0);
+        let bottom = result_top_from_y(
+            track,
+            thumb.h,
+            grab,
+            track.y + track.h - thumb.h + grab,
+            max_top,
+        );
+        assert_eq!(bottom, max_top);
+        assert!(result_scrollbar(580.0, 72.0, 7, 7, 0).is_none());
+    }
 }
