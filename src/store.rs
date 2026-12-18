@@ -144,6 +144,10 @@ pub struct Config {
     /// uses the built-in `/O /T /P {path}`.
     #[cfg(windows)]
     pub tc_args: String,
+    /// Command line template for opening a folder in Total Commander; empty
+    /// uses the built-in `/O /T {path}`.
+    #[cfg(windows)]
+    pub tc_open_args: String,
     #[cfg(windows)]
     pub shelf_double_click: bool,
     #[cfg(windows)]
@@ -292,6 +296,8 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         tc_args: String::new(),
         #[cfg(windows)]
+        tc_open_args: String::new(),
+        #[cfg(windows)]
         shelf_double_click: false,
         #[cfg(windows)]
         shelf_browse_folders: true,
@@ -362,6 +368,8 @@ pub fn load_config() -> Config {
                 "tc_path" => cfg.tc_path = v.trim().to_string(),
                 #[cfg(windows)]
                 "tc_args" => cfg.tc_args = v.trim().to_string(),
+                #[cfg(windows)]
+                "tc_open_args" => cfg.tc_open_args = v.trim().to_string(),
                 #[cfg(windows)]
                 "shelf_double_click" => cfg.shelf_double_click = on,
                 #[cfg(windows)]
@@ -523,8 +531,8 @@ pub fn save_config(c: &Config) {
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\nmedia_pause_seconds={}\n",
         b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order, c.media_pause_seconds);
     #[cfg(windows)]
-    let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\npreview_fullscreen={}\nsearch_preview={}\nsearch_fullscreen={}\nreveal_tc={}\ntc_path={}\ntc_args={}\n",
-        b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen), b(c.search_preview), b(c.search_fullscreen), b(c.reveal_tc), c.tc_path, c.tc_args);
+    let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\npreview_fullscreen={}\nsearch_preview={}\nsearch_fullscreen={}\nreveal_tc={}\ntc_path={}\ntc_args={}\ntc_open_args={}\n",
+        b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen), b(c.search_preview), b(c.search_fullscreen), b(c.reveal_tc), c.tc_path, c.tc_args, c.tc_open_args);
     #[cfg(windows)]
     let text = text + &format!("countdown_sound={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
     let _ = fs::write(data_dir().join("config.ini"), text);

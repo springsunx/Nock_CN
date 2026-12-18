@@ -219,7 +219,7 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs }
+enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -313,7 +313,8 @@ impl Category {
                 Group { title: "文件管理器", rows: &[
                     detail("用 Total Commander 显示文件", "右键“在文件夹中显示”、Ctrl+Enter 等改用 Total Commander 定位", Switch::RevealTc),
                     Row { label: "选择 Total Commander 程序", detail: "未指定时自动查找运行中的程序或默认安装位置", action: Action::Run(Command::PickTc) },
-                    Row { label: "自定义 Total Commander 参数", detail: "支持 {path} 与 {dir} 占位符，留空使用默认参数", action: Action::Run(Command::EditTcArgs) },
+                    Row { label: "自定义定位文件参数", detail: "“在文件夹中显示”等操作使用，支持 {path} 与 {dir} 占位符", action: Action::Run(Command::EditTcArgs) },
+                    Row { label: "自定义打开目录参数", detail: "搜索框打开文件夹时使用，支持 {path} 与 {dir} 占位符，留空使用默认参数", action: Action::Run(Command::EditTcOpenArgs) },
                 ] },
             ] },
         }
@@ -848,11 +849,11 @@ fn activate(app: &mut App, hit: Hit) {
             }
             Command::EditTcArgs => {
                 let shown = sys::tc_args_template(&app.cfg.tc_args).to_string();
-                let hint = "占位符 {path} 完整路径，{dir} 所在文件夹（自动加引号）\n\
+                let hint = "占位符 {path} 完整路径；{dir}：目录为父目录，文件为文件路径\n\
                     留空恢复默认 /O /T /P {path}；无占位符时末尾附加路径";
                 if let Some(values) = crate::forms::edit(
                     options.hwnd,
-                    "Total Commander 参数",
+                    "Total Commander 定位参数",
                     '\u{E756}',
                     vec![crate::forms::text("参数模板", &shown)],
                     hint,
@@ -874,9 +875,44 @@ fn activate(app: &mut App, hit: Hit) {
                     store::save_config(&app.cfg);
                     if let Some(options) = &mut app.options {
                         options.status = if custom {
-                            "已保存 Total Commander 参数"
+                            "已保存 Total Commander 定位参数"
                         } else {
-                            "已恢复默认 Total Commander 参数"
+                            "已恢复默认定位参数"
+                        };
+                    }
+                }
+            }
+            Command::EditTcOpenArgs => {
+                let shown = sys::tc_open_args_template(&app.cfg.tc_open_args).to_string();
+                let hint = "占位符 {path} 为要打开的文件夹路径，{dir} 为其父目录（自动加引号）\n\
+                    留空恢复默认 /O /T {path}；无占位符时末尾附加路径";
+                if let Some(values) = crate::forms::edit(
+                    options.hwnd,
+                    "Total Commander 打开目录参数",
+                    '\u{E756}',
+                    vec![crate::forms::text("参数模板", &shown)],
+                    hint,
+                    |_| None,
+                ) {
+                    let raw = values[0]
+                        .replace(['\r', '\n'], " ")
+                        .trim()
+                        .to_string();
+                    app.cfg.tc_open_args = if raw.is_empty() || raw == sys::DEFAULT_TC_OPEN_ARGS {
+                        String::new()
+                    } else {
+                        raw
+                    };
+                    let custom = !app.cfg.tc_open_args.is_empty();
+                    if custom {
+                        app.cfg.reveal_tc = true;
+                    }
+                    store::save_config(&app.cfg);
+                    if let Some(options) = &mut app.options {
+                        options.status = if custom {
+                            "已保存 Total Commander 打开目录参数"
+                        } else {
+                            "已恢复默认打开目录参数"
                         };
                     }
                 }

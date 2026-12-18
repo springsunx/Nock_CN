@@ -1357,12 +1357,25 @@ fn installed_tc() -> Option<PathBuf> {
 /// Default arguments that make Total Commander reuse the running window, open a
 /// tab in the parent folder and put the cursor on the revealed path.
 pub(crate) const DEFAULT_TC_ARGS: &str = r#"/O /T /P {path}"#;
+/// Default arguments that make Total Commander reuse the running window, open a
+/// new tab and enter the folder itself.
+pub(crate) const DEFAULT_TC_OPEN_ARGS: &str = r#"/O /T {path}"#;
 
 /// Effective Total Commander argument template for the configuration value.
 pub(crate) fn tc_args_template(configured: &str) -> &str {
     let trimmed = configured.trim();
     if trimmed.is_empty() {
         DEFAULT_TC_ARGS
+    } else {
+        trimmed
+    }
+}
+
+/// Effective Total Commander argument template for opening a folder.
+pub(crate) fn tc_open_args_template(configured: &str) -> &str {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        DEFAULT_TC_OPEN_ARGS
     } else {
         trimmed
     }
@@ -1378,24 +1391,21 @@ fn quote_arg(path: &str) -> String {
     format!("\"{p}\"")
 }
 
-/// Folder used by `{dir}`: the item itself for a folder, otherwise its parent.
+/// Folder used by `{dir}`: the item's containing folder (its parent), whether
+/// the item is a file or a folder. A drive root falls back to itself.
 fn reveal_dir(path: &str) -> String {
-    let p = Path::new(path);
-    if p.is_dir() {
-        return path.to_string();
-    }
-    p.parent()
+    Path::new(path)
+        .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .map_or_else(|| path.to_string(), |d| d.to_string_lossy().into_owned())
 }
 
 /// Expands a Total Commander argument template. `{path}` becomes the quoted
-/// full path and `{dir}` the quoted containing folder; a template without
+/// full path and `{dir}` the quoted folder argument; a template without
 /// placeholders gets the quoted full path appended.
-fn tc_reveal_args(path: &str, template: &str) -> String {
-    let template = tc_args_template(template);
+fn expand_tc_args(path: &str, template: &str, dir: &str) -> String {
     let full = quote_arg(path);
-    let dir = quote_arg(&reveal_dir(path));
+    let dir = quote_arg(dir);
     let mut out = String::with_capacity(template.len() + full.len());
     let mut rest = template;
     let mut used = false;
@@ -1423,6 +1433,34 @@ fn tc_reveal_args(path: &str, template: &str) -> String {
         out.push_str(&full);
     }
     out
+}
+
+fn tc_reveal_args(path: &str, template: &str) -> String {
+    // Locating a folder opens its containing folder; locating a file passes
+    // the file path itself.
+    let dir = if Path::new(path).is_dir() {
+        reveal_dir(path)
+    } else {
+        path.to_string()
+    };
+    expand_tc_args(path, tc_args_template(template), &dir)
+}
+
+/// Arguments that open a folder in Total Commander: reuse the running window,
+/// open a new tab and navigate into the folder.
+fn tc_open_args(path: &str, template: &str) -> String {
+    expand_tc_args(path, tc_open_args_template(template), &reveal_dir(path))
+}
+
+/// Opens a folder in Total Commander when enabled, otherwise in File Explorer.
+pub fn open_dir(path: &str, use_tc: bool, tc_path: &str, tc_open_args_template: &str) {
+    if use_tc {
+        if let Some(tc) = resolve_tc(tc_path) {
+            open(&tc.to_string_lossy(), &tc_open_args(path, tc_open_args_template));
+            return;
+        }
+    }
+    open(path, "");
 }
 
 /// Shows `path` selected in Total Commander when enabled, otherwise reveals it
@@ -2233,24 +2271,35 @@ mod tc_tests {
     fn tc_reveal_args_quote_paths() {
         assert_eq!(tc_reveal_args(r"C:\a b\c.txt", ""), r#"/O /T /P "C:\a b\c.txt""#);
         assert_eq!(tc_reveal_args(r"C:\dir\", ""), r#"/O /T /P "C:\dir\\""#);
+        assert_eq!(tc_open_args(r"C:\a b", ""), r#"/O /T "C:\a b""#);
+        assert_eq!(tc_open_args(r"C:\dir\", ""), r#"/O /T "C:\dir\\""#);
+        assert_eq!(tc_open_args(r"C:\a b", "/O /S /L={path}"), r#"/O /S /L="C:\a b""#);
+        assert_eq!(tc_open_args(r"C:\a b", "/O /T"), r#"/O /T "C:\a b""#);
     }
 
     #[test]
     fn tc_reveal_args_expand_template_placeholders() {
         let path = r"C:\a b\c.txt";
-        assert_eq!(tc_reveal_args(path, "/O /T /L={dir}"), r#"/O /T /L="C:\a b""#);
+        // Locating a file passes the file path for {dir}; {path} is also the file.
+        assert_eq!(tc_reveal_args(path, "/O /T /L={dir}"), r#"/O /T /L="C:\a b\c.txt""#);
+        assert_eq!(tc_reveal_args(path, "{path}|{dir}"), r#""C:\a b\c.txt"|"C:\a b\c.txt""#);
         // Without placeholders the quoted path is appended.
         assert_eq!(tc_reveal_args(path, "/O /T /P"), r#"/O /T /P "C:\a b\c.txt""#);
         // Placeholders inside the path itself are not expanded again.
         assert_eq!(tc_reveal_args(r"C:\x{dir}y.txt", "{path}"), r#""C:\x{dir}y.txt""#);
-        // A folder revealed with {dir} refers to itself.
-        let dir = std::env::temp_dir();
-        let dir_s = dir.to_string_lossy();
-        let mut quoted = dir_s.to_string();
-        if quoted.ends_with('\\') {
-            quoted.push('\\');
-        }
-        assert_eq!(tc_reveal_args(&dir_s, "/O /T /L={dir}"), format!(r#"/O /T /L="{quoted}""#));
+        // Locating a folder passes its parent for {dir}; {path} is the folder itself.
+        let dir = std::env::temp_dir().join(format!("nock-tc-reveal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+        let parent_s = dir.parent().unwrap().to_string_lossy().to_string();
+        assert_eq!(tc_reveal_args(&dir_s, "{path}"), quote_arg(&dir_s));
+        assert_eq!(tc_reveal_args(&dir_s, "{dir}"), quote_arg(&parent_s));
+        // Opening a folder passes the folder for {path} and its parent for {dir}.
+        assert_eq!(tc_open_args(&dir_s, "/O /T {path}"), format!("/O /T {}", quote_arg(&dir_s)));
+        assert_eq!(tc_open_args(&dir_s, "/O /T {dir}"), format!("/O /T {}", quote_arg(&parent_s)));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A drive root has no parent, so {dir} falls back to itself.
+        assert_eq!(tc_reveal_args(r"C:\", "{dir}"), r#""C:\\""#);
     }
 
     #[test]

@@ -2312,6 +2312,8 @@ impl App {
         }
         if reveal {
             sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path, &self.cfg.tc_args);
+        } else if std::path::Path::new(&p).is_dir() {
+            sys::open_dir(&p, self.cfg.reveal_tc, &self.cfg.tc_path, &self.cfg.tc_open_args);
         } else {
             sys::open(&p, "");
         }
