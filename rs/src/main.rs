@@ -5,9 +5,8 @@
 use std::{
     env,
     fs::{self, File},
-    io::{self, BufWriter, Read, Write},
-    mem::{size_of, ManuallyDrop},
-    os::windows::io::FromRawHandle,
+    io::{self, BufWriter, Write},
+    mem::size_of,
     path::PathBuf,
     ptr,
     sync::{Arc, Mutex},
@@ -15,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod common;
+mod transport;
 mod wildcard;
 use common::*;
 use wildcard::Wildcard;
@@ -22,7 +22,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES},
     Storage::FileSystem::*,
-    System::{IO::DeviceIoControl, Ioctl::*, Pipes::*},
+    System::{IO::DeviceIoControl, Ioctl::*},
 };
 
 /// Compact file index. A file's slot is its MFT record number (the low 48 bits of the FRN; the sequence
@@ -527,29 +527,15 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
         thread::sleep(SAVE_EVERY);
     });
 
-    let name: Vec<u16> = pipe_name(drive).encode_utf16().chain([0]).collect();
-    let pipe = unsafe {
-        CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
-    };
-    if pipe == INVALID_HANDLE_VALUE {
-        return Err(format!("cannot create pipe (error {}); is a server already running?", unsafe { GetLastError() }));
-    }
+    let pipe = transport::Server::new(&pipe_name(drive), sa.as_ref())
+        .map_err(|error| format!("cannot create pipe: {error}; is a server already running?"))?;
     loop {
-        let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
-        if ok != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
-            // ManuallyDrop: the pipe handle is reused for the next client, so File must not close it
-            let mut f = ManuallyDrop::new(unsafe { File::from_raw_handle(pipe as _) });
-            let mut buf = [0u8; 4096];
-            if let Ok(n) = f.read(&mut buf) {
-                let terms = split_terms(&String::from_utf8_lossy(&buf[..n]));
-                if !terms.is_empty() {
-                    let out = render(&idx.lock().unwrap().idx, drive, &terms);
-                    let _ = f.write_all(out.as_bytes());
-                    let _ = f.sync_all(); // FlushFileBuffers: wait until the client has read the reply
-                }
-            }
-        }
-        unsafe { DisconnectNamedPipe(pipe) };
+        pipe.accept().map_err(|error| format!("cannot accept search client: {error}"))?;
+        let _ = pipe.respond(|query| {
+            let terms = split_terms(query);
+            if terms.is_empty() { String::new() }
+            else { render(&idx.lock().unwrap().idx, drive, &terms) }
+        });
     }
 }
 

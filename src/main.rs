@@ -34,6 +34,9 @@ mod shortcuts;
 #[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
+#[path = "../rs/src/transport.rs"]
+mod transport;
+#[cfg(windows)]
 mod search_preview;
 #[cfg(windows)]
 mod ime;

@@ -9,9 +9,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-      - run: cargo test --release
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo build --release --workspace --locked
+      - run: cargo test --release --workspace --locked
+      - name: Build portable bundle
+        shell: pwsh
+        run: packaging/windows/package.ps1 -Version 0.0.0-ci
       - name: Build installer
         shell: pwsh
         run: |
@@ -23,6 +29,7 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP "NockInstallTest"
           Start-Process -Wait -FilePath "installer\Output\NockSetup-0.0.0-ci.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir"
           if (-not (Test-Path "$dir\nock.exe")) { throw "nock.exe was not installed" }
+          if (-not (Test-Path "$dir\rs.exe")) { throw "rs.exe was not installed" }
           $lnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Nock.lnk"
           if (-not (Test-Path $lnk)) { throw "Start menu shortcut missing" }
           Start-Process -Wait -FilePath "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART"
@@ -35,6 +42,8 @@ jobs:
           name: nock-windows
           path: |
             target/release/nock.exe
+            target/release/rs.exe
+            packaging/windows/out/*.zip
             installer/Output/NockSetup-*.exe
 
   linux:

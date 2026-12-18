@@ -2,13 +2,15 @@
 
 <h1 align="center">Nock 简体中文版</h1>
 
-<p align="center">为 Windows 10 / 11 打造的原生桌面刘海和顶部栏。使用 Rust 开发，便携版为单个可执行文件。</p>
+<p align="center">为 Windows 10 / 11 打造的原生桌面刘海和顶部栏。使用 Rust 开发，提供安装版和便携版。</p>
 
 [Nock_CN](https://github.com/springsunx/Nock_CN) 基于 [Akhilesh-Varute/Nock](https://github.com/Akhilesh-Varute/Nock)，提供简体中文界面，并扩展了媒体、待办、剪贴板、暂存区和应用启动器。Windows 版使用 Direct2D 绘制，本仓库也保留了上游的 Linux 预览代码。
 
 ## Windows 安装与构建
 
 从本仓库的 [Releases](https://github.com/springsunx/Nock_CN/releases) 获取已发布的汉化版。发布页暂无附件时，可以按下文从源码构建。上游原版另有 [安装包和便携版](https://github.com/Akhilesh-Varute/Nock/releases/latest)，文件名分别为 `NockSetup-<版本>.exe` 和 `Nock-portable-<版本>.exe`。
+
+本仓库的完整便携版为 `Nock-portable-<版本>.zip`，包含 `nock.exe`、文件搜索组件 `rs.exe`、说明和许可证。解压后保持两个 EXE 在同一目录。单独的便携 EXE 仅包含主程序。更新已安装的搜索服务时，请在替换程序后重新点击「安装搜索服务」，将新版 `rs.exe` 复制到服务目录。
 
 1. 安装 [Rust](https://rustup.rs/) 的 MSVC 工具链，以及 Visual Studio Build Tools 中的「使用 C++ 的桌面开发」工作负载（含 Windows SDK）。
 2. 在仓库根目录运行以下命令。
@@ -22,6 +24,8 @@
 3. 运行 `target\release\nock.exe`。便携程序可放在固定目录使用，应用数据保存在 `%APPDATA%\Nock\`。如需文件搜索，请将 `rs.exe` 与 `nock.exe` 放在同一目录，并在「选项 → 应用与系统」中点击「安装搜索服务」。
 
 如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=0.13.0 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
+
+制作完整便携压缩包可运行 `packaging\windows\package.ps1 -Version 6.4.0`，输出到 `packaging\windows\out\`，脚本会检查压缩包中的两个 EXE、说明和许可证是否完整。
 
 「选项 → 应用与系统」提供「随 Windows 启动」「在开始菜单和搜索中显示」「查看上游版本」、搜索服务的安装与卸载，以及文件管理器的「用 Total Commander 显示文件」、程序路径选择与自定义参数模板。「查看上游版本」会查询上游并提供发布页入口，汉化版的更新通过本仓库获取。
 
@@ -289,6 +293,7 @@ Windows 数据目录为 `%APPDATA%\Nock\`。可以在选项面板底部打开该
 | `focus_today.txt` | 当日专注时长和完成任务数 |
 | `games_best.txt` | 游戏最高分 |
 | `visibility.log`、`brightness.log`、`scene.log` | 面板隐藏、亮度或小剧场的诊断信息 |
+| `persistence.log` | 配置、待办等数据文件保存失败时的诊断信息 |
 
 配置文件还包含 `hover_expand`（悬停展开）、`eq_animation`（均衡器动画）、`calendar_url`、`idle_meeting_hours`、`day_start`、`day_end` 等进阶选项。手动编辑 `apps.txt` 后，可在「选项 → 应用与系统」中点「重新加载固定的应用」。
 

@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
+      - run: cargo build --release --workspace --locked
 
       # Sign nock.exe first, so the installer packages the signed copy.
       - name: Upload unsigned nock.exe
@@ -70,20 +70,24 @@ jobs:
         shell: pwsh
         run: Copy-Item signed\setup\NockSetup-*.exe installer\Output\ -Force
 
-      - name: Name the no-install version clearly
+      - name: Package the portable version with file search
         shell: pwsh
         run: |
           $v = "${{ github.ref_name }}".TrimStart('v')
           Copy-Item target\release\nock.exe "Nock-portable-$v.exe"
+          packaging/windows/package.ps1 -Version $v
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             installer/Output/NockSetup-*.exe
             Nock-portable-*.exe
+            packaging/windows/out/Nock-portable-*.zip
           body: |
-            **Most people: download `NockSetup-...exe` (the installer).** It adds Nock to the Start menu, can start with Windows, and updates itself from the tray menu.
+            **安装版：下载 `NockSetup-...exe`。** 包含主程序和文件搜索组件，可添加开始菜单入口和开机启动。
 
-            **Don't want to install? Use `Nock-portable-...exe`.** Put it in a folder you'll keep and run it. No Start menu entry beyond the one Nock adds itself, and it can update itself from the tray menu too.
+            **便携版：下载并解压 `Nock-portable-...zip`。** 保持 `nock.exe` 与 `rs.exe` 在同一目录，再运行 `nock.exe`；文件搜索需在「选项 → 应用与系统」安装搜索服务。单独的便携 EXE 不包含搜索组件。
+
+            **汉化版更新：从本仓库下载新版。** 应用内「查看上游版本」仅查询上游发布，不会自动更新汉化版。
 
             **Linux (preview): use `nock_...amd64.deb` or `nock-...-x86_64-linux.tar.gz`.** Needs an X11 session (or XWayland) and the DejaVu Sans font. The `.deb` installs with `sudo apt install ./nock_...amd64.deb`; the tarball installs for your user with `./install.sh`. It is a preview, with fewer features and far less testing than the Windows version. See the README for what is missing.
           generate_release_notes: true

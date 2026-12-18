@@ -1,7 +1,6 @@
 // Shared by rs: drive discovery and the pipe client.
 #![allow(dead_code)]
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io;
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 
 const DRIVE_FIXED: u32 = 3;
@@ -19,25 +18,7 @@ pub fn drive_letters() -> Vec<char> {
 
 /// Asks drive `d`'s service. None = no service for that drive (pipe missing).
 pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
-    let mut p = match OpenOptions::new().read(true).write(true).open(pipe_name(d)) {
-        Ok(p) => p,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(Err(e)),
-    };
-    Some((|| {
-        p.write_all(q.as_bytes())?;
-        let (mut out, mut chunk) = (Vec::new(), [0u8; 1 << 16]);
-        loop {
-            match p.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
-                // the server ends its reply by hanging up: BROKEN_PIPE (109) / NOT_CONNECTED (233) is EOF
-                Err(e) if matches!(e.raw_os_error(), Some(109 | 233)) => break,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(String::from_utf8_lossy(&out).into_owned())
-    })())
+    crate::transport::ask(&pipe_name(d), q, || false)
 }
 
 /// Fixed (non-removable, non-network) drives formatted as NTFS: the ones the service can index.

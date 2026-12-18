@@ -1091,6 +1091,7 @@ dependencies = [
  "windows-core",
  "windows-future",
  "windows-numerics",
+ "windows-sys 0.61.2",
  "winit",
  "winresource",
  "zbus",

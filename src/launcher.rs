@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -30,6 +30,10 @@ use crate::search_preview::{self, Preview};
 use crate::store;
 use crate::sys;
 use crate::text_input;
+mod search;
+use search::{ANSWER, QUERY_SEQ};
+#[cfg(test)]
+use search::pipe;
 
 /// Posted by the search worker when the newest query's rows are ready.
 pub(crate) const WM_RESULTS: u32 = WM_APP + 43;
@@ -74,8 +78,6 @@ const TIP_H: f32 = 24.0;
 const SEARCH_HINT: &str = "搜索文件、应用或命令  ·  输入 > 运行";
 const RUN_HINT: &str = "键入程序、文件夹、文档或网站";
 
-static QUERY_SEQ: AtomicU64 = AtomicU64::new(0);
-static ANSWER: Mutex<Option<(u64, Vec<String>)>> = Mutex::new(None);
 static ICONS_DONE: Mutex<Vec<(String, isize)>> = Mutex::new(Vec::new());
 
 // ------------------------------------------------------------------ input
@@ -171,56 +173,6 @@ fn low(unit: u16) -> bool {
 
 fn space(unit: u16) -> bool {
     char::from_u32(u32::from(unit)).is_some_and(char::is_whitespace)
-}
-
-// ------------------------------------------------------------- search pipe
-
-/// Client of the rust-search service (rs.exe --serve): one named pipe per drive.
-mod pipe {
-    use std::fs::OpenOptions;
-    use std::io::{self, Read, Write};
-
-    pub fn pipe_name(d: char) -> String {
-        format!("\\\\.\\pipe\\rs-search-{d}")
-    }
-
-    /// Letters of all mounted drives (no volume is touched).
-    pub fn drive_letters() -> Vec<char> {
-        let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
-        (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char).collect()
-    }
-
-    /// Asks drive `d`'s service. None = no service for that drive (pipe missing).
-    pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
-        let mut p = match OpenOptions::new().read(true).write(true).open(pipe_name(d)) {
-            Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-            Err(e) => return Some(Err(e)),
-        };
-        Some((|| {
-            p.write_all(q.as_bytes())?;
-            let (mut out, mut chunk) = (Vec::new(), [0u8; 1 << 16]);
-            loop {
-                match p.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => out.extend_from_slice(&chunk[..n]),
-                    // the server ends its reply by hanging up: BROKEN_PIPE (109) / NOT_CONNECTED (233) is EOF
-                    Err(e) if matches!(e.raw_os_error(), Some(109 | 233)) => break,
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(String::from_utf8_lossy(&out).into_owned())
-        })())
-    }
-
-    /// Result paths from every drive's service (the "... N more" line dropped).
-    pub fn ask_all(q: &str) -> Vec<String> {
-        drive_letters()
-            .into_iter()
-            .filter_map(|d| ask(d, q)?.ok())
-            .flat_map(|s| s.lines().filter(|l| !l.is_empty() && !l.starts_with("... ")).map(String::from).collect::<Vec<_>>())
-            .collect()
-    }
 }
 
 // --------------------------------------------------------------- Run mode
@@ -1726,6 +1678,7 @@ impl App {
         if !l.open {
             return;
         }
+        QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
         let hwnd = l.hwnd;
         let prev = l.prev_fg;
         self.remember_search();
@@ -1900,16 +1853,7 @@ impl App {
             self.apply_launcher_results(seq, vec![]);
             return;
         }
-        std::thread::spawn(move || {
-            let mut res = quick::answers(&q);
-            res.extend(pipe::ask_all(&q));
-            if QUERY_SEQ.load(Ordering::SeqCst) == seq {
-                *ANSWER.lock().unwrap() = Some((seq, res));
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_RESULTS, WPARAM(0), LPARAM(0));
-                }
-            }
-        });
+        search::submit(seq, q, hw);
     }
 
     fn apply_launcher_results(&mut self, seq: u64, res: Vec<String>) {
@@ -1917,14 +1861,29 @@ impl App {
             return;
         }
         let Some(l) = self.launcher.as_mut() else { return };
-        if !l.open {
+        if !l.open || l.run {
             return;
         }
+        // Independent drives can finish after the user starts navigating. Keep
+        // the selected/pressed file rather than treating each partial reply as
+        // a new query. Typing already clears result_focused.
+        let selected = l.result_focused.then(|| l.results.get(l.sel).cloned()).flatten();
+        let pressed = l.press_row.and_then(|row| l.results.get(row).cloned());
         l.results = res;
-        l.top = 0;
-        l.sel = 0;
-        l.sel_f = 0.0;
-        l.result_focused = false;
+        l.press_row = pressed.and_then(|value| l.results.iter().position(|row| *row == value));
+        if let Some(index) = selected.and_then(|value| l.results.iter().position(|row| *row == value)) {
+            l.sel = index;
+            l.sel_f = index as f32;
+            let visible = l.rows_visible();
+            l.top = l.top.min(l.results.len().saturating_sub(visible));
+            if index < l.top { l.top = index; }
+            else if index >= l.top + visible { l.top = index + 1 - visible; }
+        } else {
+            l.top = 0;
+            l.sel = 0;
+            l.sel_f = 0.0;
+            l.result_focused = false;
+        }
         let h = l.target_height();
         l.target_h = h;
         self.start_launcher_anim();
@@ -2052,6 +2011,7 @@ impl App {
     }
 
     fn launcher_text_changed(&mut self) {
+        QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
         self.clear_launcher_preview();
         let Some(l) = self.launcher.as_mut() else { return };
         l.all = false;
@@ -2097,7 +2057,6 @@ impl App {
             unsafe {
                 let _ = KillTimer(Some(l.hwnd), T_DEBOUNCE);
             }
-            QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
             l.results.clear();
             l.run_src.clear();
             l.top = 0;
@@ -2106,7 +2065,6 @@ impl App {
             let h = l.target_height();
             l.target_h = h;
         } else {
-            QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
             unsafe {
                 SetTimer(Some(l.hwnd), T_DEBOUNCE, 70, None);
             }

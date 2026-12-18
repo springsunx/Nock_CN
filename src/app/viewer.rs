@@ -1458,7 +1458,9 @@ mod tests {
 
     #[test]
     fn file_preview_ignores_misleading_extensions() {
-        let dir = std::env::temp_dir().join(format!("nock-preview-{}", std::process::id()));
+        // Exercise wrapping even on machines with a short temporary directory.
+        let dir = std::env::temp_dir().join(format!("nock-preview-{}", std::process::id()))
+            .join("long-path-".repeat(10));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let plain = dir.join("notes");
@@ -1473,7 +1475,9 @@ mod tests {
         let notes = read(&plain);
         assert!(notes.plain && notes.lines[0] == "无扩展名的文本");
         let fake = read(&binary);
-        assert!(!fake.plain && fake.lines == vec![binary.to_string_lossy().into_owned()]);
+        assert!(!fake.plain && fake.image.is_none() && !fake.pdf);
+        assert!(fake.lines.len() > 1);
+        assert_eq!(fake.lines.concat(), binary.to_string_lossy());
         let renamed = read(&text_image);
         assert!(renamed.plain && renamed.lines[0] == "其实是文本");
         let picture = read(&pic);

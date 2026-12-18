@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+mod files;
 
 pub fn data_dir() -> PathBuf {
     #[cfg(windows)]
@@ -234,7 +235,7 @@ pub fn load_config() -> Config {
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(_) => {
-            let _ = fs::write(&path, DEFAULT_CONFIG);
+            files::save(&path, DEFAULT_CONFIG);
             DEFAULT_CONFIG.to_string()
         }
     };
@@ -535,7 +536,7 @@ pub fn save_config(c: &Config) {
         b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen), b(c.search_preview), b(c.search_fullscreen), b(c.reveal_tc), c.tc_path, c.tc_args, c.tc_open_args);
     #[cfg(windows)]
     let text = text + &format!("countdown_sound={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
-    let _ = fs::write(data_dir().join("config.ini"), text);
+    files::save(&data_dir().join("config.ini"), text);
 }
 
 #[cfg(windows)]
@@ -610,12 +611,7 @@ pub fn save_apps(apps: &[AppEntry]) -> std::io::Result<()> {
         text.push('\n');
     }
     let path = apps_path();
-    let pending = path.with_extension(format!("txt.{}.tmp", std::process::id()));
-    let result = fs::write(&pending, text).and_then(|()| fs::rename(&pending, &path));
-    if result.is_err() {
-        let _ = fs::remove_file(&pending);
-    }
-    result
+    files::replace(&path, text.as_bytes())
 }
 
 pub fn load_apps() -> Vec<AppEntry> {
@@ -623,7 +619,7 @@ pub fn load_apps() -> Vec<AppEntry> {
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(_) => {
-            let _ = fs::write(&path, DEFAULT_APPS);
+            files::save(&path, DEFAULT_APPS);
             DEFAULT_APPS.to_string()
         }
     };
@@ -737,7 +733,7 @@ pub fn load_focus_today() -> (u32, u32) {
 }
 
 pub fn save_focus_today(mins: u32, done: u32) {
-    let _ = fs::write(data_dir().join("focus_today.txt"), format!("{}|{mins}|{done}", today_key()));
+    files::save(&data_dir().join("focus_today.txt"), format!("{}|{mins}|{done}", today_key()));
 }
 
 /// One pinned item <-> one line of text: newlines and backslashes are escaped.
@@ -775,7 +771,7 @@ pub fn load_pins() -> Vec<String> {
 
 pub fn save_pins(pins: &[String]) {
     let text: Vec<String> = pins.iter().map(|p| pin_escape(p)).collect();
-    let _ = fs::write(data_dir().join("pinned_clips.txt"), text.join("\n"));
+    files::save(&data_dir().join("pinned_clips.txt"), text.join("\n"));
 }
 
 /// Files parked on the Shelf tab, one full path per line. Files that have since
@@ -790,7 +786,7 @@ pub fn load_shelf() -> Vec<String> {
 }
 
 pub fn save_shelf(items: &[String]) {
-    let _ = fs::write(data_dir().join("shelf.txt"), items.join("\n"));
+    files::save(&data_dir().join("shelf.txt"), items.join("\n"));
 }
 
 /// Best scores of the four notch games (flight, bricks, slicer, run). The flying
@@ -806,7 +802,7 @@ pub fn load_bests() -> [u32; 4] {
 }
 
 pub fn save_bests(b: &[u32; 4]) {
-    let _ = fs::write(data_dir().join("games_best.txt"), format!("{}|{}|{}|{}", b[0], b[1], b[2], b[3]));
+    files::save(&data_dir().join("games_best.txt"), format!("{}|{}|{}|{}", b[0], b[1], b[2], b[3]));
 }
 
 /// Best score of the notch mini game.
@@ -829,7 +825,7 @@ pub fn save_todos(todos: &[Todo]) {
         s.push_str(&t.text.replace('\n', " "));
         s.push('\n');
     }
-    let _ = fs::write(data_dir().join("todos.txt"), s);
+    files::save(&data_dir().join("todos.txt"), s);
 }
 
 #[cfg(test)]
