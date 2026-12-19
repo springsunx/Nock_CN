@@ -12,6 +12,10 @@ macro_rules! game_text {
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod notice;
+#[cfg(windows)]
+mod alarm_visual;
+#[cfg(windows)]
 mod forms;
 #[cfg(windows)]
 mod extras;

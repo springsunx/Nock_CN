@@ -50,12 +50,17 @@ enum Switch {
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
     FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound, CountdownSound,
     PanelPreview, ShellPreview, HoldPreview, PreviewFullscreen, RevealTc,
+    NoticeVolume, NoticeBrightness, NoticeMicrophone, NoticeCaps,
     AutoBreak, Peek, Scenes, Autostart, StartMenu,
 }
 
 impl Switch {
     fn value(self, config: &store::Config, autostart: bool) -> bool {
         match self {
+            Self::NoticeVolume => config.notices.volume,
+            Self::NoticeBrightness => config.notices.brightness,
+            Self::NoticeMicrophone => config.notices.microphone,
+            Self::NoticeCaps => config.notices.caps_lock,
             Self::PanelPreview => config.panel_preview,
             Self::ShellPreview => config.shell_preview,
             Self::HoldPreview => config.hold_preview,
@@ -86,6 +91,17 @@ impl Switch {
 
     fn toggle(self, app: &mut App) {
         match self {
+            Self::NoticeVolume | Self::NoticeBrightness | Self::NoticeMicrophone | Self::NoticeCaps => {
+                let value=match self {
+                    Self::NoticeVolume=>&mut app.cfg.notices.volume,
+                    Self::NoticeBrightness=>&mut app.cfg.notices.brightness,
+                    Self::NoticeMicrophone=>&mut app.cfg.notices.microphone,
+                    _=>&mut app.cfg.notices.caps_lock,
+                };
+                *value = !*value;
+                app.sync_notice_sources();
+                store::save_config(&app.cfg);
+            }
             Self::PanelPreview => { app.cfg.panel_preview = !app.cfg.panel_preview; store::save_config(&app.cfg); },
             Self::ShellPreview => { app.cfg.shell_preview = !app.cfg.shell_preview; app.sync_preview_hook(); store::save_config(&app.cfg); },
             Self::HoldPreview => { app.cfg.hold_preview = !app.cfg.hold_preview; store::save_config(&app.cfg); },
@@ -144,7 +160,7 @@ impl Switch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene }
+enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene, NoticeDuration, CountdownHold }
 
 const MEDIA_PAUSE: &[(u16, &str)] = &[
     (0, "关闭"), (5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒"),
@@ -167,6 +183,8 @@ const SCENES: &[(u16, &str)] = &[
 impl Choice {
     fn entries(self) -> &'static [(u16, &'static str)] {
         match self {
+            Self::CountdownHold => &[(5,"5 秒"),(10,"10 秒"),(15,"15 秒（默认）"),(30,"30 秒"),(60,"60 秒")],
+            Self::NoticeDuration => &[(1000,"1 秒"),(1800,"1.8 秒（默认）"),(2500,"2.5 秒"),(4000,"4 秒")],
             Self::Monitor => &[],
             Self::MediaPause => MEDIA_PAUSE,
             Self::ClockStyle => CLOCKS,
@@ -180,6 +198,8 @@ impl Choice {
 
     fn value(self, cfg: &store::Config, options: &Options) -> u16 {
         match self {
+            Self::CountdownHold => cfg.countdown_hold_secs,
+            Self::NoticeDuration => cfg.notices.duration_ms,
             Self::Monitor => if cfg.monitor > 1 && cfg.monitor <= options.monitors { cfg.monitor as u16 } else { 0 },
             Self::MediaPause => cfg.media_pause_seconds,
             Self::ClockStyle => cfg.clock_style as u16,
@@ -202,6 +222,8 @@ impl Choice {
 
     fn apply(self, app: &mut App, value: u16) {
         match self {
+            Self::CountdownHold => {app.cfg.countdown_hold_secs=store::countdown_hold_secs(value);store::save_config(&app.cfg);}
+            Self::NoticeDuration => {app.cfg.notices.duration_ms=value.clamp(800,5000);store::save_config(&app.cfg);}
             Self::Monitor => app.set_monitor(value as u8),
             Self::MediaPause => app.set_media_pause_seconds(value),
             Self::ClockStyle => app.set_clock_style(value as u8),
@@ -219,7 +241,7 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs }
+enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs, PreviewNotice }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -290,10 +312,19 @@ impl Category {
                 Group { title: "", rows: &[
                     detail("智能提示", "低电量、休息、复制链接", Switch::SmartHints),
                     toggle("会议、低电量和休息提示音", Switch::HintSound),
-                    detail("倒计时提示音", "每 2 秒提醒一次，有操作即停，最长 1 分钟", Switch::CountdownSound),
+                    detail("计时器与待办提示音", "每 2 秒播放一次，遵守提醒保持时间", Switch::CountdownSound),
+                    Row { label: "提醒保持时间", detail: "计时器与待办共用，下次提醒生效", action: Action::Pick(Choice::CountdownHold) },
                     toggle("专注结束后自动休息 5 分钟", Switch::AutoBreak),
                 ] },
                 Group { title: "", rows: &[pick("喝水提醒", Choice::Water), pick("远眺护眼提醒", Choice::Eyes)] },
+                Group { title: "刘海动态提示", rows: &[
+                    toggle("音量与静音",Switch::NoticeVolume),
+                    toggle("屏幕亮度",Switch::NoticeBrightness),
+                    toggle("麦克风使用与静音状态",Switch::NoticeMicrophone),
+                    toggle("大写锁定 Caps Lock",Switch::NoticeCaps),
+                    pick("系统状态提示时长",Choice::NoticeDuration),
+                    row("预览动态提示",Action::Run(Command::PreviewNotice)),
+                ] },
             ] },
             Self::Buddy => const { &[
                 Group { title: "", rows: &[pick("桌面伙伴", Choice::Buddy), toggle("偶尔从刘海探头", Switch::Peek)] },
@@ -912,6 +943,12 @@ fn activate(app: &mut App, hit: Hit) {
                 }
             }
             Command::PlayScene => app.play_scene(scene as usize),
+            Command::PreviewNotice => {
+                let shown=app.preview_notices();
+                if let Some(options)=&mut app.options {
+                    options.status=if shown {"预览已显示"}else{"请先收起或显示刘海，并等待当前提醒结束"};
+                }
+            }
         },
     }
     redraw(app);
@@ -1087,6 +1124,25 @@ mod tests {
             assert_eq!(store::load_config().media_pause_seconds, seconds);
             assert_eq!(Choice::MediaPause.label(seconds), label);
         }
+        click(&mut app, Action::Category(Category::Focus));
+        assert!(app.options.as_ref().unwrap().hits.iter()
+            .any(|hit| hit.action == Action::Pick(Choice::CountdownHold)));
+        assert_eq!(app.cfg.countdown_hold_secs, 15);
+        for &(seconds, label) in Choice::CountdownHold.entries() {
+            Choice::CountdownHold.apply(&mut app, seconds);
+            assert_eq!(store::load_config().countdown_hold_secs, seconds);
+            assert_eq!(Choice::CountdownHold.label(seconds), label);
+        }
+        Choice::CountdownHold.apply(&mut app, 0);
+        assert_eq!(store::load_config().countdown_hold_secs, 15);
+        let config_path = store::data_dir().join("config.ini");
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        for raw in ["", "0", "-1", "61", "999999", "bad"] {
+            std::fs::write(&config_path, format!("countdown_hold_secs={raw}\n")).unwrap();
+            assert_eq!(store::load_config().countdown_hold_secs, 15);
+        }
+        std::fs::write(&config_path, &saved).unwrap();
+        click(&mut app, Action::Category(Category::Display));
         let prev = app.cfg.auto_hide;
         click(&mut app, Action::Toggle(Switch::AutoHide));
         assert_eq!(app.cfg.auto_hide, !prev);

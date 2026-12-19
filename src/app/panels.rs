@@ -65,15 +65,16 @@ impl App {
             return;
         }
         let now = crate::cal::now().0;
-        let mut titles = Vec::new();
+        let mut due_tasks = Vec::new();
         for todo in &mut self.todos {
+            let due=todo.schedule.due;
             if todo.schedule.tick(&mut todo.done, now) {
-                titles.push(todo.text.as_str());
+                due_tasks.push(alarms::DueTodo { title: todo.text.clone(), due, schedule: todo.schedule });
             }
         }
-        if !titles.is_empty() {
-            extras::notify(self.hwnd, &titles.join("、"));
+        if !due_tasks.is_empty() {
             store::save_todos(&self.todos);
+            self.enqueue_alarm(alarms::Event::Todos(due_tasks));
             if self.expanded && self.page == Page::Todo {
                 self.render();
             }

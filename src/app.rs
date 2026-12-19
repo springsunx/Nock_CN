@@ -27,6 +27,7 @@ use crate::sys;
 use crate::text_input;
 mod panels;
 mod actions;
+mod notices;
 pub(crate) mod pdf;
 pub(crate) mod viewer;
 mod shell_preview;
@@ -35,6 +36,7 @@ pub(crate) const WM_VIEW_INPUT: u32 = viewer::WM_VIEW_INPUT;
 pub(crate) const WM_SHELL_KEY: u32 = shell_preview::KEY;
 pub(crate) const WM_SHELL_READY: u32 = shell_preview::READY;
 mod agenda;
+mod alarms;
 mod capture;
 mod history;
 mod archive;
@@ -455,6 +457,8 @@ pub struct App {
     // window animation
     pub sw: Spring,
     pub sh: Spring,
+    /// Last collapsed shape height, kept until a tall notice finishes shrinking.
+    collapsed_height: f32,
     pub expanded: bool,
     pub pinned: bool,
     // Explorer can hand focus back to the previous window just after a tray click.
@@ -594,6 +598,7 @@ pub struct App {
     pub todo_row: usize,
     pub draft: agenda::Draft,
     pub clock: agenda::Countdown,
+    pub alarm: alarms::Alarm,
     pub usage: usage::Usage,
     pub show_done: bool,
     pub todo_undo: Option<(usize, Todo)>,
@@ -625,8 +630,10 @@ pub struct App {
     pub fx_phase: f32,
     beat_start: Option<Instant>,
     confetti_start: Option<Instant>,
-    /// what the pill says while it pulses ("Time's up", "Drink water")
-    pub alert_msg: &'static str,
+    /// Transient notices; media, editors and clocks retain their own live state.
+    pub notices: crate::notice::Queue,
+    notice_sources: Option<crate::notice::sources::Sources>,
+    audio_feedback: crate::notice::audio::Feedback,
     pub hub: crate::games::Hub,
     /// Apps tab picker: open?, the installed apps (None while loading), search text, scroll
     pub picking: bool,
@@ -684,31 +691,18 @@ pub struct App {
     pub stage: Option<crate::scene::Stage>,
     pub(crate) launcher: Option<crate::launcher::Launcher>,
     pub scene_seen: bool,
-    /// Set when the focus timer finishes: the pill pulses and shows "Time's up".
-    alert_until: Option<Instant>,
     /// smart hints: low-battery warning already shown, minutes of continuous use so far
     batt_warned: bool,
     active_min: u16,
-    /// what clicking the pill does while a copied-link/path hint is showing
-    alert_act: Option<AlertAct>,
-    /// colour dot shown beside a "Colour copied" hint
-    pub alert_swatch: Option<Color>,
     /// when the microphone started being used (a call), for the pill
     pub call_since: Option<Instant>,
     pub mic_muted: bool,
-    /// text for a meeting hint ("Standup 5m"), shown instead of alert_msg when set
-    pub alert_label: String,
-    /// start of the meeting a hint is about (local epoch), so its countdown stays live
-    pub alert_start: Option<i64>,
     /// minutes since the calendar link was fetched, and the meeting already announced
     cal_age: u16,
     cal_seen: Option<(i64, u8)>,
 }
 
-enum AlertAct {
-    Open(String),
-    Reveal(String),
-}
+type AlertAct = crate::notice::Action;
 
 pub const DEFAULT_ACCENT: Color = Color(0.40, 0.62, 1.0, 1.0);
 
@@ -718,6 +712,7 @@ impl App {
         let max_h = ((TALL_EXP_H + MARGIN) * scale).ceil() as i32 + 2;
         let gfx = Gfx::new(max_w, max_h, scale)?;
         let cfg = store::load_config();
+        let collapsed_height=if cfg.top_bar {crate::bar::BAR_H}else{COL_H};
         let page = cfg.tab_order.iter().copied().find(|p| p.visible(cfg.hidden_tabs)).unwrap_or(Page::Media);
         let mut a = App {
             ime: crate::ime::ImeCaret::default(),
@@ -729,6 +724,7 @@ impl App {
             cfg,
             sw: Spring::new(COL_IDLE_W),
             sh: Spring::new(COL_H), // corrected in new() once cfg is known
+            collapsed_height,
             expanded: false,
             pinned: false,
             tray_opened_at: None,
@@ -832,6 +828,7 @@ impl App {
             draft: Default::default(),
             usage: Default::default(),
             clock: agenda::Countdown { fields:[0,5,0], ..Default::default() },
+            alarm: alarms::Alarm::default(),
             show_done: false,
             todo_undo: None,
             grid_filter: String::new(),
@@ -856,7 +853,9 @@ impl App {
             fx_phase: 0.0,
             beat_start: None,
             confetti_start: None,
-            alert_msg: "Time's up",
+            notices: Default::default(),
+            notice_sources: None,
+            audio_feedback: Default::default(),
             hub: crate::games::Hub::new(store::load_bests()),
             picking: false,
             app_list: None,
@@ -902,14 +901,9 @@ impl App {
             stage: None,
             launcher: None,
             scene_seen: false,
-            alert_until: None,
             batt_warned: false,
-            alert_act: None,
-            alert_swatch: None,
             call_since: None,
             mic_muted: false,
-            alert_label: String::new(),
-            alert_start: None,
             cal_age: 60,
             cal_seen: None,
             active_min: 0,
@@ -1043,7 +1037,7 @@ impl App {
     }
 
     pub fn alerting(&self) -> bool {
-        self.alert_until.is_some_and(|t| Instant::now() < t)
+        self.notice().is_some()
     }
 
     /// Height of the collapsed pill: flush with the top bar when it is on.
@@ -1067,25 +1061,24 @@ impl App {
     fn target_size(&self) -> (f32, f32) {
         if self.expanded {
             (EXP_W, self.page.expanded_height())
-        } else if self.clock.alarm.is_some() {
-            (204.+AUTO_HIDE_SPACE,self.col_h())
+        } else if self.alarm.started.is_some() {
+            (264.+AUTO_HIDE_SPACE,64.)
         } else if self.clock.active() && !self.alerting() && !self.has_media() {
             (COL_TIMER_W+18.,self.col_h())
-        } else if self.alerting() {
-            // Longer messages grow to fit the text and icon.
-            let w = if self.alert_msg == "Meeting" {
-                let title_w = self.gfx.text_width(&self.alert_label, &self.gfx.fonts.body);
-                (title_w + 148.0).clamp(190.0, 340.0)
-            } else if self.alert_msg.contains("剪贴板") {
-                (self.gfx.text_width(self.alert_msg, &self.gfx.fonts.body)+64.).max(190.)
-            } else {
-                190.0
+        } else if let Some(showing) = self.notice() {
+            let n=&showing.notice;
+            let width=if n.level.is_some(){230.0}else{
+                let title=self.gfx.text_width(&n.title,&self.gfx.fonts.body);
+                let detail=self.gfx.text_width(&n.detail,&self.gfx.fonts.small);
+                (title.max(detail)+64.0).clamp(220.0,380.0)
             };
-            (w + AUTO_HIDE_SPACE, self.col_h())
+            (width+AUTO_HIDE_SPACE,if n.tall(){64.0}else{self.col_h()})
         } else if self.call_since.is_some() && !self.timer_running() && !self.clock.active() {
             (COL_TIMER_W + 20.0, self.col_h())
         } else if self.has_media() {
-            let extra = if self.clock.active() { 84.0 } else if self.timer_running() { 58.0 } else { 0.0 };
+            // The countdown shares the music title row; it does not enlarge
+            // the notch. The title uses the remaining space and can truncate.
+            let extra = if !self.clock.active() && self.timer_running() { 58.0 } else { 0.0 };
             (COL_MEDIA_W + extra, self.col_h())
         } else if self.timer_running() {
             (COL_TIMER_W, self.col_h())
@@ -1183,7 +1176,7 @@ impl App {
 
     /// True when the collapsed pill would show only the clock.
     fn idle_pill(&self) -> bool {
-        !self.clock.active() && self.clock.alarm.is_none() && !self.alerting() && !(self.call_since.is_some() && !self.timer_running()) && !self.has_media() && !self.timer_running()
+        !self.clock.active() && self.alarm.started.is_none() && !self.alerting() && !(self.call_since.is_some() && !self.timer_running()) && !self.has_media() && !self.timer_running()
     }
 
     /// Scroll up over the idle pill: next page. A one-shot timer hides the dots afterwards.
@@ -1241,7 +1234,8 @@ impl App {
     /// The shared panel chrome finishes opening at the compact height.
     /// Tall pages can continue growing without fading the tabs again.
     pub fn t_expand(&self) -> f32 {
-        ((self.sh.x - self.col_h()) / (EXP_H - self.col_h())).clamp(0.0, 1.0)
+        let base=self.collapsed_height.max(self.col_h());
+        ((self.sh.x-base)/(EXP_H-base)).clamp(0.0,1.0)
     }
 
     fn retarget(&mut self) {
@@ -1282,6 +1276,7 @@ impl App {
 
     /// Share one 1 Hz timer across the UI and the network card.
     pub fn sync_timers(&mut self) {
+        self.refresh_notices();
         let source = (!self.hidden && self.expanded && self.page == Page::Media)
             .then_some(self.mstate.source_app_id.as_str());
         if self.player_volume.watch(source) {
@@ -1338,6 +1333,7 @@ impl App {
     // -------------------------------------------------------------- render --
 
     pub fn render(&mut self) {
+        self.refresh_notices();
         if self.hidden || self.capturing() {
             self.ime.clear(self.hwnd);
             return;
@@ -1390,9 +1386,7 @@ impl App {
         if self.bpeek.is_some_and(|t| t.elapsed().as_secs_f32() >= PEEK_SECS) {
             self.bpeek = None; // the peek is over
         }
-        if self.alert_until.is_some() && !self.alerting() {
-            self.alert_until = None; // alert expired: shrink back
-        }
+        self.refresh_notices();
         if self.eq_active() || self.alerting() {
             self.eq_phase += dt * 9.0;
         }
@@ -1442,11 +1436,13 @@ impl App {
 
     pub fn on_timer(&mut self, id: usize) {
         match id {
+            notices::TIMER => self.notice_tick(),
             capture::T_CAPTURE=>self.poll_capture(),
             capture::T_CLIP_RETRY => self.retry_clipboard(),
             capture::T_DRAG_CLEANUP => self.clean_drag_images(false),
             usage::T_USAGE=>self.update_usage(),
-            agenda::CLOCK | agenda::SOUND => self.clock_tick(id),
+            agenda::CLOCK => self.clock_tick(),
+            alarms::TICK | alarms::SOUND => self.alarm_tick(id),
             T_ANIM => self.on_anim_tick(),
             T_EDGE => {
                 self.kill_timer(T_EDGE);
@@ -1627,12 +1623,9 @@ impl App {
         if !on {self.clock.editing=None;}
         self.expanded = on;
         self.cancel_panel_tip();
-        if on {
-            if !self.page.visible(self.cfg.hidden_tabs) {
-                self.page = self.first_visible_page();
-                self.prev_page = self.page;
-            }
-            self.alert_until = None;
+        if on && !self.page.visible(self.cfg.hidden_tabs) {
+            self.page = self.first_visible_page();
+            self.prev_page = self.page;
         }
         self.cancel_auto_close();
         self.kill_timer(T_HOVER);
@@ -1830,31 +1823,16 @@ impl App {
         self.sync_eyes();
     }
 
-    /// Pulse a short message on the collapsed pill (skipped while the panel is open or a timer runs).
+    /// Submit a typed notice; priority and suspension are handled centrally.
     fn pill_alert(&mut self, msg: &'static str, secs: u64) {
-        if !self.expanded && !self.timer_running() {
-            self.alert_msg = msg;
-            self.alert_act = None;
-            self.alert_swatch = None;
-            self.alert_label.clear();
-            self.alert_start = None;
-            self.alert_until = Some(Instant::now() + std::time::Duration::from_secs(secs));
-            self.retarget();
-            self.render();
-        }
+        self.push_notice(self.message_notice(msg,secs));
     }
 
     /// Show or hide the call pill when the microphone starts or stops being used.
     pub fn update_call(&mut self) {
-        let on = self.cfg.smart && sys::mic_in_use();
-        if on != self.call_since.is_some() {
-            self.call_since = on.then(Instant::now);
-            self.mic_muted = on && sys::mic_muted();
-            if !self.expanded && !self.timer_running() {
-                self.retarget();
-                self.render();
-            }
-        }
+        let in_use = (self.cfg.smart || self.cfg.notices.microphone) && sys::mic_in_use();
+        self.mic_muted = sys::mic_muted();
+        self.apply_microphone_usage(in_use, Instant::now());
     }
 
     /// Re-read the calendar link about hourly and announce a meeting that starts within 5 minutes.
@@ -1875,13 +1853,13 @@ impl App {
         self.cal_seen = Some((e.start, stage));
         let short: String = if e.title.chars().count() > 24 { e.title.chars().take(23).chain(std::iter::once('\u{2026}')).collect() } else { e.title.clone() };
         self.buddy_say(&format!("{}{}", e.title, if mins > 0 { format!("将在 {mins} 分钟后开始") } else { "即将开始".to_string() }), 7000);
-        // stays up until the meeting has started (or you click it)
-        self.pill_alert("Meeting", (e.start - now + 60).clamp(30, 900) as u64);
-        if self.alert_msg == "Meeting" {
-            self.alert_label = short;
-            self.alert_start = Some(e.start);
-            self.alert_act = e.link.map(AlertAct::Open);
-        }
+        // A held reminder expires shortly after the meeting starts.
+        let mut notice=crate::notice::Notice::new(crate::notice::Key::Meeting(e.start),short,'\u{E787}',crate::notice::Priority::Reminder,Instant::now());
+        notice.detail="会议提醒".into();
+        notice.meeting=Some(e.start);
+        notice.expires=Instant::now()+std::time::Duration::from_secs((e.start-now+60).clamp(1,900)as u64);
+        notice.action=e.link.map(AlertAct::Open);
+        self.push_notice(notice);
         self.chime();
     }
 
@@ -1914,6 +1892,9 @@ impl App {
         if let Some(b) = sys::battery_info() {
             if b.plugged || b.charging || b.percent > 20 {
                 self.batt_warned = false;
+                self.notices.cancel(&crate::notice::Key::Battery);
+                self.refresh_notices();
+                self.retarget();
             } else if b.percent <= 15 && !self.batt_warned {
                 self.batt_warned = true;
                 self.buddy_say("电量低，请连接充电器", 6000);
@@ -1936,12 +1917,7 @@ impl App {
 
     fn eye_reminder(&mut self) {
         self.buddy_say("远眺 20 秒，让眼睛休息一下", 7000);
-        if !self.expanded && !self.timer_running() {
-            self.alert_msg = "Look away";
-            self.alert_until = Some(Instant::now() + std::time::Duration::from_secs(20));
-            self.retarget();
-            self.render();
-        }
+        self.pill_alert("Look away",5);
     }
 
     pub fn set_water_min(&mut self, mins: u16) {
@@ -1952,12 +1928,7 @@ impl App {
 
     fn water_reminder(&mut self) {
         self.buddy_say("该喝点水了！", 6000);
-        if !self.expanded && !self.timer_running() {
-            self.alert_msg = "Drink water";
-            self.alert_until = Some(Instant::now() + std::time::Duration::from_secs(10));
-            self.retarget();
-            self.render();
-        }
+        self.pill_alert("Drink water",4);
     }
 
     pub fn toggle_stats(&mut self) {
@@ -2201,6 +2172,7 @@ impl App {
                 if *pinned { "取消固定" } else { "固定到顶部" }
             }),
             Some(Act::ShelfDel(_)) => Some("从暂存区移除"),
+            Some(Act::TodoFocus(_)) => Some("为这条待办开始 25 分钟专注，完成后仍需手动勾选"),
             Some(Act::PicturePreview(_))=>Some("点击缩略图预览 · 滚轮缩放 · 右键关闭"),
             Some(Act::Capture(false))=>Some("单击窗口或拖动框选 · Esc 取消"),
             Some(Act::Capture(true))=>Some("截取当前屏幕并复制到剪贴板"),
@@ -2244,9 +2216,9 @@ impl App {
         if self.launcher_open() {
             self.close_launcher();
         }
-        if self.clock.alarm.is_some(){self.stop_alarm();return;}
+        if self.alarm.can_dismiss(){self.dismiss_alarm();return;}
         // WM_INPUT may have stopped the alarm just before the same click reaches the panel.
-        if self.clock.dismiss_click.take().is_some_and(|at| at.elapsed().as_millis()<100) {return;}
+        if self.alarm.dismiss_click.take().is_some_and(|at| at.elapsed().as_millis()<100) {return;}
         self.cancel_panel_tip();
         self.cancel_auto_close();
         self.mouse_down = true;
@@ -2267,26 +2239,7 @@ impl App {
             self.render();
             return;
         }
-        if !self.expanded && self.alerting() {
-            match (self.alert_msg, self.alert_act.take()) {
-                ("Link copied" | "Meeting", Some(AlertAct::Open(u))) => {
-                    sys::open(&u, "");
-                    if let Some(s) = self.alert_start {
-                        self.cal_seen = Some((s, 2)); // joined: no second reminder
-                    }
-                    self.alert_until = None;
-                    self.retarget();
-                    return;
-                }
-                ("Path copied", Some(AlertAct::Reveal(p))) => {
-                    sys::reveal(&p, self.cfg.reveal_tc, &self.cfg.tc_path, &self.cfg.tc_args);
-                    self.alert_until = None;
-                    self.retarget();
-                    return;
-                }
-                _ => {}
-            }
-        }
+        if !self.expanded && self.alerting() && self.activate_notice() { return; }
         if !self.expanded {
             self.squish = 1.0;
             self.retarget();
@@ -3167,11 +3120,6 @@ impl App {
         if !self.expanded && Page::Today.visible(self.cfg.hidden_tabs) {
             self.page = Page::Today; // so a click on the pill lands on the timer
         }
-        if !self.expanded {
-            self.alert_msg = "Time's up";
-            // pulse the pill for 30 s (or until it is clicked)
-            self.alert_until = Some(Instant::now() + std::time::Duration::from_secs(30));
-        }
         if self.cfg.auto_break {
             // focus -> 5 minute break -> focus again, until paused or reset
             if was_break {
@@ -3184,8 +3132,13 @@ impl App {
             }
             self.timer_left_ms = self.timer_total_s as i64 * 1000;
             self.timer_start = Some(Instant::now());
-            self.alert_msg = if was_break { "Back to focus" } else { "Break time" };
         }
+        let mut notice=crate::notice::Notice::new(crate::notice::Key::Focus,
+            if self.cfg.auto_break {if was_break {"继续专注"}else{"休息时间"}}else{"时间到"},
+            '\u{E916}',crate::notice::Priority::Reminder,Instant::now());
+        notice.detail=if self.cfg.auto_break {if was_break {"休息已结束，专注继续".into()}else{"专注已完成，开始休息".into()}}else{"专注计时已结束".into()};
+        notice.action=Some(crate::notice::Action::Focus);
+        self.push_notice(notice);
         self.retarget();
         self.sync_timers();
         self.render();
@@ -4502,11 +4455,10 @@ impl App {
             self.retarget();
         }
         if let Some(h) = self.cfg.smart.then(|| clip_hint(&text)).flatten() {
-            self.pill_alert(h.msg, 4);
-            if self.alert_msg == h.msg {
-                self.alert_act = h.act;
-                self.alert_swatch = h.swatch;
-            }
+            let mut notice=self.message_notice(h.msg,4);
+            notice.action=h.act;
+            notice.swatch=h.swatch.map(|c|[c.0,c.1,c.2]);
+            self.push_notice(notice);
         }
         self.remember_clip(text);
     }
@@ -4598,6 +4550,7 @@ impl App {
         }
         self.update_call();
         self.update_foreground_visibility(fg);
+        self.refresh_notices();
     }
 
     fn update_foreground_visibility(&mut self, fgw: HWND) {
@@ -4626,7 +4579,7 @@ impl App {
             self.peek = false;
             self.kill_timer(T_PEEK);
         }
-        let fs = fs_all && !(self.peek && self.fs_peekable) && (self.clock.alarm.is_none() || self.tucked || kind==2);
+        let fs = fs_all && !(self.peek && self.fs_peekable) && (self.alarm.started.is_none() || self.tucked || kind==2);
         if fs {
             self.cancel_panel_tip();
             if self.hot == Some(Act::AutoHide) {
@@ -5157,6 +5110,65 @@ mod preview {
     }
 
     #[test]
+    #[ignore = "requires Windows drawing surfaces and isolated NOCK_TEST_APPDATA"]
+    fn timer_and_music_share_a_compact_notch_with_status_icons() {
+        use std::time::Duration;
+        assert_eq!(std::env::var_os("APPDATA"), std::env::var_os("NOCK_TEST_APPDATA"));
+        assert!(std::env::var_os("NOCK_TEST_APPDATA").is_some());
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let foreground = unsafe { GetForegroundWindow() };
+        for scale in [1., 1.5, 2.] {
+            let window = TestWindow::new();
+            let mut a = App::new(window.0, scale).unwrap();
+            a.cfg.top_bar = false;
+            a.cfg.eq_animation = false;
+            a.cfg.buddy = 0;
+            a.call_since = None;
+            a.mstate.has_session = true;
+            a.mstate.playing = true;
+            a.mstate.title = "很长的歌曲名称用于检查音乐与计时器同时显示".into();
+            a.mstate.artist = "测试歌手".into();
+            assert!(a.has_media());
+            for (name, seconds, running) in [
+                ("running", 1500, true), ("paused", 1500, false),
+                ("hour", 3723, true), ("long_paused", 359999, false),
+            ] {
+                a.clock.left = Duration::from_secs(seconds);
+                a.clock.since = running.then(Instant::now);
+                let label = a.clock.label();
+                let status_width = a.gfx.text_width(&label, &a.gfx.fonts.small).ceil() + 26.;
+                assert!(status_width + 38. + 10. + 4. + 64. <= 296. - 38.);
+                let standalone = a.gfx.text_width(&label, &a.gfx.fonts.body).ceil() + 26.;
+                assert!(standalone <= COL_TIMER_W + 18. - AUTO_HIDE_SPACE);
+                for auto_hide in [false, true] {
+                    a.cfg.auto_hide = auto_hide;
+                    let (w,h) = a.target_size();
+                    assert_eq!(w, COL_MEDIA_W, "timer must not widen the music notch");
+                    a.sw = Spring::new(w);
+                    a.sh = Spring::new(h);
+                    a.render();
+                    assert_eq!(a.t_expand(), 0.);
+                    if let Some(dir) = std::env::var_os("PREVIEW_DIR") {
+                        let (stride,_,pixels) = a.gfx.snapshot();
+                        let (pw,ph) = ((w*scale).round() as usize,(h*scale).round() as usize);
+                        let mut raw = Vec::new();
+                        raw.extend((pw as u32).to_le_bytes());
+                        raw.extend((ph as u32).to_le_bytes());
+                        for y in 0..ph {
+                            raw.extend_from_slice(&pixels[y*stride as usize*4..][..pw*4]);
+                        }
+                        std::fs::write(std::path::Path::new(&dir).join(
+                            format!("media_timer_{name}_{}_{auto_hide}.raw", (scale*100.) as u32)),raw).unwrap();
+                    }
+                }
+            }
+            a.mstate = MediaState::default();
+            assert_eq!(a.target_size().0, COL_TIMER_W + 18.);
+        }
+        assert_eq!(unsafe { GetForegroundWindow() },foreground);
+    }
+
+    #[test]
     #[ignore = "requires Windows and isolated NOCK_TEST_APPDATA"]
     fn tools_panel_interactions() {
         use std::time::Duration;
@@ -5166,6 +5178,7 @@ mod preview {
         let window = TestWindow::new();
         let mut a = App::new(window.0, 1.0).unwrap();
         a.cfg.countdown_sound = false;
+        a.cfg.countdown_hold_secs = 30;
         a.cfg.auto_close = false; // synthetic clicks do not move the system cursor
         a.cfg.buddy = 0;
         a.expanded = true;
@@ -5223,14 +5236,49 @@ mod preview {
         assert_eq!(a.clock.left, Duration::from_secs(1));
         a.clock.since = Some(Instant::now()-Duration::from_secs(2));
         a.on_timer(agenda::CLOCK);
-        assert!(a.clock.alarm.is_some() && a.clock.registered);
+        assert!(a.alarm.started.is_some() && a.alarm.registered);
+        assert_eq!(a.alarm.min_seconds(), 30);
+        a.cfg.countdown_hold_secs = 5;
+        assert_eq!(a.alarm.min_seconds(), 30);
         render(&mut a, Page::Todo, "alarm");
         assert!(a.rect_of(Act::Agenda(Agenda::Start(60))).is_none());
+        assert!(a.rect_of(Act::Agenda(Agenda::Stop)).is_none());
+        a.agenda(Agenda::Stop);
+        assert!(a.alarm.started.is_some());
+        click(&mut a, Act::Tab(Page::Media));
+        assert_eq!(a.page, Page::Media);
+        assert!(a.alarm.started.is_some());
+        click(&mut a, Act::Tab(Page::Todo));
+        a.expanded = false;
+        let (w,h)=a.target_size();
+        a.sw=Spring::new(w);
+        a.sh=Spring::new(h);
+        a.render();
+        assert_eq!(a.t_expand(),0.);
+        assert_eq!(h,64.);
+        if let Some(dir)=std::env::var_os("PREVIEW_DIR") {
+            let (stride,_,pixels)=a.gfx.snapshot();
+            let mut out=Vec::new();
+            out.extend((w as u32).to_le_bytes());
+            out.extend((h as u32).to_le_bytes());
+            for y in 0..h as usize {let at=y*stride as usize*4;out.extend_from_slice(&pixels[at..at+w as usize*4]);}
+            std::fs::write(std::path::Path::new(&dir).join("alarm_notch.raw"),out).unwrap();
+        }
+        a.expanded = true;
+        a.alarm.started = Some(Instant::now()-Duration::from_secs(31));
+        render(&mut a, Page::Todo, "alarm_ready");
         click(&mut a, Act::Agenda(Agenda::Stop));
-        assert!(!a.clock.active() && !a.clock.registered);
-        a.clock.alarm = Some(Instant::now()-Duration::from_secs(61));
+        assert!(!a.clock.active() && !a.alarm.registered);
+        a.agenda(Agenda::Start(1));
+        a.clock.since = Some(Instant::now()-Duration::from_secs(2));
         a.on_timer(agenda::CLOCK);
-        assert!(a.clock.alarm.is_none());
+        assert_eq!(a.alarm.min_seconds(), 5);
+        a.alarm.started = Some(Instant::now()-Duration::from_secs(6));
+        a.agenda(Agenda::Stop);
+        assert!(a.alarm.started.is_none());
+        a.alarm.started = Some(Instant::now()-Duration::from_secs(61));
+        a.on_timer(alarms::TICK);
+        assert!(a.alarm.started.is_none());
         a.usage.rows = vec![("文件资源管理器".into(), 3780, 30), ("Edge".into(), 1820, 423)];
         a.usage.total = 5600;
         render(&mut a, Page::Usage, "usage");

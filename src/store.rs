@@ -36,6 +36,11 @@ pub fn apps_path() -> PathBuf {
 
 // ------------------------------------------------------------------ config
 
+#[cfg(windows)]
+pub fn countdown_hold_secs(value: u16) -> u16 {
+    match value { 5 | 10 | 15 | 30 | 60 => value, _ => 15 }
+}
+
 pub struct Config {
     /// Open when the pointer rests on the pill (otherwise click to open).
     pub hover_expand: bool,
@@ -68,7 +73,11 @@ pub struct Config {
     /// A short chime with the important hints (meeting, low battery, break).
     pub smart_sound: bool,
     #[cfg(windows)]
+    pub notices: crate::notice::Settings,
+    #[cfg(windows)]
     pub countdown_sound: bool,
+    #[cfg(windows)]
+    pub countdown_hold_secs: u16,
     #[cfg(windows)]
     pub clip_limit: usize,
     #[cfg(windows)]
@@ -315,7 +324,11 @@ pub fn load_config() -> Config {
         smart: true,
         smart_sound: false,
         #[cfg(windows)]
+        notices: crate::notice::Settings::default(),
+        #[cfg(windows)]
         countdown_sound: true,
+        #[cfg(windows)]
+        countdown_hold_secs: 15,
         #[cfg(windows)]
         clip_limit: 20,
         #[cfg(windows)]
@@ -340,6 +353,16 @@ pub fn load_config() -> Config {
         if let Some((k, v)) = line.split_once('=') {
             let on = matches!(v.trim(), "1" | "true" | "yes" | "on");
             match k.trim() {
+                #[cfg(windows)]
+                "notice_volume" => cfg.notices.volume=on,
+                #[cfg(windows)]
+                "notice_brightness" => cfg.notices.brightness=on,
+                #[cfg(windows)]
+                "notice_microphone" => cfg.notices.microphone=on,
+                #[cfg(windows)]
+                "notice_caps_lock" => cfg.notices.caps_lock=on,
+                #[cfg(windows)]
+                "notice_duration_ms" => cfg.notices.duration_ms=v.trim().parse::<u16>().unwrap_or(1800).clamp(800,5000),
                 "hover_expand" => cfg.hover_expand = on,
                 "eq_animation" => cfg.eq_animation = on,
                 "clock_24h" => cfg.clock_24h = on,
@@ -430,6 +453,8 @@ pub fn load_config() -> Config {
                 "smart" => cfg.smart = on,
                 #[cfg(windows)]
                 "countdown_sound" => cfg.countdown_sound=on,
+                #[cfg(windows)]
+                "countdown_hold_secs" => cfg.countdown_hold_secs = countdown_hold_secs(v.trim().parse().unwrap_or(15)),
                 #[cfg(windows)]
                 "keep_history" => cfg.keep_history = on,
                 #[cfg(windows)]
@@ -535,7 +560,9 @@ pub fn save_config(c: &Config) {
     let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\npreview_fullscreen={}\nsearch_preview={}\nsearch_fullscreen={}\nreveal_tc={}\ntc_path={}\ntc_args={}\ntc_open_args={}\n",
         b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen), b(c.search_preview), b(c.search_fullscreen), b(c.reveal_tc), c.tc_path, c.tc_args, c.tc_open_args);
     #[cfg(windows)]
-    let text = text + &format!("countdown_sound={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
+    let text = text + &format!("countdown_sound={}\ncountdown_hold_secs={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),countdown_hold_secs(c.countdown_hold_secs),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
+    #[cfg(windows)]
+    let text=text+&format!("notice_volume={}\nnotice_brightness={}\nnotice_microphone={}\nnotice_caps_lock={}\nnotice_duration_ms={}\n",b(c.notices.volume),b(c.notices.brightness),b(c.notices.microphone),b(c.notices.caps_lock),c.notices.duration_ms);
     files::save(&data_dir().join("config.ini"), text);
 }
 

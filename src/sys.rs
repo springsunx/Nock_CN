@@ -592,15 +592,16 @@ pub fn mic_in_use() -> bool {
     mic_session_active() || mic_in_use_registry()
 }
 
-/// True when some other process has an active capture stream on a default microphone.
+/// True when some other process has an active capture stream on any microphone.
 /// Unlike the registry log this is live, so it also sees apps like Sound Recorder.
 fn mic_session_active() -> bool {
     use windows::Win32::Media::Audio::{AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2};
     let pid = std::process::id();
     unsafe {
         let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return false };
-        for role in [eConsole, eCommunications] {
-            let Ok(dev) = en.GetDefaultAudioEndpoint(eCapture, role) else { continue };
+        let Ok(devices) = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return false };
+        for index in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(dev) = devices.Item(index) else { continue };
             let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
             let Ok(list) = mgr.GetSessionEnumerator() else { continue };
             for i in 0..list.GetCount().unwrap_or(0) {
@@ -799,17 +800,17 @@ pub fn battery_info() -> Option<BatteryInfo> {
     }
 }
 
-/// Seconds since the last keyboard or mouse input.
-pub fn idle_secs() -> u32 {
-    use windows::Win32::System::SystemInformation::GetTickCount;
+/// Last input's wrapping millisecond tick, for comparing actual event times.
+pub fn last_input_tick() -> Option<u32> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     unsafe {
         let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        if !GetLastInputInfo(&mut li).as_bool() {
-            return 0;
-        }
-        GetTickCount().wrapping_sub(li.dwTime) / 1000
+        GetLastInputInfo(&mut li).as_bool().then_some(li.dwTime)
     }
+}
+/// Seconds since the last keyboard or mouse input.
+pub fn idle_secs() -> u32 {
+    last_input_tick().map_or(0, |tick| unsafe { windows::Win32::System::SystemInformation::GetTickCount() }.wrapping_sub(tick) / 1000)
 }
 
 /// (percent, charging) or None on machines without a battery.
@@ -2270,7 +2271,6 @@ mod tc_tests {
     }
 
     #[test]
-    #[test]
     fn tc_switches_are_controlled_only_by_the_user_template() {
         for file in [r"C:\样例 files\bundle.zip", r"C:\样例 files\报告.pptx", r"C:\样例 files\文档.docx"] {
             assert_eq!(tc_reveal_args(file, ""), quote_arg(file));
@@ -2287,6 +2287,7 @@ mod tc_tests {
         }
     }
 
+    #[test]
     fn resolve_tc_prefers_existing_configured_path() {
         let file = std::env::temp_dir().join(format!("nock-tc-path-{}.exe", std::process::id()));
         std::fs::write(&file, b"").unwrap();

@@ -43,6 +43,9 @@ fn hi(lp: LPARAM) -> i32 {
 }
 
 fn main() -> Result<()> {
+    if let Some(result) = alarm_visual::cursor_guard_entry() {
+        return result;
+    }
     // Ignore launches from a browser host registration left by an older version.
     if std::env::args_os().nth(1).is_some_and(|arg| {
         arg == "--chrome-volume-host" || arg.to_string_lossy().starts_with("chrome-extension://")
@@ -191,6 +194,7 @@ fn main() -> Result<()> {
         if let Some(a) = app() {
             a.sync_preview_hook();
             a.start_usage();
+            a.sync_notice_sources();
             a.cfg.shortcuts.register(hwnd);
         }
         let _ = SetWinEventHook(
@@ -336,7 +340,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     match msg {
-        WM_INPUT => { a.alarm_input(lp); return DefWindowProcW(hwnd,msg,wp,lp); }
+        WM_INPUT => { a.alarm_input(lp); a.on_notice_input(lp); return DefWindowProcW(hwnd,msg,wp,lp); }
+        WM_POWERBROADCAST => {
+            a.on_notice_power(wp,lp);
+            if wp.0==PBT_APMRESUMEAUTOMATIC as usize {a.resume_notice_sources();}
+            return DefWindowProcW(hwnd,msg,wp,lp);
+        }
         WM_TIMER => a.on_timer(wp.0),
         WM_MOUSEMOVE => a.on_mouse_move(lo(lp), hi(lp)),
         WM_MOUSELEAVE => a.on_mouse_leave(),
@@ -375,12 +384,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if !options::capture_registered(a, command) { command.run(a); }
             }
         }
-        WM_DPICHANGED => a.on_display_change((wp.0 & 0xffff) as f32 / 96.0),
+        WM_DPICHANGED => {
+            a.alarm_display_changed();
+            a.on_display_change((wp.0 & 0xffff) as f32 / 96.0);
+        }
         WM_DISPLAYCHANGE => {
+            a.alarm_display_changed();
             a.on_display_change(sys::scale_of(sys::pick_monitor(a.cfg.monitor)));
             options::display_changed(a);
         }
         WM_DESTROY => {
+            a.clear_alarm_effects();
             a.usage.finish();
             a.cfg.shortcuts.unregister(hwnd);
             sys::reserve_top(hwnd, &RECT::default(), 0);
@@ -393,6 +407,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == app::WM_FRAME => a.on_frame(),
         m if m == media::WM_MEDIA => a.on_media(),
         m if m == player_volume::WM_PLAYER_VOLUME => a.on_player_volume(),
+        m if m == notice::sources::WM_NOTICE => a.on_system_notice(),
         m if m == app::WM_SHELF_FOLDER => a.on_shelf_folder_ready(),
         m if m == app::WM_DISK_SPACE => a.on_disk_space_ready(),
         m if m == desktop_layout::WM_FINISHED => a.on_desktop_layout(),

@@ -1134,19 +1134,12 @@ impl App {
         self.kill_timer(T_CAPTURE);
         self.modal_open = false;
         self.peek = false;
-        if let Some(msg) = notice {
-            self.alert_msg = msg;
-            self.alert_act = None;
-            self.alert_swatch = None;
-            self.alert_label.clear();
-            self.alert_until = Some(Instant::now() + std::time::Duration::from_secs(2));
-            self.alert_start = None;
-            if self.cfg.auto_hide || self.fs_peekable || self.smart_hit {
-                self.peek = true;
-                self.set_timer(T_PEEK, 2100);
-            }
+        if notice.is_some() && (self.cfg.auto_hide || self.fs_peekable || self.smart_hit) {
+            self.peek = true;
+            self.set_timer(T_PEEK, 2100);
         }
         self.on_foreground();
+        if let Some(msg)=notice {self.pill_alert(msg,2);}
         let (w, h) = self.target_size();
         self.sw = Spring::new(w);
         self.sh = Spring::new(h);

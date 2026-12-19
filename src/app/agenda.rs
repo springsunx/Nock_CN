@@ -1,33 +1,6 @@
 use super::*;
 use crate::extras::Schedule;
 use std::time::Duration;
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-use windows::Win32::UI::Input::*;
-
-// The asynchronous audio buffer must stay alive until playback ends.
-fn chime() -> &'static [u8] {
-    static SOUND_DATA: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    SOUND_DATA.get_or_init(|| {
-        let rate = 16000u32;
-        let count = rate / 2;
-        let mut buf = Vec::with_capacity(44 + count as usize * 2);
-        buf.extend(b"RIFF");
-        buf.extend((36 + count * 2).to_le_bytes());
-        buf.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-        buf.extend(rate.to_le_bytes());
-        buf.extend((rate * 2).to_le_bytes());
-        buf.extend(b"\x02\0\x10\0data");
-        buf.extend((count * 2).to_le_bytes());
-        for i in 0..count {
-            let t = i as f32 / rate as f32;
-            let (t, hz) = if t < 0.23 { (t, 740.) } else { (t - 0.23, 988.) };
-            let envelope = (t * 100.).min(1.) * (1. - t / 0.22).max(0.).powi(2);
-            let value = (t * std::f32::consts::TAU * hz).sin() * envelope * 8000.;
-            buf.extend((value as i16).to_le_bytes());
-        }
-        buf
-    })
-}
 
 #[derive(Default)]
 pub struct Draft {
@@ -61,7 +34,6 @@ pub const QUICK_DAYS: [u8; 7] = [1, 2, 3, 4, 5, 6, 7];
 /// Fixed clock times offered beside the quick dates (minutes since midnight).
 pub const FIXED_TIMES: [u16; 5] = [9 * 60, 10 * 60, 12 * 60, 18 * 60, 21 * 60];
 const DEFAULT_TIME_MIN: u16 = 10 * 60;
-
 fn local_day(t: i64) -> i64 {
     t.div_euclid(86400)
 }
@@ -88,11 +60,7 @@ pub struct Countdown {
     pub since: Option<Instant>,
     pub editing: Option<usize>,
     pub fields: [u32; 3],
-    pub alarm: Option<Instant>,
-    pub(super) dismiss_click: Option<Instant>,
     pub(super) fresh: bool,
-    pub(super) registered: bool,
-    pub(super) idle_at: u32,
 }
 impl Countdown {
     pub fn active(&self) -> bool {
@@ -134,83 +102,9 @@ impl Countdown {
         }
     }
 }
-fn listen(hwnd: HWND, on: bool) -> bool {
-    let devices = [2, 6].map(|usage| RAWINPUTDEVICE {
-        usUsagePage: 1,
-        usUsage: usage,
-        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
-        hwndTarget: if on { hwnd } else { HWND::default() },
-    });
-    unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok() }
-}
-fn input_action(raw: &RAWINPUT) -> bool {
-    unsafe {
-        match raw.header.dwType {
-            1 => raw.data.keyboard.Flags & 1 == 0,
-            0 => raw.data.mouse.Anonymous.Anonymous.usButtonFlags & 0x0d55 != 0,
-            _ => false,
-        }
-    }
-}
 pub(super) const CLOCK: usize = 30;
-pub(super) const SOUND: usize = 31;
 impl App {
-    pub(crate) fn alarm_input(&mut self, lp: LPARAM) {
-        if self.clock.alarm.is_none() {
-            return;
-        }
-        let mut raw = RAWINPUT::default();
-        let mut n = size_of::<RAWINPUT>() as u32;
-        let read = unsafe {
-            GetRawInputData(
-                HRAWINPUT(lp.0 as _),
-                RID_INPUT,
-                Some((&mut raw as *mut RAWINPUT).cast()),
-                &mut n,
-                size_of::<RAWINPUTHEADER>() as u32,
-            )
-        };
-        if read != u32::MAX && input_action(&raw) {
-            if raw.header.dwType == 0 && unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags & 1 != 0 } {
-                self.clock.dismiss_click = Some(Instant::now());
-            }
-            self.stop_alarm()
-        }
-    }
-    pub(crate) fn stop_alarm(&mut self) {
-        if self.clock.alarm.take().is_none() {
-            return;
-        }
-        self.kill_timer(CLOCK);
-        self.kill_timer(SOUND);
-        if self.cfg.countdown_sound {
-            unsafe {
-                let _ = PlaySoundW(windows::core::PCWSTR::null(), None, SND_ASYNC);
-            }
-        }
-        if self.clock.registered {
-            listen(self.hwnd, false);
-            self.clock.registered = false;
-        }
-        self.retarget();
-        self.sync_timers();
-        self.on_foreground();
-        self.render();
-    }
-    pub(super) fn clock_tick(&mut self, id: usize) {
-        if let Some(at) = self.clock.alarm {
-            if at.elapsed() >= Duration::from_secs(60)
-                || (!self.clock.registered && sys::idle_secs() < self.clock.idle_at)
-            {
-                self.stop_alarm();
-            } else if id == SOUND {
-                self.ring_once()
-            }
-            return;
-        }
-        if id == SOUND {
-            return;
-        }
+    pub(super) fn clock_tick(&mut self) {
         if self.clock.since.is_none() {
             self.kill_timer(CLOCK);
             return;
@@ -219,40 +113,20 @@ impl App {
         if duration.is_zero() {
             self.clock.left = Duration::ZERO;
             self.clock.since = None;
-            self.clock.alarm = Some(Instant::now());
-            self.clock.idle_at = sys::idle_secs();
-            self.clock.registered = listen(self.hwnd, true);
-            self.set_timer(CLOCK, 250);
-            self.set_timer(SOUND, 2000);
-            self.ring_once();
-            self.retarget();
-            self.sync_timers();
-            self.on_foreground();
+            self.kill_timer(CLOCK);
+            self.enqueue_alarm(super::alarms::Event::Timer);
         } else {
-            self.set_timer(
-                CLOCK,
-                ((duration.as_millis().saturating_sub(1) % 1000) + 1).max(15) as u32,
-            );
+            self.set_timer(CLOCK, ((duration.as_millis().saturating_sub(1) % 1000) + 1).max(15) as u32);
         }
-        if !self.expanded || self.page == Page::Todo || self.clock.alarm.is_some() {
-            self.render()
-        }
-    }
-    fn ring_once(&self) {
-        if self.cfg.countdown_sound {
-            unsafe {
-                let data = windows::core::PCWSTR(chime().as_ptr().cast());
-                if !PlaySoundW(data, None, SND_ASYNC | SND_MEMORY | SND_NODEFAULT).as_bool() {
-                    let _ = MessageBeep(MB_ICONASTERISK);
-                }
-            }
+        if !self.expanded || self.page == Page::Todo {
+            self.render();
         }
     }
     fn clock_start(&mut self, s: u32) {
         if s == 0 {
             return;
         }
-        self.stop_alarm();
+        self.cancel_timer_alarm();
         self.clock.editing = None;
         self.clock.left = Duration::from_secs(s as u64);
         self.clock.since = Some(Instant::now());
@@ -322,7 +196,7 @@ impl App {
                 if self.clock.since.is_some() {
                     let left = self.clock.remaining();
                     if left.is_zero() {
-                        self.clock_tick(CLOCK);
+                        self.clock_tick();
                         return;
                     }
                     self.clock.left = left;
@@ -330,7 +204,7 @@ impl App {
                     self.kill_timer(CLOCK);
                 } else if self.clock.active() {
                     self.clock.since = Some(Instant::now());
-                    self.clock_tick(CLOCK)
+                    self.clock_tick()
                 }
             }
             Reset => {
@@ -340,7 +214,7 @@ impl App {
                 self.retarget();
                 self.sync_timers();
             }
-            Stop => self.stop_alarm(),
+            Stop => self.dismiss_alarm(),
         }
         self.render();
     }
@@ -417,7 +291,6 @@ mod tests {
     use super::*;
     #[test]
     fn countdown_fields_and_input() {
-        assert_eq!(chime().len(), 16044);
         let mut c = Countdown {
             editing: Some(0),
             fresh: true,
@@ -429,12 +302,8 @@ mod tests {
         assert_eq!(c.seconds(), 3723);
         c.left = Duration::from_millis(3722010);
         assert_eq!(c.label(), "01:02:03");
-        let mut raw = RAWINPUT::default();
-        assert!(!input_action(&raw));
-        raw.data.mouse.Anonymous.Anonymous.usButtonFlags = 0x400;
-        assert!(input_action(&raw));
-        raw.header.dwType = 1;
-        assert!(input_action(&raw));
+        c.since = Some(Instant::now());
+        assert_eq!(c.label(), "01:02:03");
     }
 
     #[test]

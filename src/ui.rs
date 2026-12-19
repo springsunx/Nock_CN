@@ -13,6 +13,7 @@ const T2: Color = Color::white(0.62);
 const T3: Color = Color::white(0.38);
 const SURF: Color = Color::white(0.09);
 const HOVER: Color = Color::white(0.17);
+const TIMER_GLYPH: char = '\u{E916}';
 
 /// How far the page area sits below the top of the open panel (the tab row is above it).
 pub const CONTENT_Y: f32 = 40.0;
@@ -69,13 +70,9 @@ pub fn draw(a: &App, w: f32, h: f32, hits: &mut Vec<Hit>) {
     if a.alerting() && t < 0.05 {
         let pulse = 0.5 + 0.5 * (a.eq_phase * 0.9).sin();
         // important hints get their own strong colour so they read from the corner of the eye
-        let (tint, base) = match a.alert_msg {
-            "Meeting" => (Color(0.20, 0.45, 1.0, 1.0), 0.55),
-            "Battery low" => (Color(1.0, 0.50, 0.10, 1.0), 0.55),
-            "Take a break" => (Color(0.12, 0.72, 0.62, 1.0), 0.50),
-            _ => (a.accent, 0.25),
-        };
-        g.fill_rrect(Rect::new(0.0, -rad, w, h + rad), rad, tint.fade(base + (0.95 - base) * 0.5 * pulse));
+        let important=a.notice().is_some_and(|s|s.notice.priority>=crate::notice::Priority::Important);
+        let (tint,base)=if important {(Color(0.20,0.45,0.85,1.0),0.18)}else{(a.accent,0.04)};
+        g.fill_rrect(Rect::new(0.0, -rad, w, h + rad), rad, tint.fade(base + if important {0.12*pulse}else{0.0}));
     }
     let c_alpha = (1.0 - t * 3.2).clamp(0.0, 1.0);
     let e_alpha = ((t - 0.45) / 0.55).clamp(0.0, 1.0);
@@ -143,80 +140,66 @@ fn draw_auto_hide(a: &App, x: f32, ca: f32, hits: &mut Vec<Hit>) {
     g.fill_circle(track.x + offset, y, 4.0, Color::white(ca));
 }
 
+fn draw_notice(a:&App,w:f32,ca:f32,showing:&crate::notice::Showing) {
+    let g=&a.gfx; let f=&g.fonts; let n=&showing.notice;
+    let now=std::time::Instant::now();
+    let alpha=ca*(now.saturating_duration_since(showing.since).as_secs_f32()/0.12)
+        .min(showing.until.saturating_duration_since(now).as_secs_f32()/0.12).clamp(0.,1.);
+    let color=if n.muted {T2}else{a.accent};
+    let h=if n.tall(){a.sh.x.min(64.).max(a.col_h())}else{a.col_h()};
+    if let Some(c)=n.swatch {g.fill_circle(24.,h/2.,6.,Color(c[0],c[1],c[2],alpha));}
+    else {g.icon(n.glyph,Rect::new(14.,0.,20.,if n.tall(){36.}else{h}),&f.icon14,color.fade(alpha));}
+    if let Some(level)=n.level {
+        g.text(&n.title,Rect::new(44.,0.,66.,h),&f.small,T1.fade(alpha),Align::Left);
+        let label=if n.muted {"静音".into()}else{format!("{level}%")};
+        g.text(&label,Rect::new(w-52.,0.,44.,h),&f.small,T1.fade(alpha),Align::Right);
+        let bar=Rect::new(110.,h/2.-2.5,(w-174.).max(10.),5.);
+        g.fill_rrect(bar,2.5,Color::white(0.16*alpha));
+        g.fill_rrect(Rect::new(bar.x,bar.y,bar.w*level as f32/100.,bar.h),2.5,color.fade(alpha));
+    }else{
+        g.text(&n.title,Rect::new(44.,0.,(w-56.).max(1.),if n.tall(){35.}else{h}),&f.body,T1.fade(alpha),Align::Left);
+        if n.tall(){
+            let detail=if let Some(start)=n.meeting {
+                let mins=(start-crate::cal::now().0+59).div_euclid(60);
+                if mins>0 {format!("会议将在 {mins} 分钟后开始")}else{"会议即将开始".into()}
+            }else{n.detail.clone()};
+            g.text(&detail,Rect::new(44.,32.,(w-56.).max(1.),25.),&f.small,T2.fade(alpha),Align::Left);
+        }
+    }
+}
+
+fn draw_timer_status(a: &App, slot: Rect, ca: f32, media: bool) -> f32 {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let font = if media { &f.small } else { &f.body };
+    let label = a.clock.label();
+    let width = (g.text_width(&label, font).ceil() + 26.).min(slot.w);
+    let x = if media { slot.x + slot.w - width } else { slot.cx() - width / 2. };
+    let glyph = if a.clock.since.is_some() { TIMER_GLYPH } else { '\u{E769}' };
+    g.icon(glyph, Rect::new(x, slot.y, 18., slot.h), &f.icon14, a.accent.fade(ca));
+    g.text(&label, Rect::new(x+24., slot.y, (width-24.).max(1.), slot.h), font, a.accent.fade(ca), Align::Left);
+    width
+}
+
 fn draw_collapsed(a: &App, w: f32, ca: f32) {
     let g = &a.gfx;
     let f = &g.fonts;
     let m = &a.mstate;
     let ch = a.col_h();
     let timer = a.timer_running();
-    if a.clock.alarm.is_some() || (a.clock.active() && !a.has_media() && !a.alerting()) {
-        let label=if a.clock.alarm.is_some() {"时间到　·　停止".into()} else {
-            format!("{}  {}", if a.clock.since.is_some(){"剩余"}else{"已暂停"},a.clock.label())
-        };
-        g.text(&label,Rect::new(0.,0.,w,ch),&f.body,a.accent.fade(ca),Align::Center);
+    if a.alarm.started.is_some() {
+        let locked=a.alarm.lock_seconds();
+        g.icon(a.alarm.glyph(),Rect::new(15.,6.,25.,47.),&f.icon22,Color(0.35,0.68,1.,ca));
+        g.text(&a.alarm.headline(),Rect::new(49.,5.,w-59.,27.),&f.body,T1.fade(ca),Align::Left);
+        let detail=if locked>0 {format!("{locked} 秒后可停止")}else{"任意操作可停止".into()};
+        g.text(&detail,Rect::new(49.,32.,w-59.,24.),&f.small,T2.fade(ca),Align::Left);
         return;
     }
-    if a.alerting() && (a.alert_msg.contains("剪贴板") || a.alert_msg=="截图失败") {
-        let x=(w-g.text_width(a.alert_msg,&f.body)-26.)*0.5;
-        g.icon('\u{E722}',Rect::new(x,0.,20.,ch),&f.icon14,a.accent.fade(ca));
-        g.text(a.alert_msg,Rect::new(x+26.,0.,w-x-26.,ch),&f.body,T1.fade(ca),Align::Left);
+    if a.clock.active() && !a.has_media() && !a.alerting() {
+        draw_timer_status(a,Rect::new(0.,0.,w,ch),ca,false);
         return;
     }
-    if a.alerting() {
-        let white = Color(1.0, 1.0, 1.0, ca);
-        let amber = Color(1.0, 0.72, 0.2, ca);
-        let mut label = match (a.alert_msg, a.alert_start) {
-            ("Meeting", Some(start)) if !a.alert_label.is_empty() => {
-                let mins = (start - crate::cal::now().0 + 59).div_euclid(60);
-                format!("{} · {}", a.alert_label, if mins > 0 { format!("{mins}分钟后") } else { "即将开始".to_string() })
-            }
-            (kind, _) => match kind {
-                "Meeting" => "会议提醒",
-                "Battery low" => "电量低",
-                "Take a break" => "休息一下",
-                "Look away" => "远眺护眼",
-                "Drink water" => "喝水时间",
-                "Link copied" => "已复制链接",
-                "Path copied" => "已复制路径",
-                "Colour copied" => "已复制颜色",
-                "Code copied" => "已复制验证码",
-                "Time's up" => "时间到",
-                "Back to focus" => "继续专注",
-                "Break time" => "休息时间",
-                _ => kind,
-            }.to_string(),
-        };
-        let mut col = white;
-        if let Some(sw) = a.alert_swatch {
-            let (cx, cy) = (w / 2.0 - 52.0, ch / 2.0);
-            g.fill_circle(cx, cy, 7.0, Color::white(0.35 * ca));
-            g.fill_circle(cx, cy, 6.0, Color(sw.0, sw.1, sw.2, ca));
-        } else if a.alert_msg == "Battery low" {
-            col = amber;
-            if let Some(s) = sys::battery_info().filter(|b| !b.plugged).and_then(|b| b.secs_left) {
-                label = format!("电量低 {}", if s >= 3600 { format!("{}小时{:02}分", s / 3600, s % 3600 / 60) } else { format!("{}分钟", s / 60) });
-            }
-            g.icon('\u{E850}', Rect::new(w / 2.0 - 66.0, 0.0, 20.0, ch), &f.icon14, amber);
-        } else if a.alert_msg == "Meeting" {
-            g.icon('\u{E787}', Rect::new(16.0, 0.0, 20.0, ch), &f.icon14, white);
-        } else if a.alert_msg == "Look away" {
-            // a drawn eye
-            let (ex, ey) = (w / 2.0 - 50.0, ch / 2.0);
-            g.fill_rrect(Rect::new(ex - 8.0, ey - 5.0, 16.0, 10.0), 5.0, Color(1.0, 1.0, 1.0, ca));
-            g.fill_circle(ex, ey, 3.4, Color(0.25, 0.55, 0.9, ca));
-            g.fill_circle(ex, ey, 1.5, Color(0.0, 0.0, 0.0, ca));
-        } else if a.alert_msg == "Drink water" {
-            // a drawn water drop
-            let (dx, dy) = (w / 2.0 - 52.0, ch / 2.0 + 1.0);
-            g.fill_circle(dx, dy + 2.0, 5.0, Color(0.45, 0.8, 1.0, ca));
-            g.fill_poly(&[(dx - 4.4, dy), (dx + 4.4, dy), (dx, dy - 8.0)], Color(0.45, 0.8, 1.0, ca));
-        } else {
-            g.icon('\u{E916}', Rect::new(w / 2.0 - 58.0, 0.0, 20.0, ch), &f.icon14, white);
-        }
-        let tx = if a.alert_msg == "Meeting" { 44.0 } else if a.alert_msg == "Battery low" { w / 2.0 - 42.0 } else { w / 2.0 - 34.0 };
-        g.text(&label, Rect::new(tx, 0.0, (w - tx - 14.0).max(118.0), ch), &f.body, col, Align::Left);
-        return;
-    }
+    if let Some(showing)=a.notice() { draw_notice(a,w,ca,showing); return; }
 
     if let (Some(t0), false) = (a.call_since, timer || a.clock.active()) {
         let mins = t0.elapsed().as_secs() / 60;
@@ -247,8 +230,8 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
         draw_bars(a, bx, ch / 2.0, ca);
         let mut right = bx - 8.0;
         if a.clock.active() {
-            g.text(&a.clock.label(),Rect::new(right-80.,0.,80.,ch),&f.small,a.accent.fade(ca),Align::Right);
-            right-=84.;
+            let width=draw_timer_status(a,Rect::new(38.,0.,(right-38.).max(1.),ch),ca,true);
+            right-=width+10.;
         }else if timer {
             let r = Rect::new(right - 50.0, 0.0, 50.0, ch);
             g.text(
@@ -278,7 +261,7 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
             Align::Left,
         );
     } else if timer {
-        g.icon('\u{E916}', Rect::new(w / 2.0 - 36.0, 0.0, 18.0, ch), &f.icon14, T1.fade(ca));
+        g.icon(TIMER_GLYPH, Rect::new(w / 2.0 - 36.0, 0.0, 18.0, ch), &f.icon14, T1.fade(ca));
         g.text(
             &fmt_time(a.timer_remaining_ms() as f64 / 1000.0),
             Rect::new(w / 2.0 - 14.0, 0.0, 56.0, ch),
@@ -572,11 +555,13 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.shifted(0.0, CONTENT_Y, || draw_page(a.page, ca, hits));
         CONTENT_Y
     };
-    if a.clock.alarm.is_some() && a.page!=Page::Todo {
+    if a.alarm.started.is_some() && a.page!=Page::Todo {
         let y=a.page.expanded_height()-49.;
         g.fill_rrect(Rect::new(18.,y,564.,38.),11.,PANEL_FIELD);
-        g.text("倒计时结束　·　时间到",Rect::new(31.,y,440.,38.),&f.body,a.accent,Align::Left);
-        g.text("停止",Rect::new(490.,y,80.,38.),&f.body,T1,Align::Center);
+        g.text(&a.alarm.headline(),Rect::new(31.,y,440.,38.),&f.body,a.accent,Align::Left);
+        let locked=a.alarm.lock_seconds();
+        let label=if locked>0 {format!("{locked} 秒")}else{"停止".into()};
+        g.text(&label,Rect::new(490.,y,80.,38.),&f.body,if locked>0 {T3}else{T1},Align::Center);
     }
     for h in &mut hits[start..] {
         h.r.y += offset;
@@ -2142,25 +2127,31 @@ fn draw_countdown(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let y = 276.;
     g.fill_rrect(Rect::new(PANEL_X, y - 6., PANEL_W, 42.), 12., PANEL_SURFACE.fade(ca));
     g.icon(
-        if c.alarm.is_some() { '\u{E7E7}' } else { '\u{E916}' },
+        if a.alarm.started.is_some() { a.alarm.glyph() } else { '\u{E916}' },
         Rect::new(25., y, 26., 30.),
         &f.icon14,
         a.accent.fade(ca),
     );
-    let title = if c.alarm.is_some() {
-        "时间到"
+    let title = if a.alarm.started.is_some() {
+        if a.alarm.todo_text().is_some() { "待办到期" } else { "时间到" }
     } else if c.editing.is_some() {
         "自定义"
     } else if c.active() && c.since.is_none() {
         "已暂停"
     } else {
-        "倒计时"
+        "计时器"
     };
     g.text(title, Rect::new(53., y, 58., 30.), &f.small, a.accent.fade(ca), Align::Left);
     let mut button = |x, w, op, t, p| agenda_button(a, hits, ca, Rect::new(x, y, w, 30.), op, t, p);
-    if c.alarm.is_some() {
-        g.text("操作即停 · 最长 1 分钟", Rect::new(124., y, 310., 30.), &f.small, T2.fade(ca), Align::Center);
-        button(510., 62., Stop, "停止", true);
+    if a.alarm.started.is_some() {
+        let locked=a.alarm.lock_seconds();
+        let hint=a.alarm.todo_text().unwrap_or_else(|| if locked>0 {format!("至少提示 {} 秒 · {locked} 秒后可停止",a.alarm.min_seconds())}else{"任意操作停止 · 无操作最长 1 分钟".into()});
+        g.text(&hint, Rect::new(124., y, 310., 30.), &f.small, T2.fade(ca), Align::Center);
+        if locked==0 {button(510., 62., Stop, "停止", true);}
+        else {
+            g.fill_rrect(Rect::new(510., y, 62., 30.),7.,PANEL_FIELD.fade(ca));
+            g.text(&format!("{locked} 秒"),Rect::new(510.,y,62.,30.),&f.small,T3.fade(ca),Align::Center);
+        }
     } else if let Some(active) = c.editing {
         for (i, label) in ["时", "分", "秒"].iter().enumerate() {
             let x = 131. + i as f32 * 88.;
