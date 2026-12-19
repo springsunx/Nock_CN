@@ -848,9 +848,10 @@ fn activate(app: &mut App, hit: Hit) {
                 }
             }
             Command::EditTcArgs => {
-                let shown = sys::tc_args_template(&app.cfg.tc_args).to_string();
-                let hint = "占位符 {path} 完整路径；{dir}：目录为父目录，文件为文件路径\n\
-                    留空恢复默认 /O /T /P {path}；无占位符时末尾附加路径";
+                let shown = app.cfg.tc_args.clone();
+                let hint = "占位符 {path} 为完整路径，{dir} 为所在目录（自动加引号）\n\
+                    参考示例：/O /T /A /P {path}（定位文件，不进入压缩包）\n\
+                    参数完全由你设置；留空仅传路径，无占位符时末尾附加路径";
                 if let Some(values) = crate::forms::edit(
                     options.hwnd,
                     "Total Commander 定位参数",
@@ -863,11 +864,7 @@ fn activate(app: &mut App, hit: Hit) {
                         .replace(['\r', '\n'], " ")
                         .trim()
                         .to_string();
-                    app.cfg.tc_args = if raw.is_empty() || raw == sys::DEFAULT_TC_ARGS {
-                        String::new()
-                    } else {
-                        raw
-                    };
+                    app.cfg.tc_args = raw;
                     let custom = !app.cfg.tc_args.is_empty();
                     if custom {
                         app.cfg.reveal_tc = true;
@@ -877,15 +874,16 @@ fn activate(app: &mut App, hit: Hit) {
                         options.status = if custom {
                             "已保存 Total Commander 定位参数"
                         } else {
-                            "已恢复默认定位参数"
+                            "已清空定位参数，仅传入路径"
                         };
                     }
                 }
             }
             Command::EditTcOpenArgs => {
-                let shown = sys::tc_open_args_template(&app.cfg.tc_open_args).to_string();
+                let shown = app.cfg.tc_open_args.clone();
                 let hint = "占位符 {path} 为要打开的文件夹路径，{dir} 为其父目录（自动加引号）\n\
-                    留空恢复默认 /O /T {path}；无占位符时末尾附加路径";
+                    参考示例：/O /T {path}；参数完全由你设置\n\
+                    留空仅传路径，无占位符时末尾附加路径";
                 if let Some(values) = crate::forms::edit(
                     options.hwnd,
                     "Total Commander 打开目录参数",
@@ -898,11 +896,7 @@ fn activate(app: &mut App, hit: Hit) {
                         .replace(['\r', '\n'], " ")
                         .trim()
                         .to_string();
-                    app.cfg.tc_open_args = if raw.is_empty() || raw == sys::DEFAULT_TC_OPEN_ARGS {
-                        String::new()
-                    } else {
-                        raw
-                    };
+                    app.cfg.tc_open_args = raw;
                     let custom = !app.cfg.tc_open_args.is_empty();
                     if custom {
                         app.cfg.reveal_tc = true;
@@ -912,7 +906,7 @@ fn activate(app: &mut App, hit: Hit) {
                         options.status = if custom {
                             "已保存 Total Commander 打开目录参数"
                         } else {
-                            "已恢复默认打开目录参数"
+                            "已清空打开目录参数，仅传入路径"
                         };
                     }
                 }

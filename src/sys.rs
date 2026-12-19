@@ -1354,33 +1354,6 @@ fn installed_tc() -> Option<PathBuf> {
     None
 }
 
-/// Default arguments that make Total Commander reuse the running window, open a
-/// tab in the parent folder and put the cursor on the revealed path.
-pub(crate) const DEFAULT_TC_ARGS: &str = r#"/O /T /P {path}"#;
-/// Default arguments that make Total Commander reuse the running window, open a
-/// new tab and enter the folder itself.
-pub(crate) const DEFAULT_TC_OPEN_ARGS: &str = r#"/O /T {path}"#;
-
-/// Effective Total Commander argument template for the configuration value.
-pub(crate) fn tc_args_template(configured: &str) -> &str {
-    let trimmed = configured.trim();
-    if trimmed.is_empty() {
-        DEFAULT_TC_ARGS
-    } else {
-        trimmed
-    }
-}
-
-/// Effective Total Commander argument template for opening a folder.
-pub(crate) fn tc_open_args_template(configured: &str) -> &str {
-    let trimmed = configured.trim();
-    if trimmed.is_empty() {
-        DEFAULT_TC_OPEN_ARGS
-    } else {
-        trimmed
-    }
-}
-
 /// Quotes one argument, doubling a trailing backslash so it cannot escape the
 /// closing quote.
 fn quote_arg(path: &str) -> String {
@@ -1436,20 +1409,14 @@ fn expand_tc_args(path: &str, template: &str, dir: &str) -> String {
 }
 
 fn tc_reveal_args(path: &str, template: &str) -> String {
-    // Locating a folder opens its containing folder; locating a file passes
-    // the file path itself.
-    let dir = if Path::new(path).is_dir() {
-        reveal_dir(path)
-    } else {
-        path.to_string()
-    };
-    expand_tc_args(path, tc_args_template(template), &dir)
+    // All TC switches belong to the user's template. Empty means path only.
+    // {dir} consistently means the parent for both files and folders.
+    expand_tc_args(path, template.trim(), &reveal_dir(path))
 }
 
-/// Arguments that open a folder in Total Commander: reuse the running window,
-/// open a new tab and navigate into the folder.
+/// Expands the user's independent template for opening a folder.
 fn tc_open_args(path: &str, template: &str) -> String {
-    expand_tc_args(path, tc_open_args_template(template), &reveal_dir(path))
+    expand_tc_args(path, template.trim(), &reveal_dir(path))
 }
 
 /// Opens a folder in Total Commander when enabled, otherwise in File Explorer.
@@ -1463,8 +1430,8 @@ pub fn open_dir(path: &str, use_tc: bool, tc_path: &str, tc_open_args_template: 
     open(path, "");
 }
 
-/// Shows `path` selected in Total Commander when enabled, otherwise reveals it
-/// in File Explorer.
+/// Applies the user's Total Commander reveal template when enabled, otherwise
+/// selects the path in File Explorer.
 pub fn reveal(path: &str, use_tc: bool, tc_path: &str, tc_args: &str) {
     if use_tc {
         if let Some(tc) = resolve_tc(tc_path) {
@@ -2269,10 +2236,10 @@ mod tc_tests {
 
     #[test]
     fn tc_reveal_args_quote_paths() {
-        assert_eq!(tc_reveal_args(r"C:\a b\c.txt", ""), r#"/O /T /P "C:\a b\c.txt""#);
-        assert_eq!(tc_reveal_args(r"C:\dir\", ""), r#"/O /T /P "C:\dir\\""#);
-        assert_eq!(tc_open_args(r"C:\a b", ""), r#"/O /T "C:\a b""#);
-        assert_eq!(tc_open_args(r"C:\dir\", ""), r#"/O /T "C:\dir\\""#);
+        assert_eq!(tc_reveal_args(r"C:\a b\c.txt", ""), r#""C:\a b\c.txt""#);
+        assert_eq!(tc_reveal_args(r"C:\dir\", ""), r#""C:\dir\\""#);
+        assert_eq!(tc_open_args(r"C:\a b", ""), r#""C:\a b""#);
+        assert_eq!(tc_open_args(r"C:\dir\", ""), r#""C:\dir\\""#);
         assert_eq!(tc_open_args(r"C:\a b", "/O /S /L={path}"), r#"/O /S /L="C:\a b""#);
         assert_eq!(tc_open_args(r"C:\a b", "/O /T"), r#"/O /T "C:\a b""#);
     }
@@ -2280,9 +2247,9 @@ mod tc_tests {
     #[test]
     fn tc_reveal_args_expand_template_placeholders() {
         let path = r"C:\a b\c.txt";
-        // Locating a file passes the file path for {dir}; {path} is also the file.
-        assert_eq!(tc_reveal_args(path, "/O /T /L={dir}"), r#"/O /T /L="C:\a b\c.txt""#);
-        assert_eq!(tc_reveal_args(path, "{path}|{dir}"), r#""C:\a b\c.txt"|"C:\a b\c.txt""#);
+        // {path} is the file; {dir} is always its containing folder.
+        assert_eq!(tc_reveal_args(path, "/O /T /L={dir}"), r#"/O /T /L="C:\a b""#);
+        assert_eq!(tc_reveal_args(path, "{path}|{dir}"), r#""C:\a b\c.txt"|"C:\a b""#);
         // Without placeholders the quoted path is appended.
         assert_eq!(tc_reveal_args(path, "/O /T /P"), r#"/O /T /P "C:\a b\c.txt""#);
         // Placeholders inside the path itself are not expanded again.
@@ -2303,6 +2270,23 @@ mod tc_tests {
     }
 
     #[test]
+    #[test]
+    fn tc_switches_are_controlled_only_by_the_user_template() {
+        for file in [r"C:\样例 files\bundle.zip", r"C:\样例 files\报告.pptx", r"C:\样例 files\文档.docx"] {
+            assert_eq!(tc_reveal_args(file, ""), quote_arg(file));
+            assert_eq!(tc_reveal_args(file, "  "), quote_arg(file));
+            assert_eq!(tc_open_args(file, ""), quote_arg(file));
+            // Explicit templates retain their switches, including casing/order.
+            for template in ["/O /T /A /P {path}", "/O /T /A /P"] {
+                assert_eq!(tc_reveal_args(file, template), format!("/O /T /A /P {}", quote_arg(file)));
+            }
+            assert_eq!(tc_reveal_args(file, "/O /T /P {path}"), format!("/O /T /P {}", quote_arg(file)));
+            assert_eq!(tc_reveal_args(file, "/O /T /L={path}"), format!("/O /T /L={}", quote_arg(file)));
+            assert_eq!(tc_reveal_args(file, "/O /T /a /P {path}"), format!("/O /T /a /P {}", quote_arg(file)));
+            assert_eq!(tc_reveal_args(file, "{dir}"), quote_arg(r"C:\样例 files"));
+        }
+    }
+
     fn resolve_tc_prefers_existing_configured_path() {
         let file = std::env::temp_dir().join(format!("nock-tc-path-{}.exe", std::process::id()));
         std::fs::write(&file, b"").unwrap();
