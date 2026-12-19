@@ -31,6 +31,8 @@ use crate::store;
 use crate::sys;
 use crate::text_input;
 mod search;
+mod interaction;
+use interaction::{Activation, RowClicks};
 use search::{ANSWER, QUERY_SEQ};
 #[cfg(test)]
 use search::pipe;
@@ -819,12 +821,11 @@ fn result_top_from_y(track: Rect, thumb_h: f32, grab: f32, y: f32, max_top: usiz
 fn set_result_top(l: &mut Launcher, top: usize, rows: usize) {
     let max_top = l.results.len().saturating_sub(rows);
     l.top = top.min(max_top);
-    if l.sel < l.top {
-        l.sel = l.top;
-    } else if rows > 0 && l.sel >= l.top + rows {
-        l.sel = l.top + rows - 1;
-    }
-    l.sel_f = l.sel.saturating_sub(l.top) as f32;
+    l.viewport_scrolled = true;
+    l.sel_f = l.sel as f32 - l.top as f32;
+    l.row_clicks.cancel();
+    l.press_row = None;
+    l.press_pos = None;
 }
 
 fn is_app(path: &str) -> bool {
@@ -950,27 +951,64 @@ unsafe fn file_icon_handle(path: &str) -> isize {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct LaunchRequest {
+    file: String,
+    args: String,
+    directory: PathBuf,
+    admin: bool,
+}
+impl LaunchRequest {
+    fn command(line: &str, admin: bool) -> Self {
+        let (file, args) = run::split_cmd(&run::expand(line), |p| std::path::Path::new(p).exists());
+        let (file, args) = run::control_applet(file, args);
+        Self { file, args, directory: std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default(), admin }
+    }
+    fn app(file: &str, args: &str, admin: bool) -> Self {
+        let mut request = Self { file: file.into(), args: args.into(), directory: std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default(), admin };
+        let path = std::path::Path::new(file);
+        if path.is_absolute() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            if let Some(parent) = path.parent() { request.directory = parent.into(); }
+        }
+        request
+    }
+    fn can_elevate(&self) -> bool {
+        let protocol = self.file.split_once(':').is_some_and(|(prefix, _)| prefix.len() > 1 && prefix.chars().all(|c| c.is_ascii_alphanumeric() || "-+.".contains(c)));
+        if protocol || std::path::Path::new(&self.file).is_dir() {
+            return false;
+        }
+        std::path::Path::new(&self.file).extension().is_none_or(|ext| ["exe", "com", "bat", "cmd", "lnk", "msc"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
+    }
+}
+
 fn start_cmd(owner: HWND, line: &str, admin: bool) -> bool {
+    launch_request(owner, &LaunchRequest::command(line, admin))
+}
+
+fn launch_request(owner: HWND, request: &LaunchRequest) -> bool {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
-    let (file, args) = run::split_cmd(&run::expand(line), |p| std::path::Path::new(p).exists());
-    let (file, args) = run::control_applet(file, args);
-    let verb = HSTRING::from(if admin { "runas" } else { "open" });
-    let file_w = HSTRING::from(file.as_str());
-    let args_w = HSTRING::from(args.as_str());
-    let dir = HSTRING::from(std::env::var("USERPROFILE").unwrap_or_default());
+    if request.admin && !request.can_elevate() {
+        crate::forms::warn(owner, "此项目不支持以管理员身份运行");
+        return false;
+    }
+    let verb = HSTRING::from(if request.admin { "runas" } else { "open" });
+    let file_w = HSTRING::from(request.file.as_str());
+    let args_w = HSTRING::from(request.args.as_str());
+    let dir = HSTRING::from(request.directory.as_os_str());
     let mut ei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI,
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(file_w.as_ptr()),
-        lpParameters: if args.is_empty() { PCWSTR::null() } else { PCWSTR(args_w.as_ptr()) },
+        lpParameters: if request.args.is_empty() { PCWSTR::null() } else { PCWSTR(args_w.as_ptr()) },
         lpDirectory: PCWSTR(dir.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     let ok = unsafe { ShellExecuteExW(&mut ei).is_ok() };
     if !ok && unsafe { GetLastError() } != ERROR_CANCELLED {
-        crate::forms::warn(owner, &format!("Windows 找不到“{line}”。请检查名称拼写是否正确，然后重试。"));
+        let message = if request.admin { format!("无法以管理员身份运行“{}”。请检查程序是否支持此操作。", request.file) } else { format!("Windows 找不到“{}”。请检查名称拼写是否正确，然后重试。", request.file) };
+        crate::forms::warn(owner, &message);
     }
     ok
 }
@@ -987,6 +1025,7 @@ pub struct Launcher {
     results: Vec<String>,
     run_src: Vec<run::Src>,
     top: usize,
+    viewport_scrolled: bool,
     sel: usize,
     result_focused: bool,
     history: SearchHistory,
@@ -1016,12 +1055,14 @@ pub struct Launcher {
     /// Set when closing hands the foreground back to `prev_fg`, so the
     /// resulting foreground event is not mistaken for the user switching apps.
     restored_fg: Option<HWND>,
-    mouse: (i32, i32),
     hover_btn: Option<Button>,
     /// Button whose hover tooltip is currently shown.
     tip: Option<Button>,
     press_btn: Option<Button>,
     press_row: Option<usize>,
+    row_clicks: RowClicks,
+    #[cfg(test)]
+    activation_probe: Option<Vec<(String, Activation)>>,
     /// Pointer position (logical, client) where the pressed row went down.
     press_pos: Option<(f32, f32)>,
     /// True while an OLE drag of a result is in flight; auto-close waits for it.
@@ -1073,6 +1114,7 @@ impl Launcher {
             results: Vec::new(),
             run_src: Vec::new(),
             top: 0,
+            viewport_scrolled: false,
             sel: 0,
             result_focused: false,
             history: SearchHistory::load(),
@@ -1097,11 +1139,13 @@ impl Launcher {
             last: None,
             prev_fg: HWND::default(),
             restored_fg: None,
-            mouse: (0, 0),
             hover_btn: None,
             tip: None,
             press_btn: None,
             press_row: None,
+            row_clicks: RowClicks::default(),
+            #[cfg(test)]
+            activation_probe: None,
             press_pos: None,
             dragging: false,
             history_delete_press: None,
@@ -1376,10 +1420,6 @@ impl App {
         };
         let fullscreen = self.cfg.search_fullscreen;
         let preview_pane = self.cfg.search_preview;
-        let mut cursor = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut cursor);
-        }
         let prev = unsafe { GetForegroundWindow() };
         let Some(l) = self.launcher.as_mut() else { return };
         l.monitor = full;
@@ -1400,6 +1440,7 @@ impl App {
         l.history_pending = false;
         l.history_delete_press = None;
         l.press_row = None;
+        l.row_clicks.cancel();
         l.press_pos = None;
         l.press_btn = None;
         l.hover_btn = None;
@@ -1421,7 +1462,7 @@ impl App {
         l.top = 0;
         l.sel = 0;
         l.sel_f = 0.0;
-        l.mouse = (cursor.x, cursor.y);
+        l.viewport_scrolled = false;
         l.prev_fg = prev;
         l.restored_fg = None;
         l.work = work;
@@ -1653,6 +1694,7 @@ impl App {
         self.close_launcher();
         let Some(l) = self.launcher.as_mut() else { return };
         l.open = false;
+        l.row_clicks.cancel();
         l.alpha = 0.0;
         l.alpha_to = 0.0;
         l.slide = 0.0;
@@ -1689,6 +1731,7 @@ impl App {
         }
         l.open = false;
         l.alpha_to = 0.0;
+        l.row_clicks.cancel();
         l.history_hot = None;
         l.history_delete_press = None;
         l.press_row = None;
@@ -1732,6 +1775,8 @@ impl App {
         }
         l.run = run;
         l.input = InputText::default();
+        l.row_clicks.cancel();
+        l.viewport_scrolled = false;
         l.history.set_prefill(false);
         l.all = false;
         l.result_focused = false;
@@ -1804,7 +1849,7 @@ impl App {
             let want = if l.results.is_empty() || l.history_hot.is_some() {
                 0.0
             } else {
-                l.sel.saturating_sub(l.top) as f32
+                l.sel as f32 - l.top as f32
             };
             ease(&mut l.sel_f, want, ks, 0.01, &mut moving);
         }
@@ -1864,20 +1909,20 @@ impl App {
         if !l.open || l.run {
             return;
         }
-        // Independent drives can finish after the user starts navigating. Keep
-        // the selected/pressed file rather than treating each partial reply as
-        // a new query. Typing already clears result_focused.
-        let selected = l.result_focused.then(|| l.results.get(l.sel).cloned()).flatten();
-        let pressed = l.press_row.and_then(|row| l.results.get(row).cloned());
+        // Preserve selected items and the viewport across partial drive replies,
+        // but never combine clicks across a potentially reordered result list.
+        let selected = (l.result_focused || l.viewport_scrolled).then(|| l.results.get(l.sel).cloned()).flatten();
+        let first_visible = l.results.get(l.top).cloned();
+        l.row_clicks.cancel();
+        l.press_row = None;
+        l.press_pos = None;
         l.results = res;
-        l.press_row = pressed.and_then(|value| l.results.iter().position(|row| *row == value));
         if let Some(index) = selected.and_then(|value| l.results.iter().position(|row| *row == value)) {
             l.sel = index;
-            l.sel_f = index as f32;
             let visible = l.rows_visible();
-            l.top = l.top.min(l.results.len().saturating_sub(visible));
-            if index < l.top { l.top = index; }
-            else if index >= l.top + visible { l.top = index + 1 - visible; }
+            let top = first_visible.and_then(|value| l.results.iter().position(|row| *row == value)).unwrap_or(l.top);
+            l.top = top.min(l.results.len().saturating_sub(visible));
+            l.sel_f = index as f32 - l.top as f32;
         } else {
             l.top = 0;
             l.sel = 0;
@@ -2014,6 +2059,8 @@ impl App {
         QUERY_SEQ.fetch_add(1, Ordering::SeqCst);
         self.clear_launcher_preview();
         let Some(l) = self.launcher.as_mut() else { return };
+        l.row_clicks.cancel();
+        l.viewport_scrolled = false;
         l.all = false;
         l.result_focused = false;
         l.history_delete_press = None;
@@ -2109,6 +2156,9 @@ impl App {
         if l.results.is_empty() {
             return;
         }
+        l.row_clicks.cancel();
+        l.press_row = None;
+        l.press_pos = None;
         l.sel = (l.sel as isize + delta).clamp(0, l.results.len() as isize - 1) as usize;
         l.all = false;
         l.result_focused = true;
@@ -2171,11 +2221,7 @@ impl App {
                     return;
                 }
                 let run = self.launcher.as_ref().is_some_and(|l| l.run);
-                if run {
-                    self.launcher_run_selected(ctrl && shift);
-                } else {
-                    self.launcher_open_selected(ctrl);
-                }
+                self.launcher_activate_selected(Activation::keyboard(run, ctrl, shift));
             }
             VK_DOWN => self.launcher_move_sel(1),
             VK_UP => self.launcher_move_sel(-1),
@@ -2277,6 +2323,43 @@ impl App {
         }
     }
 
+    fn launcher_activate_selected(&mut self, activation: Activation) {
+        #[cfg(test)]
+        if let Some(l) = self.launcher.as_mut() {
+            if let Some(probe) = l.activation_probe.as_mut() {
+                if let Some(target) = l.results.get(l.sel) { probe.push((target.clone(), activation)); }
+                return;
+            }
+        }
+        if activation != Activation::Admin {
+            self.launcher_open_selected(activation == Activation::Reveal);
+            return;
+        }
+        let Some(l) = self.launcher.as_ref() else { return };
+        if l.run {
+            self.launcher_run_selected(true);
+            return;
+        }
+        if l.history_hot.is_some() { return; }
+        let Some(target) = l.results.get(l.sel).cloned() else { return };
+        let request = if let Some((.., act)) = quick::split(&target) {
+            let Some(command) = act.strip_prefix("run:") else {
+                self.launcher_notice("此项目不支持以管理员身份运行");
+                return;
+            };
+            LaunchRequest::command(command, true)
+        } else {
+            LaunchRequest::app(&target, "", true)
+        };
+        if !request.can_elevate() {
+            self.launcher_notice("此项目不支持以管理员身份运行");
+            return;
+        }
+        self.remember_search();
+        self.close_launcher();
+        launch_request(self.hwnd, &request);
+    }
+
     fn launcher_quick_act(&mut self, act: &str) {
         if let Some(text) = act.strip_prefix("copy:") {
             sys::set_clipboard_text(self.hwnd, text);
@@ -2297,6 +2380,10 @@ impl App {
         };
         if let Some(app) = app {
             if crate::hotkey::Hotkey::is_target(&app.target) {
+                if admin {
+                    self.launcher_notice("快捷键项目不支持以管理员身份运行");
+                    return;
+                }
                 let Some(hotkey) = crate::hotkey::Hotkey::from_target(&app.target) else {
                     self.launcher_notice("快捷键格式无效");
                     return;
@@ -2304,8 +2391,14 @@ impl App {
                 self.close_launcher();
                 self.launch_app_hotkey(hotkey);
             } else {
+                let request = LaunchRequest::app(&app.target, &app.args, admin);
+                if admin && !request.can_elevate() {
+                    self.launcher_notice("此项目不支持以管理员身份运行");
+                    return;
+                }
                 self.close_launcher();
-                sys::open_app(&app.target, &app.args);
+                if admin { launch_request(self.hwnd, &request); }
+                else { sys::open_app(&app.target, &app.args); }
             }
             // Pinned apps are always listed; keep the run history for typed commands.
             return;
@@ -2373,6 +2466,7 @@ impl App {
             return;
         }
         l.history_hot = open.then_some(0);
+        l.row_clicks.cancel();
         l.history_delete_press = None;
         l.press_row = None;
         let h = l.target_height();
@@ -2438,6 +2532,9 @@ impl App {
             return false;
         }
         let Some(line) = l.results.get(l.sel).cloned() else { return false };
+        l.row_clicks.cancel();
+        l.press_row = None;
+        l.press_pos = None;
         run::forget(&line);
         let (res, src): (Vec<_>, Vec<_>) = run::suggest("", &run::history(), &l.programs, &l.apps).into_iter().unzip();
         l.results = res;
@@ -2448,7 +2545,7 @@ impl App {
         if l.sel >= l.top + visible {
             l.top = l.sel + 1 - visible;
         }
-        l.sel_f = l.sel.saturating_sub(l.top) as f32;
+        l.sel_f = l.sel as f32 - l.top as f32;
         let h = l.target_height();
         l.target_h = h;
         self.start_launcher_anim();
@@ -2481,7 +2578,6 @@ impl App {
                 if top != l.top {
                     set_result_top(l, top, rows);
                     self.render_launcher();
-                    self.sync_launcher_preview(false);
                 }
             }
             return;
@@ -2512,7 +2608,13 @@ impl App {
             let Some(l) = self.launcher.as_mut() else { return };
             match (l.press_row, l.press_pos) {
                 (Some(row), Some((px, py))) if (x - px).hypot(y - py) > 6.0 => {
-                    draggable_result(l.run, &l.results, row)
+                    l.row_clicks.cancel();
+                    let path = draggable_result(l.run, &l.results, row);
+                    if path.is_none() {
+                        l.press_row = None;
+                        l.press_pos = None;
+                    }
+                    path
                 }
                 _ => None,
             }
@@ -2542,10 +2644,6 @@ impl App {
             }
             return;
         }
-        let mut screen = POINT { x: crate::lo(lp), y: crate::hi(lp) };
-        unsafe {
-            let _ = ClientToScreen(hwnd, &mut screen);
-        }
         let mut changed = false;
         let mut need_track = false;
         {
@@ -2564,32 +2662,6 @@ impl App {
                     }
                 }
                 changed = true;
-            }
-            if l.history_hot.is_some() {
-                if x <= col_w {
-                    if let Some(row) = history_row_at(l, y) {
-                        if l.history_hot != Some(row) {
-                            l.history_hot = Some(row);
-                            changed = true;
-                        }
-                    }
-                }
-            } else if x <= col_w {
-                let far = (screen.x - l.mouse.0).abs() + (screen.y - l.mouse.1).abs() >= 8;
-                if far {
-                    l.mouse = (screen.x, screen.y);
-                    // While the prefilled query is fully selected, moving the
-                    // pointer must not drop that selection; a click still picks a row.
-                    if !l.all {
-                        if let Some(row) = row_at(l, y) {
-                            if l.sel != row || !l.result_focused {
-                                l.sel = row;
-                                l.result_focused = true;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
             }
         }
         if need_track {
@@ -2610,14 +2682,16 @@ impl App {
         if changed {
             self.start_launcher_anim();
             self.render_launcher();
-            self.sync_launcher_preview(false);
         }
     }
 
-    fn launcher_lbutton_down(&mut self, hwnd: HWND, lp: LPARAM) {
+    fn launcher_lbutton_down(&mut self, hwnd: HWND, lp: LPARAM, double: bool) {
         let Some((scale, open)) = self.launcher.as_ref().map(|l| (l.scale, l.open)) else { return };
         if !open {
             return;
+        }
+        if !double {
+            if let Some(l) = self.launcher.as_mut() { l.row_clicks.cancel(); }
         }
         let col_w = self.launcher.as_ref().map_or(W, |l| l.col_w());
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
@@ -2644,6 +2718,9 @@ impl App {
         let history_open = l.history_hot.is_some();
         let hist_row = if history_open { history_row_at(l, y) } else { None };
         let row = if !history_open { row_at(l, y) } else { None };
+        if row.is_none() || history_open || btn.is_some() || x < 0.0 {
+            if let Some(l) = self.launcher.as_mut() { l.row_clicks.cancel(); }
+        }
         if (0.0..INPUT_H).contains(&y) && btn.is_none() {
             let (text, cursor, area) = {
                 let Some(l) = self.launcher.as_ref() else { return };
@@ -2729,16 +2806,17 @@ impl App {
                         let _ = SetCapture(hwnd);
                     }
                     self.render_launcher();
-                    self.sync_launcher_preview(false);
                     return;
                 }
             }
         }
         if let Some(r) = row {
+            if x < 0.0 { return; }
             l.sel = r;
             l.result_focused = true;
             l.all = false;
             l.press_row = Some(r);
+            l.row_clicks.press(&l.results[r], double);
             l.press_pos = Some((x, y));
             l.press_btn = None;
             // Capture so a drag that leaves the card still starts and ends cleanly.
@@ -2784,9 +2862,6 @@ impl App {
             self.render_launcher();
             return;
         }
-        unsafe {
-            let _ = ReleaseCapture();
-        }
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
         let Some(l) = self.launcher.as_ref() else { return };
         let press_btn = l.press_btn;
@@ -2795,8 +2870,9 @@ impl App {
         let history_open = l.history_hot.is_some();
         let run = l.run;
         let col_w = self.launcher.as_ref().map_or(W, |l| l.col_w());
-        if x > col_w {
+        if x < 0.0 || x > col_w {
             if let Some(l) = self.launcher.as_mut() {
+                l.row_clicks.cancel();
                 l.press_btn = None;
                 l.press_row = None;
                 l.press_pos = None;
@@ -2850,15 +2926,28 @@ impl App {
             return;
         }
         let same = self.launcher.as_ref().is_some_and(|l| row_at(l, y) == Some(row));
+        let mut activate = false;
         if same {
             if let Some(l) = self.launcher.as_mut() {
                 l.sel = row;
+                if let Some(target) = l.results.get(row) { activate = l.row_clicks.release(target); }
             }
-            self.launcher_open_selected(false);
+        } else if let Some(l) = self.launcher.as_mut() {
+            l.row_clicks.cancel();
+        }
+        if activate {
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+            self.launcher_activate_selected(Activation::pointer(ctrl, shift));
         }
     }
 
     fn launcher_wheel(&mut self, hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+        if let Some(l) = self.launcher.as_mut() {
+            l.row_clicks.cancel();
+            l.press_row = None;
+            l.press_pos = None;
+        }
         let up = ((wp.0 >> 16) & 0xffff) as u16 as i16 > 0;
         let mut pt = POINT { x: crate::lo(lp), y: crate::hi(lp) };
         unsafe {
@@ -2892,16 +2981,15 @@ impl App {
             return;
         }
         let history_open = self.launcher.as_ref().is_some_and(|l| l.history_hot.is_some());
-        if history_open {
+        if !history_open {
             let Some(l) = self.launcher.as_mut() else { return };
-            if let Some(h) = l.history_hot.as_mut() {
-                let last = l.history.entries().len().saturating_sub(1) as isize;
-                let delta = if up { -1 } else { 1 };
-                *h = (*h as isize + delta).clamp(0, last) as usize;
-            }
+            let delta = ((wp.0 >> 16) as u16 as i16).unsigned_abs() as usize;
+            if delta == 0 { return; }
+            let rows = l.rows_visible();
+            let step = delta.div_ceil(120) * 3;
+            let top = if up { l.top.saturating_sub(step) } else { l.top.saturating_add(step) };
+            set_result_top(l, top, rows);
             self.render_launcher();
-        } else {
-            self.launcher_move_sel(if up { -1 } else { 1 });
         }
     }
 
@@ -2951,6 +3039,7 @@ impl App {
     }
 
     fn launcher_rbutton(&mut self, hwnd: HWND, lp: LPARAM) {
+        if let Some(l) = self.launcher.as_mut() { l.row_clicks.cancel(); }
         let Some(l) = self.launcher.as_ref() else { return };
         if !l.open {
             return;
@@ -3026,6 +3115,7 @@ impl App {
         let all = l.all;
         let results_len = l.results.len();
         let sel_f = l.sel_f;
+        let selected_visible = l.sel >= l.top && l.sel < l.top + l.rows_visible();
         let history_open = l.history_hot.is_some();
         let history: Option<(Vec<String>, usize)> = l.history_hot.map(|hot| (l.history.entries().to_vec(), hot));
         let notice = l.notice.clone();
@@ -3220,7 +3310,7 @@ impl App {
                     }
                 } else {
                     let nrows = results_len.min(rows_visible);
-                    if nrows > 0 && !history_open {
+                    if nrows > 0 && !history_open && selected_visible {
                         let sel_y = rows_top + sel_f * ROW_H;
                         g.fill_rrect(Rect::new(PAD, sel_y + 2.0, col_w - 2.0 * PAD, ROW_H - 4.0), 10.0, SEL);
                         g.fill_rrect(Rect::new(PAD + 4.0, sel_y + ROW_H / 2.0 - 10.0, 3.0, 20.0), 1.5, accent);
@@ -3278,6 +3368,8 @@ impl App {
                         };
                         let (hint, color) = if let Some(n) = &notice {
                             (n.clone(), accent)
+                        } else if !selected_visible {
+                            ("选中项在可见范围外 · ↑↓ 移动选择 · 单击重新选择".into(), T3)
                         } else if run {
                             let more = if results_len > nrows {
                                 format!("   •   共 {results_len} 项")
@@ -3286,7 +3378,7 @@ impl App {
                             };
                             let del = if run_del { "     Del 删除记录" } else { "" };
                             (
-                                format!("↑↓ 选择     ↵ 运行     Ctrl+Shift+↵ 管理员     Tab 补全     Esc 关闭{del}{more}"),
+                                format!("单击选择 · 双击/↵ 运行 · Ctrl+Shift 提权 · Tab 补全{del}{more}"),
                                 T3,
                             )
                         } else {
@@ -3296,7 +3388,7 @@ impl App {
                                 String::new()
                             };
                             (
-                                format!("↑↓ 选择     ↵ 打开     Ctrl+↵ 文件夹     Ctrl+S 暂存     Ctrl+C 复制     Esc 关闭{more}"),
+                                format!("单击选择 · 双击/↵ 打开 · Ctrl+↵ 定位 · Ctrl+Shift 提权{more}"),
                                 T3,
                             )
                         };
@@ -3441,9 +3533,9 @@ impl App {
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 if open {
-                    self.launcher_lbutton_down(hwnd, lp);
+                    self.launcher_lbutton_down(hwnd, lp, msg == WM_LBUTTONDBLCLK);
                 }
                 LRESULT(0)
             }
@@ -3451,6 +3543,20 @@ impl App {
                 if open {
                     self.launcher_lbutton_up(hwnd, lp);
                 }
+                unsafe { let _ = ReleaseCapture(); }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if let Some(l) = self.launcher.as_mut() {
+                    l.row_clicks.capture_lost();
+                    l.press_row = None;
+                    l.press_pos = None;
+                    l.press_btn = None;
+                    l.history_delete_press = None;
+                    l.result_scroll_grab = None;
+                    if let Some(preview) = l.preview.as_mut() { preview.pointer_up(); }
+                }
+                if msg == WM_CANCELMODE { unsafe { let _ = ReleaseCapture(); } }
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -3510,6 +3616,135 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn administrator_launch_preserves_pinned_paths_arguments_and_working_directory() {
+        let target = r"C:\Program Files\Example Player\player.exe";
+        let args = r#"--profile "D:\音乐 资料\profile" --safe"#;
+        let request = LaunchRequest::app(target, args, true);
+        assert_eq!(request.file, target);
+        assert_eq!(request.args, args);
+        assert_eq!(request.directory, PathBuf::from(r"C:\Program Files\Example Player"));
+        assert!(request.admin && request.can_elevate());
+        let command = LaunchRequest::command(r#""C:\Program Files\Example Player\player.exe" --profile "D:\音乐 资料\profile" --safe"#, true);
+        assert_eq!((command.file, command.args, command.admin), (target.into(), args.into(), true));
+        for file in ["cmd", "NOTEPAD.EXE", "tool.cmd", "tool.lnk", "compmgmt.msc"] {
+            assert!(LaunchRequest::app(file, "", true).can_elevate(), "{file}");
+        }
+        for file in ["report.pdf", "image.png", "https://example.com", "mailto:test@example.com", "ms-settings:", r"shell:AppsFolder\Example!App", "hotkey:ctrl+n"] {
+            assert!(!LaunchRequest::app(file, "", true).can_elevate(), "{file}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated APPDATA, a Windows message target and drawing backend; activation is recorded without opening apps or UAC"]
+    fn launcher_pointer_navigation_and_activation_messages() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").expect("isolated profile");
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let foreground = unsafe { GetForegroundWindow() };
+        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP,
+            0, 0, 580, 500, None, None, None, None).unwrap() };
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+        }
+        let _window = Window(hwnd);
+        let mut app = App::new(HWND::default(), 1.).unwrap();
+        app.cfg.search_preview = false;
+        app.cfg.smart = false;
+        let point = |x: i32, y: i32| LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as isize);
+        let row_point = point(50, (INPUT_H + PAD + ROW_H * 1.5) as i32);
+        let click = |app: &mut App, double: bool| {
+            app.launcher_msg(hwnd, if double { WM_LBUTTONDBLCLK } else { WM_LBUTTONDOWN }, WPARAM(0), row_point);
+            app.launcher_msg(hwnd, WM_LBUTTONUP, WPARAM(0), row_point);
+            app.launcher_msg(hwnd, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+        };
+        for run in [false, true] {
+            let mut launcher = Launcher::new(hwnd);
+            launcher.history = SearchHistory::from_file(None);
+            launcher.open = true;
+            launcher.run = run;
+            launcher.input = InputText::new("abc");
+            launcher.input.set_cursor(2);
+            launcher.all = true;
+            launcher.results = (0..30).map(|i| quick::row(&format!("item{i}"), "test", "x", &format!("copy:{i}"))).collect();
+            launcher.sel = 2;
+            launcher.activation_probe = Some(Vec::new());
+            app.launcher = Some(launcher);
+            app.launcher_msg(hwnd, WM_MOUSEMOVE, WPARAM(0), row_point);
+            app.launcher_msg(hwnd, WM_MOUSEWHEEL, WPARAM((-120i16 as u16 as usize) << 16), row_point);
+            let l = app.launcher.as_mut().unwrap();
+            assert_eq!((l.sel, l.input.cursor, l.all, l.result_focused), (2, 2, true, false));
+            set_result_top(l, 0, 7);
+            click(&mut app, false);
+            assert_eq!(app.launcher.as_ref().unwrap().sel, 1);
+            assert!(app.launcher.as_ref().unwrap().activation_probe.as_ref().unwrap().is_empty());
+            app.launcher_msg(hwnd, WM_MOUSEMOVE, WPARAM(0), point(50, (INPUT_H + PAD + ROW_H * 5.5) as i32));
+            assert_eq!(app.launcher.as_ref().unwrap().sel, 1);
+            assert_eq!(app.launcher.as_ref().unwrap().input.cursor, 2);
+            click(&mut app, true);
+            let l = app.launcher.as_ref().unwrap();
+            assert_eq!(l.activation_probe.as_ref().unwrap(), &[(l.results[1].clone(), Activation::Open)]);
+            app.launcher_msg(hwnd, WM_LBUTTONUP, WPARAM(0), row_point);
+            assert_eq!(app.launcher.as_ref().unwrap().activation_probe.as_ref().unwrap().len(), 1);
+
+            // Scroll independently; an offscreen selection must not appear as
+            // a highlight on the first visible result or alter the input caret.
+            app.launcher_msg(hwnd, WM_MOUSEWHEEL, WPARAM((-120i16 as u16 as usize) << 16), row_point);
+            let l = app.launcher.as_ref().unwrap();
+            assert_eq!((l.sel, l.top, l.sel_f), (1, 3, -2.));
+            assert_eq!(l.input.cursor, 2);
+            click(&mut app, true);
+            assert_eq!(app.launcher.as_ref().unwrap().activation_probe.as_ref().unwrap().len(), 1);
+            app.launcher_move_sel(1);
+            let l = app.launcher.as_ref().unwrap();
+            assert_eq!((l.sel, l.top), (5, 3));
+            let l = app.launcher.as_mut().unwrap();
+            set_result_top(l, 20, 7);
+            assert_eq!((l.sel, l.top), (5, 20));
+            set_result_top(l, 0, 7);
+            let (track, thumb, max_top) = result_scrollbar(l.col_w(), INPUT_H + PAD, 7, l.results.len(), 0).unwrap();
+            let x = track.cx() as i32;
+            app.launcher_msg(hwnd, WM_LBUTTONDOWN, WPARAM(0), point(x, thumb.cy() as i32));
+            app.launcher_msg(hwnd, WM_MOUSEMOVE, WPARAM(0), point(x, (track.y + track.h) as i32));
+            app.launcher_msg(hwnd, WM_LBUTTONUP, WPARAM(0), point(x, (track.y + track.h) as i32));
+            let l = app.launcher.as_mut().unwrap();
+            assert_eq!((l.sel, l.top), (5, max_top));
+            set_result_top(l, 0, 7);
+            click(&mut app, false);
+            app.launcher_msg(hwnd, WM_LBUTTONDBLCLK, WPARAM(0), row_point);
+            app.launcher_msg(hwnd, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+            app.launcher_msg(hwnd, WM_LBUTTONUP, WPARAM(0), row_point);
+            assert_eq!(app.launcher.as_ref().unwrap().activation_probe.as_ref().unwrap().len(), 1);
+
+            if !run {
+                // A partial reply can reorder rows between either pair of
+                // clicks or even between button down/up: neither may execute.
+                click(&mut app, false);
+                app.launcher_msg(hwnd, WM_LBUTTONDBLCLK, WPARAM(0), row_point);
+                let mut next = app.launcher.as_ref().unwrap().results.clone();
+                let selected = next[1].clone();
+                next.insert(0, quick::row("new", "test", "x", "copy:new"));
+                let seq = QUERY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+                app.apply_launcher_results(seq, next);
+                app.launcher_msg(hwnd, WM_LBUTTONUP, WPARAM(0), row_point);
+                let l = app.launcher.as_ref().unwrap();
+                assert_eq!(l.results[l.sel], selected);
+                assert_eq!(l.activation_probe.as_ref().unwrap().len(), 1);
+            } else {
+                // Moving past the drag threshold in Run mode cancels the click
+                // instead of executing after releasing over the original row.
+                click(&mut app, false);
+                app.launcher_msg(hwnd, WM_LBUTTONDBLCLK, WPARAM(0), row_point);
+                app.launcher_msg(hwnd, WM_MOUSEMOVE, WPARAM(0), point(70, (INPUT_H + PAD + ROW_H * 1.5) as i32));
+                app.launcher_msg(hwnd, WM_LBUTTONUP, WPARAM(0), row_point);
+                assert_eq!(app.launcher.as_ref().unwrap().activation_probe.as_ref().unwrap().len(), 1);
+            }
+        }
+        app.launcher = None;
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    }
 
     #[test]
     fn edit_in_the_middle_without_splitting_unicode() {
