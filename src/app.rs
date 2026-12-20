@@ -37,6 +37,7 @@ pub(crate) const WM_SHELL_KEY: u32 = shell_preview::KEY;
 pub(crate) const WM_SHELL_READY: u32 = shell_preview::READY;
 mod agenda;
 mod alarms;
+mod recycle;
 mod capture;
 mod history;
 mod archive;
@@ -79,6 +80,7 @@ pub(crate) fn wheel_volume(level: f32, delta: i32) -> f32 {
 pub const WM_FRAME: u32 = 0x8000 + 12; // WM_APP + 12
 pub const WM_SHELF_FOLDER: u32 = 0x8000 + 14;
 pub const WM_DISK_SPACE: u32 = 0x8000 + 15;
+pub const WM_RECYCLE_READY: u32 = recycle::WM_READY;
 pub const WM_PREVIEW_CLOSE: u32 = WM_APP + 39;
 
 /// Seconds a page cross-fade takes.
@@ -614,6 +616,7 @@ pub struct App {
     preview_hook: Option<shell_preview::Hook>,
     shell_session: Option<shell_preview::Session>,
     pub recycle_available: Option<bool>,
+    recycle_job: recycle::Worker,
     pub traffic: crate::extras::Traffic,
     pub entering: Option<Vec<u16>>,
     /// Caret index in `entering` (UTF-16 units); None keeps it at the end.
@@ -842,6 +845,7 @@ impl App {
             preview_hook: None,
             shell_session: None,
             recycle_available: None,
+            recycle_job: Default::default(),
             traffic: Default::default(),
             entering: None,
             entry_cursor: None,
@@ -3069,9 +3073,9 @@ impl App {
                 play_sfx(out.sfx);
             }
             Page::Controls if !self.modal_open && !self.control_options => {
-                let before = self.recycle_available;
+                let before = (self.recycle_available, self.recycle_busy());
                 self.refresh_recycle();
-                if before == self.recycle_available { return; }
+                if before == (self.recycle_available, self.recycle_busy()) { return; }
             }
             _ => {}
         }

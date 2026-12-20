@@ -715,7 +715,7 @@ fn tile(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, act: Act, glyph: char, t
     let g = &a.gfx;
     let f = &g.fonts;
     let disabled = act == Act::ControlCard(ControlCard::Recycle)
-        && !a.control_options && a.recycle_available != Some(true);
+        && !a.control_options && (a.recycle_available != Some(true) || a.recycle_busy());
     if !disabled { hits.push(Hit { r, act }); }
     let hovered = !disabled && hot(a, act);
     let bg = if on { a.accent } else if hovered { HOVER } else { SURF };
@@ -769,11 +769,15 @@ fn page_controls(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             ControlCard::Power => ('\u{E83F}', "电源和电池", "睡眠、节电模式"),
             ControlCard::Settings => ('\u{E713}', "全部设置", "打开 Windows 设置"),
             ControlCard::Installed => ('\u{E71D}', "安装的应用", "管理或卸载应用"),
-            ControlCard::Recycle => ('\u{E74D}', "清空回收站", match a.recycle_available {
+            ControlCard::Recycle => ('\u{E74D}', "清空回收站", if a.recycle_emptying() {
+                "正在清理，请稍候"
+            } else if a.recycle_busy() {
+                "正在查询回收站"
+            } else { match a.recycle_available {
                 Some(true) => "清空前由系统确认",
                 Some(false) => "回收站为空",
                 None => "暂不可用",
-            }),
+            }}),
             ControlCard::Desktop => ('\u{E80A}', "整理桌面图标", "只整理当前屏幕"),
         };
         let shown = card.visible(a.cfg.hidden_control_cards);
