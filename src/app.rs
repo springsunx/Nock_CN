@@ -84,6 +84,7 @@ pub const WM_DISK_SPACE: u32 = 0x8000 + 15;
 pub const WM_RECYCLE_READY: u32 = recycle::WM_READY;
 pub const WM_ICONS_READY: u32 = icon_jobs::WM_READY;
 pub const WM_PREVIEW_READY: u32 = preview_input::WM_READY;
+pub const WM_RICH_CLIPBOARD: u32 = capture::WM_RICH_READY;
 pub const WM_PREVIEW_CLOSE: u32 = WM_APP + 39;
 
 /// Seconds a page cross-fade takes.

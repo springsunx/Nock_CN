@@ -10,6 +10,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
+#[path = "rich_clipboard.rs"]
+mod rich;
+pub(super) const WM_RICH_READY: u32 = WM_APP + 52;
+
 pub(super) const T_CAPTURE: usize = 33;
 pub(super) const LIMIT: usize = 128 * 1024 * 1024;
 pub(super) const T_CLIP_RETRY: usize = 34;
@@ -26,6 +30,9 @@ pub struct Frame {
     bytes: Vec<u8>,
     // The BMP view is opaque. Retain a transparent PNG for lossless export and preview.
     alpha_png: Option<Vec<u8>>,
+    // Large copied PNGs retain their original pixels in alpha_png, while the
+    // in-memory preview and compatibility DIB use a bounded working surface.
+    original_size: Option<(u32, u32)>,
 }
 impl Frame {
     fn new(w: i32, h: i32) -> Option<Self> {
@@ -56,6 +63,7 @@ impl Frame {
             h,
             bytes: b,
             alpha_png: None,
+            original_size: None,
         })
     }
     fn info(&self) -> BITMAPINFO {
@@ -163,7 +171,7 @@ impl Frame {
         self.bytes.len() + self.alpha_png.as_ref().map_or(0, Vec::len)
     }
     pub(super) fn preview_bytes(&self) -> &[u8] {
-        self.alpha_png.as_deref().unwrap_or(&self.bytes)
+        if self.original_size.is_some() { &self.bytes } else { self.alpha_png.as_deref().unwrap_or(&self.bytes) }
     }
     fn png(&self, wic: &IWICImagingFactory) -> Option<Vec<u8>> {
         self.alpha_png
@@ -171,20 +179,40 @@ impl Frame {
             .or_else(|| encode_png(wic, self.w as u32, self.h as u32, &self.bgr()[40..], false))
     }
     fn from_png(wic: &IWICImagingFactory, bytes: &[u8], budget: usize) -> Option<Self> {
+        Self::from_encoded(wic, bytes, budget, true)
+    }
+    fn from_encoded(wic: &IWICImagingFactory, bytes: &[u8], budget: usize, png_only: bool) -> Option<Self> {
         unsafe {
             let stream = SHCreateMemStream(Some(bytes))?;
             let decoder = wic
                 .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
                 .ok()?;
-            if decoder.GetContainerFormat().ok()? != GUID_ContainerFormatPng {
+            let format = decoder.GetContainerFormat().ok()?;
+            if (png_only && format != GUID_ContainerFormatPng)
+                || ![GUID_ContainerFormatPng, GUID_ContainerFormatJpeg, GUID_ContainerFormatGif, GUID_ContainerFormatBmp].contains(&format) {
                 return None;
             }
             let source = decoder.GetFrame(0).ok()?;
             let (mut w, mut h) = (0, 0);
             source.GetSize(&mut w, &mut h).ok()?;
-            if w > 32768 || h > 32768 || 54 + 4 * w as usize * h as usize > budget {
+            if w == 0 || h == 0 || w > 32768 || h > 32768 || u64::from(w) * u64::from(h) > 64_000_000 {
                 return None;
             }
+            let original = (w, h);
+            let scaled = u64::from(w) * u64::from(h) > 8 * 1024 * 1024;
+            let source: IWICBitmapSource = if scaled {
+                // Keep full-quality PNG data for export without allocating an
+                // unbounded decoded image on the window thread or in history.
+                let pixels = budget.checked_sub(bytes.len() + 54)?.min(32 * 1024 * 1024) / 4;
+                if pixels == 0 { return None; }
+                let ratio = (pixels as f64 / (w as f64 * h as f64)).sqrt().min(1.);
+                w = (w as f64 * ratio).floor().max(1.) as u32;
+                h = (h as f64 * ratio).floor().max(1.) as u32;
+                let scaler = wic.CreateBitmapScaler().ok()?;
+                scaler.Initialize(&source, w, h, WICBitmapInterpolationModeFant).ok()?;
+                scaler.cast().ok()?
+            } else { source.cast().ok()? };
+            if 54 + 4 * w as usize * h as usize > budget { return None; }
             let mut frame = Frame::new(w as i32, h as i32)?;
             let conv = wic.CreateFormatConverter().ok()?;
             conv.Initialize(
@@ -197,7 +225,10 @@ impl Frame {
             )
             .ok()?;
             conv.CopyPixels(std::ptr::null(), w * 4, &mut frame.bytes[54..]).ok()?;
-            if frame.bytes[54..].chunks_exact(4).any(|p| p[3] != 255) {
+            if scaled && format == GUID_ContainerFormatPng {
+                frame.alpha_png = Some(bytes.to_vec());
+                frame.original_size = Some(original);
+            } else if frame.bytes[54..].chunks_exact(4).any(|p| p[3] != 255) {
                 let transparent = encode_png(wic, w, h, &frame.bytes[54..], true)?;
                 if frame.bytes.len() + transparent.len() > budget {
                     return None;
@@ -723,7 +754,7 @@ impl Picture {
         let thumb = gfx.thumbnail(frame.preview_bytes(), 112).ok();
         Self {
             thumb,
-            label: format!("{kind}   {} × {}", frame.w, frame.h),
+            label: { let (w,h) = frame.original_size.unwrap_or((frame.w as u32,frame.h as u32)); format!("{kind}   {w} × {h}") },
             frame,
         }
     }
@@ -790,6 +821,8 @@ pub struct Pictures {
     exports: Vec<DragPng>,
     pending: Option<(Frame, ClipboardImage)>,
     retries: u32,
+    rich: Option<crate::background::Latest<rich::Request, rich::Response>>,
+    rich_seq: Option<u32>,
 }
 impl Pictures {
     fn take_retry(&mut self, current: u32) -> Option<(u32, usize)> {
@@ -863,6 +896,7 @@ impl App {
                         w,
                         h,
                         alpha_png: None,
+                        original_size: None,
                     },
                     "图片",
                 ),
@@ -951,6 +985,10 @@ impl App {
     }
     pub fn on_clipboard(&mut self) {
         let seq = unsafe { GetClipboardSequenceNumber() };
+        if self.pictures.rich_seq == Some(seq) { return; }
+        if self.pictures.rich_seq.take().is_some() {
+            if let Some(worker) = &mut self.pictures.rich { worker.cancel(); }
+        }
         if self.pictures.incoming.is_some_and(|(s, _)| s == seq) {
             return;
         }
@@ -982,6 +1020,35 @@ impl App {
                 return;
             }
             if let Some(text) = sys::clipboard_text(self.hwnd).filter(|s| !s.trim().is_empty()) {
+                if rich::is_dispimg(&text) {
+                    let current = unsafe { GetClipboardSequenceNumber() };
+                    if current != seq {
+                        // A delayed text provider may advance the sequence.
+                        // Read a consistent snapshot on the next notification.
+                        self.pictures.incoming = Some((current, 0));
+                        self.set_timer(T_CLIP_RETRY, 40);
+                        return;
+                    }
+                    // Prefer actual image data, then the bounded KDocs HTML
+                    // snapshot. Never retain a network reference as the image.
+                    if let Some(image) = Frame::clipboard_image(self.hwnd, &self.gfx.wic, seq) {
+                        self.finish_image_read(seq, attempt, false, Some(image));
+                        return;
+                    }
+                    if let Some((html, rendered)) = rich::snapshot(self.hwnd, seq) {
+                        if self.pictures.rich.is_none() {
+                            self.pictures.rich = crate::background::Latest::new(self.hwnd, WM_RICH_READY, rich::convert);
+                        }
+                        if let Some(worker) = &mut self.pictures.rich {
+                            self.pictures.rich_seq = Some(rendered);
+                            worker.submit(rich::Request { seq: rendered, attempt, text, html });
+                            return;
+                        }
+                    }
+                    // KDocs may publish the formula before its HTML image data,
+                    // or another clipboard listener may briefly hold the lock.
+                    if self.defer_rich_clipboard(seq, attempt) { return; }
+                }
                 self.receive_clip_text(text);
                 return;
             }
@@ -993,10 +1060,42 @@ impl App {
             && !named(w!("PNG"))
             && !named(w!("image/png"))
         {
+            if has(13) || named(w!("HTML Format")) {
+                self.finish_image_read(seq, attempt, false, None);
+            }
             return;
         }
         let image = Frame::clipboard_image(self.hwnd, &self.gfx.wic, seq);
         self.finish_image_read(seq, attempt, screenshot, image);
+    }
+
+    pub fn on_rich_clipboard_ready(&mut self) {
+        let result = self.pictures.rich.as_mut().and_then(|w| w.poll());
+        if let Some(result) = result {
+            self.finish_rich_clipboard(result, unsafe { GetClipboardSequenceNumber() }, sys::clipboard_excluded());
+        }
+    }
+
+    fn finish_rich_clipboard(&mut self, result: rich::Response, current: u32, excluded: bool) {
+        if self.pictures.rich_seq != Some(result.seq) { return; }
+        self.pictures.rich_seq = None;
+        if current != result.seq || excluded || self.pictures.saved_seq == Some(current) { return; }
+        if let Some((frame, png)) = result.image {
+            self.pictures.received_seq = Some(current);
+            self.add_picture(frame, "金山文档图片", Some(&png));
+        } else if !self.defer_rich_clipboard(current, result.attempt) {
+            self.pictures.received_seq = Some(current);
+            self.receive_clip_text(result.text);
+        }
+    }
+
+    fn defer_rich_clipboard(&mut self, seq: u32, attempt: usize) -> bool {
+        let Some(delay) = rich::retry_delay(attempt) else { return false; };
+        // Re-read CF_HTML on a timer so delayed data can settle, then download
+        // in the worker again. New clipboard content cancels this timer path.
+        self.pictures.incoming = Some((seq, attempt + 1));
+        self.set_timer(T_CLIP_RETRY, delay);
+        true
     }
 
     fn finish_image_read(&mut self, seq: u32, attempt: usize, screenshot: bool, image: Option<(Frame, u32)>) {
