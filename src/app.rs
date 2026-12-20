@@ -5534,7 +5534,8 @@ mod preview {
         app.quick_capture();
         app.paste_editor_text(window.0, "快捷键新建");
         app.on_char(0x0d);
-        assert_eq!(store::load_todos()[1].text, "快捷键新建");
+        assert_eq!(store::load_todos()[0].text, "快捷键新建");
+        assert_eq!(store::load_todos()[1].text, "新增😀待办");
 
         for (page, search) in [(Page::Clipboard, Act::ClipSearch), (Page::Shelf, Act::ShelfSearch), (Page::Apps, Act::AppSearch)] {
             app.picking = page == Page::Apps;
@@ -5616,13 +5617,13 @@ mod preview {
         app.on_char(0x0d);
         assert!(!app.expanded);
         let tasks = store::load_todos();
-        assert_eq!(tasks.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["已有任务", "新增任务"]);
+        assert_eq!(tasks.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["新增任务", "已有任务"]);
 
         app.set_expanded(true);
         app.sw = Spring::new(EXP_W);
         app.sh = Spring::new(app.page.expanded_height());
         app.render();
-        let focus = app.rect_of(Act::TodoFocus(0)).unwrap();
+        let focus = app.rect_of(Act::TodoFocus(1)).unwrap();
         assert!(app.rect_of(Act::TimerToggle).is_none());
         app.on_lbutton_down(focus.cx().round() as i32, focus.cy().round() as i32);
         assert_eq!(app.page, Page::Today);
@@ -5631,7 +5632,7 @@ mod preview {
         app.render();
         assert!(app.rect_of(Act::TimerToggle).is_some());
         assert!(app.rect_of(Act::TodoAdd).is_none());
-        app.do_act(Act::TodoDel(0), 0.0);
+        app.do_act(Act::TodoDel(1), 0.0);
         assert_eq!(app.timer_task(), None);
         assert!(app.timer_running());
         app.do_act(Act::TimerReset, 0.0);
@@ -6317,16 +6318,18 @@ mod preview {
             a.finish_entry(true,false);
         }
         assert_eq!(store::load_todos().len(),10);
-        assert_eq!(a.todo_row,5);
+        assert_eq!(a.todo_row,0);
+        assert_eq!(a.todos[0].text,"事项 9");
         assert!(a.todo_undo.is_none());
+        a.todo_row=5;
         a.timer_todo=Some(6);
         a.todos[6].schedule=crate::extras::Schedule{due:1900000020,repeat:2,notified:false};
         drag(&mut a,Act::TodoEdit(6),Act::TodoEdit(8));
-        assert_eq!(a.timer_task(),Some("事项 6"));
+        assert_eq!(a.timer_task(),Some("事项 3"));
         assert_eq!(store::load_todos()[8].schedule.repeat,2);
         a.do_act(Act::TodoDel(5),0.);
         a.do_act(Act::TodoUndo,0.);
-        assert_eq!(a.timer_task(),Some("事项 6"));
+        assert_eq!(a.timer_task(),Some("事项 3"));
         a.do_act(Act::TodoToggle(7),0.);
         assert_eq!(a.todo_items().count(),9);
         a.do_act(Act::TodoExpand,0.);

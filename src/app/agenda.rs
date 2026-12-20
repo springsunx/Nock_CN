@@ -275,12 +275,14 @@ impl App {
                 t.schedule = schedule;
             }
         } else {
-            self.todos.push(Todo {
+            self.todos.insert(0, Todo {
                 text,
                 schedule,
                 done: false,
             });
-            self.todo_row = self.todos.iter().filter(|t| !t.done).count().saturating_sub(TODO_ROWS);
+            self.todo_row = 0;
+            self.timer_todo = self.timer_todo.map(|index| index + 1);
+            if let Some((index, _)) = self.todo_undo.as_mut() { *index += 1; }
         }
         store::save_todos(&self.todos);
         true
@@ -289,6 +291,52 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "native app state and isolated NOCK_TEST_APPDATA"]
+    fn new_todos_are_prepended_without_changing_focus_edit_or_undo_targets() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile));
+        unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+        app.page = Page::Todo;
+        app.todos = (0..8).map(|n| Todo { text: format!("原有待办 {n}"), done: false, schedule: Default::default() }).collect();
+        app.timer_todo = Some(4);
+        app.todo_undo = Some((2, Todo { text: "删除后待恢复".into(), done: false, schedule: Default::default() }));
+        app.todo_row = 3;
+        app.entering = Some("   ".encode_utf16().collect());
+        assert!(!app.save_todo());
+        assert_eq!(app.todos.len(), 8);
+        app.entering = Some("新待办甲".encode_utf16().collect());
+        assert!(app.save_todo());
+        assert_eq!(app.todo_row, 0);
+        assert_eq!(app.todos[0].text, "新待办甲");
+        assert_eq!(app.todos[1].text, "原有待办 0");
+        assert_eq!(app.timer_task(), Some("原有待办 4"));
+        assert_eq!(app.todo_undo.as_ref().unwrap().0, 3);
+        app.draft.index = Some(2);
+        app.entering = Some("编辑原有待办".encode_utf16().collect());
+        assert!(app.save_todo());
+        assert_eq!(app.todos[0].text, "新待办甲");
+        assert_eq!(app.todos[2].text, "编辑原有待办");
+        app.draft = Draft::default();
+        app.entering = Some("新待办乙".encode_utf16().collect());
+        assert!(app.save_todo());
+        assert_eq!(app.todos[0].text, "新待办乙");
+        assert_eq!(app.todos[1].text, "新待办甲");
+        assert_eq!(app.timer_task(), Some("原有待办 4"));
+        app.undo_task();
+        assert_eq!(app.todos[4].text, "删除后待恢复");
+        assert_eq!(app.timer_task(), Some("原有待办 4"));
+        assert_eq!(store::load_todos()[0].text, "新待办乙");
+        app.finish_entry(false, false);
+        app.begin_todo(None, false);
+        app.entering = Some("取消的新待办".encode_utf16().collect());
+        app.finish_entry(false, false);
+        assert_eq!(app.todos.len(), 11);
+        assert_eq!(app.todos[0].text, "新待办乙");
+        drop(app);
+        unsafe { windows::Win32::System::Com::CoUninitialize(); }
+    }
     #[test]
     fn countdown_fields_and_input() {
         let mut c = Countdown {
