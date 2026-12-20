@@ -1,11 +1,32 @@
 use super::*;
-use viewer::{Action, Viewer};
+use viewer::{Action, Viewer, FileData};
+pub(super) const WM_READY: u32 = WM_APP + 48;
+pub(super) enum Source { File(String), Picture(Vec<u8>) }
+pub(super) type Loader = crate::background::Latest<Source, FileData>;
+fn load(source: Source) -> FileData {
+    match source {
+        Source::File(path) => FileData::read(&path),
+        Source::Picture(bytes) => {
+            let mut data = FileData { title: "剪贴板图片".into(), image: Some(bytes), ..Default::default() };
+            data.prepare(); data
+        }
+    }
+}
 
 fn released_after_hold(start: u32, end: u32) -> bool {
     end.wrapping_sub(start) >= 750
 }
 
 impl App {
+    #[cfg(test)]
+    pub(crate) fn wait_for_preview(&mut self) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        while self.preview_loader.as_ref().is_some_and(Loader::pending) {
+            self.on_preview_ready();
+            assert!(Instant::now() < deadline, "preview did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     pub(crate) fn sync_preview_hook(&mut self) {
         if !self.cfg.shell_preview {
             self.preview_hook = None;
@@ -24,6 +45,7 @@ impl App {
         }
     }
     pub(super) fn close_preview(&mut self) {
+        if let Some(loader) = &mut self.preview_loader { loader.cancel(); }
         if let Some(v) = &self.preview {
             self.preview_rect = Some(v.compact_rect());
         }
@@ -119,6 +141,15 @@ impl App {
             self.close_preview();
         }
     }
+    fn queue_preview(&mut self, source: Source) {
+        if self.preview_loader.is_none() { self.preview_loader = Loader::new(self.hwnd, WM_READY, load); }
+        if let Some(loader) = &mut self.preview_loader { loader.submit(source); }
+    }
+    pub(crate) fn on_preview_ready(&mut self) {
+        let Some(data) = self.preview_loader.as_mut().and_then(Loader::poll) else { return };
+        let Some(current) = &self.preview else { return };
+        self.preview = Viewer::from_file(self.hwnd, current.monitor, data, current.full, current.position, Some(current.compact_rect()));
+    }
     pub(super) fn preview_focus_changed(&mut self) {
         if self.shell_session.as_ref().is_some_and(|s| !s.current()) {
             self.close_preview();
@@ -134,52 +165,29 @@ impl App {
         let Some(at) = self.shelf_indices().position(|i| i == index) else {
             return;
         };
-        let Some(v) = Viewer::file(
-            self.hwnd,
-            self.mon,
-            path,
-            self.prefer_full(),
-            (at + 1, self.shelf_visible_count()),
-            self.preview_rect,
-        ) else {
-            return;
-        };
+        let path = path.clone();
+        let Some(v) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(&path), self.prefer_full(), (at + 1, self.shelf_visible_count()), self.preview_rect) else { return };
+        self.queue_preview(Source::File(path));
         self.cancel_panel_tip();
         self.preview = Some(v);
         self.preview_clip = None;
     }
     pub(super) fn preview_picture(&mut self, index: usize) {
-        if self.entry_search {
-            self.finish_entry(true, false);
-        }
+        if self.entry_search { self.finish_entry(true, false); }
         let view = self.clip_view();
-        let Some(&(key, _)) = view.get(index) else {
-            return;
-        };
-        let Some(p) = self.pictures.items.get(key) else {
-            return;
-        };
-        let mut images = view
-            .iter()
-            .filter(|(k, _)| self.pictures.items.contains_key(*k));
+        let Some(&(key, _)) = view.get(index) else { return };
+        let Some(picture) = self.pictures.items.get(key) else { return };
+        let bytes = picture.frame.preview_bytes().to_vec();
+        let mut images = view.iter().filter(|(key, _)| self.pictures.items.contains_key(*key));
         let count = images.clone().count();
-        let Some(at) = images.position(|&(k, _)| k == key) else {
-            return;
-        };
-        let Some(v) = Viewer::picture(
-            self.hwnd,
-            self.mon,
-            p.frame.preview_bytes(),
-            self.prefer_full(),
-            (at + 1, count),
-            self.preview_rect,
-        ) else {
-            return;
-        };
-        self.preview_clip = Some(key.to_owned());
+        let Some(at) = images.position(|&(current, _)| current == key) else { return };
+        let key = key.to_owned();
+        let Some(viewer) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(""), self.prefer_full(), (at + 1, count), self.preview_rect) else { return };
+        self.queue_preview(Source::Picture(bytes));
+        self.preview_clip = Some(key);
         self.cancel_panel_tip();
         self.focus_panel();
-        self.preview = Some(v);
+        self.preview = Some(viewer);
     }
     pub(super) fn switch_panel_preview(&mut self, hit: Option<Act>) -> bool {
         if self.shell_session.is_some() || self.is_entering() {
@@ -322,6 +330,47 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires isolated NOCK_TEST_APPDATA and native drawing; only temporary preview files are read"]
+    fn async_preview_uses_latest_selection_and_closing_cancels_pending_results() {
+        use windows::Win32::System::Com::*;
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile.clone()));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let root = PathBuf::from(profile);
+        let first = root.join("one.txt"); let second = root.join("two.txt");
+        std::fs::write(&first, "first selection").unwrap();
+        std::fs::write(&second, "latest selection").unwrap();
+        let mut app = App::new(HWND::default(), 1.).unwrap();
+        app.shelf = vec![first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned()];
+        app.show_shelf_file(0); app.show_shelf_file(1);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.preview_loader.as_ref().is_some_and(Loader::pending) {
+            app.on_preview_ready();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let view = app.preview.as_ref().unwrap();
+        assert_eq!(view.path, app.shelf[1]);
+        assert!(view.lines.iter().any(|line| line.contains("latest selection")));
+        app.show_shelf_file(0); app.close_preview();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        app.on_preview_ready();
+        assert!(app.preview.is_none());
+        // Picture decoding uses the same worker and returns CPU pixels.
+        let bytes = std::fs::read("assets/icon256.png").unwrap();
+        app.preview = Viewer::from_file(app.hwnd, app.mon, FileData::loading(""), false, (1, 1), None);
+        app.queue_preview(Source::Picture(bytes));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.preview_loader.as_ref().is_some_and(Loader::pending) {
+            app.on_preview_ready();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.preview.as_ref().unwrap().has_image());
+        drop(app);
+        unsafe { CoUninitialize(); }
+    }
     #[test]
     fn quick_tap_and_hold_use_message_time_even_when_decoding_is_slow() {
         assert!(!released_after_hold(400, 1149));

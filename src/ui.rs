@@ -1711,7 +1711,7 @@ fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         };
         let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
         let tile = a.shelf_tiles.get(slot);
-        let kind = tile.map_or("文件", |tile| tile.kind);
+        let kind = tile.map_or("正在加载", |tile| tile.kind);
         if a.reorder_target(act){g.stroke_rrect(rect,radius,a.accent.fade(ca),1.8);}
         if list {
             let well = Rect::new(ic.x - 3.0, ic.y - 3.0, 22.0, 22.0);
@@ -1722,7 +1722,7 @@ fn page_shelf(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         }
         match tile.and_then(|tile| tile.icon.as_ref()) {
             Some(bmp) => g.draw_bitmap(bmp, ic, 0.0, ca),
-            None => g.icon('\u{E8A5}', ic, if list { &f.icon14 } else { &f.icon22 }, T2.fade(ca)),
+            None => g.icon(if kind == "正在加载" { '\u{E916}' } else if kind == "文件夹" { '\u{E8B7}' } else { '\u{E8A5}' }, ic, if list { &f.icon14 } else { &f.icon22 }, (if kind == "文件夹" { C_GOLD } else { T2 }).fade(ca)),
         }
         g.text(name, text_rect, if list { &f.small } else { &f.tiny }, (if kind=="失效"{C_PINK}else{T1}).fade(ca), align);
         if let Some(actions) = actions {

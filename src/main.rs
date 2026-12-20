@@ -16,6 +16,10 @@ mod notice;
 #[cfg(windows)]
 mod alarm_visual;
 #[cfg(windows)]
+mod background;
+#[cfg(windows)]
+mod icon_work;
+#[cfg(windows)]
 mod forms;
 #[cfg(windows)]
 mod extras;

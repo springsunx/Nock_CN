@@ -8,20 +8,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
 use std::time::Instant;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+#[cfg(test)]
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{
-    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
-};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::App;
@@ -41,6 +37,8 @@ use search::pipe;
 pub(crate) const WM_RESULTS: u32 = WM_APP + 43;
 /// Posted by the icon worker after each file icon has been extracted.
 pub(crate) const WM_ICONS: u32 = WM_APP + 44;
+pub(crate) const WM_RUN: u32 = WM_APP + 51;
+pub(crate) const WM_PREVIEW_DATA: u32 = WM_APP + 50;
 
 // logical pixels; multiplied by the monitor scale when used
 const W: f32 = 580.0;
@@ -80,7 +78,7 @@ const TIP_H: f32 = 24.0;
 const SEARCH_HINT: &str = "搜索文件、应用或命令  ·  输入 > 运行";
 const RUN_HINT: &str = "键入程序、文件夹、文档或网站";
 
-static ICONS_DONE: Mutex<Vec<(String, isize)>> = Mutex::new(Vec::new());
+
 
 // ------------------------------------------------------------------ input
 
@@ -418,6 +416,12 @@ mod run {
     /// folder. Empty text: the recent history, every pinned app, then the
     /// common commands (the list scrolls past seven rows).
     pub fn suggest(text: &str, history: &[String], programs: &[String], apps: &[AppEntry]) -> Vec<(String, Src)> {
+        suggest_inner(text, history, programs, apps, true)
+    }
+    pub fn suggest_fast(text: &str, history: &[String], programs: &[String], apps: &[AppEntry]) -> Vec<(String, Src)> {
+        suggest_inner(text, history, programs, apps, false)
+    }
+    fn suggest_inner(text: &str, history: &[String], programs: &[String], apps: &[AppEntry], folders: bool) -> Vec<(String, Src)> {
         let t = text.trim();
         let add = |s: &str, src: Src, out: &mut Vec<(String, Src)>| {
             if out.len() < 30 && !out.iter().any(|o| o.0.eq_ignore_ascii_case(s)) {
@@ -482,12 +486,12 @@ mod run {
                 add(k.0, Src::Known(i), &mut out);
             }
         }
-        if let Some((dir, prefix)) = t.trim_start_matches('"').rsplit_once('\\') {
+        if let Some((dir, prefix)) = folders.then(|| t.trim_start_matches('"').rsplit_once('\\')).flatten() {
             let real = expand(&format!("{dir}\\"));
             if let Ok(rd) = std::fs::read_dir(&real) {
                 let pl = prefix.to_lowercase();
                 let mut v: Vec<(bool, String)> = rd
-                    .flatten()
+                    .flatten().take(4096)
                     .filter_map(|e| {
                         let n = e.file_name().to_string_lossy().into_owned();
                         let d = e.file_type().is_ok_and(|t| t.is_dir());
@@ -899,6 +903,8 @@ fn icon_path(p: &str) -> String {
 }
 
 /// Where a result row's icon comes from.
+#[cfg(test)]
+#[allow(dead_code)]
 enum IconRequest {
     /// A file, folder, shortcut or program path (expanded and looked up on PATH).
     File(String),
@@ -911,6 +917,7 @@ enum IconRequest {
 }
 
 /// How a pinned app's target should be turned into an icon, mirroring the Apps page.
+#[cfg(test)]
 fn app_icon_request(target: &str) -> IconRequest {
     let t = target.trim();
     if t.is_empty() {
@@ -925,29 +932,6 @@ fn app_icon_request(target: &str) -> IconRequest {
     match sys::resolve_path(&run::expand(t)) {
         Some(path) => IconRequest::File(path.to_string_lossy().into_owned()),
         None => IconRequest::Badge,
-    }
-}
-
-unsafe fn file_icon_handle(path: &str) -> isize {
-    let w = HSTRING::from(path);
-    let mut sfi = SHFILEINFOW::default();
-    let size = std::mem::size_of::<SHFILEINFOW>() as u32;
-    let mut r = SHGetFileInfoW(&w, FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut sfi), size, SHGFI_ICON | SHGFI_LARGEICON);
-    if r == 0 || sfi.hIcon.is_invalid() {
-        // no icon of its own (unregistered type, vanished file): the generic one for that extension
-        sfi = SHFILEINFOW::default();
-        r = SHGetFileInfoW(
-            &w,
-            FILE_FLAGS_AND_ATTRIBUTES(0x80),
-            Some(&mut sfi),
-            size,
-            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
-        );
-    }
-    if r == 0 || sfi.hIcon.is_invalid() {
-        0
-    } else {
-        sfi.hIcon.0 as isize
     }
 }
 
@@ -1013,6 +997,8 @@ fn launch_request(owner: HWND, request: &LaunchRequest) -> bool {
     ok
 }
 
+type RunWorker = crate::background::Latest<(String, Vec<store::AppEntry>), (Vec<String>, Vec<(String, run::Src)>)>;
+
 pub struct Launcher {
     pub hwnd: HWND,
     gfx: Option<Gfx>,
@@ -1035,6 +1021,11 @@ pub struct Launcher {
     apps: Vec<store::AppEntry>,
     icons: HashMap<String, Option<ID2D1Bitmap>>,
     icon_pending: HashSet<String>,
+    icon_worker: Option<crate::icon_work::Worker>,
+    icon_rows: Vec<String>,
+    run_worker: Option<RunWorker>,
+    run_query: Option<String>,
+    preview_worker: Option<crate::background::Latest<String, crate::app::viewer::FileData>>,
     notice: Option<String>,
     // geometry and animation (height/slide in physical pixels)
     x: i32,
@@ -1096,6 +1087,10 @@ impl Launcher {
     /// Reload pinned apps from disk, dropping cached app icons so edits made on
     /// the Apps page (new target or custom icon) show up in Run mode.
     fn reload_apps(&mut self) {
+        self.run_query = None;
+        self.icon_pending.clear();
+        self.icon_rows.clear();
+        if let Some(worker) = &mut self.icon_worker { worker.cancel(); }
         self.apps = store::load_apps();
         let names: Vec<String> = self.apps.iter().map(|a| a.name.clone()).collect();
         self.icons.retain(|k, _| !names.contains(k));
@@ -1124,6 +1119,11 @@ impl Launcher {
             apps: Vec::new(),
             icons: HashMap::new(),
             icon_pending: HashSet::new(),
+            icon_worker: None,
+            icon_rows: Vec::new(),
+            run_worker: None,
+            run_query: None,
+            preview_worker: None,
             notice: None,
             x: 0,
             x_f: 0.0,
@@ -1449,11 +1449,11 @@ impl App {
         l.menu_open = false;
         l.tracking = false;
         if run {
-            l.programs = run::programs();
+            l.programs.clear();
             l.reload_apps();
         }
         let (res, src): (Vec<_>, Vec<_>) = if run {
-            run::suggest("", &run::history(), &[], &l.apps).into_iter().unzip()
+            run::suggest_fast("", &run::history(), &[], &l.apps).into_iter().unzip()
         } else {
             (vec![], vec![])
         };
@@ -1537,6 +1537,7 @@ impl App {
     fn clear_launcher_preview(&mut self) {
         let Some(l) = self.launcher.as_mut() else { return };
         l.preview = None;
+        if let Some(worker) = &mut l.preview_worker { worker.cancel(); }
         unsafe {
             let _ = KillTimer(Some(l.hwnd), T_PREVIEW);
             let _ = KillTimer(Some(l.hwnd), T_PDF);
@@ -1603,6 +1604,10 @@ impl App {
         let pending = preview.pending();
         if let Some(l) = self.launcher.as_mut() {
             l.preview = Some(preview);
+            if l.preview_worker.is_none() {
+                l.preview_worker = crate::background::Latest::new(hwnd, WM_PREVIEW_DATA, |path: String| crate::app::viewer::FileData::read(&path));
+            }
+            if let Some(worker) = &mut l.preview_worker { worker.submit(path); }
             unsafe {
                 if pending {
                     SetTimer(Some(hwnd), T_PDF, 15, None);
@@ -1693,6 +1698,10 @@ impl App {
     pub fn close_launcher_now(&mut self) {
         self.close_launcher();
         let Some(l) = self.launcher.as_mut() else { return };
+        l.run_query = None;
+        if let Some(worker) = &mut l.run_worker { worker.cancel(); }
+        if let Some(worker) = &mut l.icon_worker { worker.cancel(); }
+        if let Some(worker) = &mut l.preview_worker { worker.cancel(); }
         l.open = false;
         l.row_clicks.cancel();
         l.alpha = 0.0;
@@ -1729,6 +1738,10 @@ impl App {
         if l.run || l.input.units.is_empty() {
             l.history.set_prefill(false);
         }
+        l.run_query = None;
+        if let Some(worker) = &mut l.run_worker { worker.cancel(); }
+        if let Some(worker) = &mut l.icon_worker { worker.cancel(); }
+        if let Some(worker) = &mut l.preview_worker { worker.cancel(); }
         l.open = false;
         l.alpha_to = 0.0;
         l.row_clicks.cancel();
@@ -1800,9 +1813,9 @@ impl App {
             let _ = KillTimer(Some(l.hwnd), T_TIP);
         }
         if run {
-            l.programs = run::programs();
+            l.programs.clear();
             l.reload_apps();
-            let (res, src): (Vec<_>, Vec<_>) = run::suggest("", &run::history(), &[], &l.apps).into_iter().unzip();
+            let (res, src): (Vec<_>, Vec<_>) = run::suggest_fast("", &run::history(), &[], &l.apps).into_iter().unzip();
             l.results = res;
             l.run_src = src;
         } else {
@@ -1946,113 +1959,83 @@ impl App {
     }
 
     fn on_launcher_icons(&mut self) {
-        let done = std::mem::take(&mut *ICONS_DONE.lock().unwrap());
-        if done.is_empty() {
-            return;
-        }
         let Some(l) = self.launcher.as_mut() else { return };
-        l.icon_pending.retain(|p| !done.iter().any(|(d, _)| d == p));
-        let Launcher { gfx, icons, .. } = l;
-        if let Some(g) = gfx.as_ref() {
-            for (p, h) in done {
-                let bmp = if h != 0 {
-                    let icon = HICON(h as *mut _);
-                    let b = g.bitmap_from_hicon(icon).ok();
-                    unsafe {
-                        let _ = DestroyIcon(icon);
-                    }
-                    b
-                } else {
-                    None
-                };
-                icons.insert(p, bmp);
-            }
-        } else {
-            for (_, h) in done {
-                if h != 0 {
-                    unsafe {
-                        let _ = DestroyIcon(HICON(h as *mut _));
-                    }
-                }
+        let Some(tiles) = l.icon_worker.as_mut().and_then(crate::icon_work::Worker::poll) else { return };
+        l.icon_pending.clear();
+        if let Some(g) = &l.gfx {
+            for (row, tile) in l.icon_rows.iter().zip(tiles) {
+                let bitmap = tile.image.as_ref().and_then(|image| g.bitmap_from_raster(image).ok());
+                l.icons.insert(row.clone(), bitmap);
             }
         }
         self.render_launcher();
     }
-
     fn ensure_icons(&mut self) {
         let Some(l) = self.launcher.as_mut() else { return };
-        if l.icons.len() > 300 {
-            l.icons.clear();
-            l.icon_pending.clear();
+        if !l.open { return; }
+        if l.icons.len() > 300 { l.icons.clear(); l.icon_pending.clear(); }
+        let mut keys = Vec::new();
+        for (index, path) in l.results.iter().enumerate().skip(l.top).take(l.rows_visible()) {
+            if quick::split(path).is_some() || l.icons.contains_key(path) { continue; }
+            let app = match l.run.then(|| l.run_src.get(index)).flatten() { Some(run::Src::App(i)) => l.apps.get(*i), _ => None };
+            let key = if let Some(app) = app { crate::icon_work::Key::app(app) }
+                else { crate::icon_work::Key::file(icon_path(path)) };
+            keys.push((path.clone(), key));
         }
-        let mut need: Vec<(String, IconRequest)> = Vec::new();
-        let mut settled: Vec<String> = Vec::new();
-        let visible = l.rows_visible();
-        for (i, p) in l.results.iter().enumerate().skip(l.top).take(visible) {
-            if quick::split(p).is_some() {
-                continue;
-            }
-            if l.icons.contains_key(p) || l.icon_pending.contains(p) {
-                continue;
-            }
-            // A pinned app row is the app's name: its icon comes from its custom
-            // icon or, failing that, from its target.
-            let app = match l.run.then(|| l.run_src.get(i)).flatten() {
-                Some(run::Src::App(j)) => l.apps.get(*j),
-                _ => None,
-            };
-            if let Some(a) = app {
-                if !a.icon.is_empty() {
-                    let bmp = l.gfx.as_ref().and_then(|g| crate::icons::custom_bitmap(g, &a.icon));
-                    if let Some(bmp) = bmp {
-                        l.icons.insert(p.clone(), Some(bmp));
-                        continue;
-                    }
-                }
-            }
-            let req = match app {
-                Some(a) => app_icon_request(&a.target),
-                None => IconRequest::File(icon_path(p)),
-            };
-            match req {
-                // Drawn as a badge or glyph, no bitmap to extract.
-                IconRequest::Badge | IconRequest::Hotkey => settled.push(p.clone()),
-                req => {
-                    l.icon_pending.insert(p.clone());
-                    need.push((p.clone(), req));
-                }
-            }
-        }
-        for p in settled {
-            l.icons.insert(p, None);
-        }
-        if need.is_empty() {
+        let visible: HashSet<_> = keys.iter().map(|(path, _)| path.clone()).collect();
+        if visible.is_empty() || visible == l.icon_pending { return; }
+        l.icon_pending = visible;
+        if l.icon_worker.is_none() { l.icon_worker = crate::icon_work::worker(l.hwnd, WM_ICONS); }
+        // Carry each row's identity separately from the target used for extraction.
+        // The worker returns tiles in the same order; current request owns this map.
+        l.icon_rows = keys.iter().map(|(path, _)| path.clone()).collect();
+        if let Some(worker) = &mut l.icon_worker { worker.submit(keys.into_iter().map(|(_, key)| key).collect()); }
+    }
+    fn ensure_run_suggestions(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        if !l.open || !l.run {
+            l.run_query = None;
+            if let Some(worker) = &mut l.run_worker { worker.cancel(); }
             return;
         }
-        let hw = l.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
-            for (p, req) in need {
-                let icon = unsafe {
-                    match req {
-                        IconRequest::File(path) => file_icon_handle(&path),
-                        // SHGetFileInfoW on a bare `shell:...` string only yields the
-                        // generic document icon; resolve it through the shell namespace.
-                        IconRequest::Shell(name) => sys::shell_icon(&name).map_or(0, |i| i.0 as isize),
-                        _ => 0,
-                    }
-                };
-                ICONS_DONE.lock().unwrap().push((p, icon));
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_ICONS, WPARAM(0), LPARAM(0));
-                }
-            }
-            unsafe {
-                CoUninitialize();
-            }
-        });
+        let query = String::from_utf16_lossy(&l.input.units);
+        if l.run_query.as_deref() == Some(&query) { return; }
+        l.run_query = Some(query.clone());
+        if l.run_worker.is_none() {
+            let mut cache: Option<(Instant, Vec<String>)> = None;
+            l.run_worker = crate::background::Latest::new(l.hwnd, WM_RUN, move |(query, apps): (String, Vec<store::AppEntry>)| {
+                if cache.as_ref().is_none_or(|(at, _)| at.elapsed().as_secs() >= 60) { cache = Some((Instant::now(), run::programs())); }
+                let programs = &cache.as_ref().unwrap().1;
+                (programs.clone(), run::suggest(&query, &run::history(), programs, &apps))
+            });
+        }
+        if let Some(worker) = &mut l.run_worker { worker.submit((query, l.apps.clone())); }
+    }
+    fn on_run_suggestions(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        let Some((programs, rows)) = l.run_worker.as_mut().and_then(crate::background::Latest::poll) else { return };
+        if !l.open || !l.run { return; }
+        l.programs = programs;
+        let (results, sources): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        if l.results == results && l.run_src == sources { return; }
+        let selected = l.result_focused.then(|| l.results.get(l.sel).cloned()).flatten();
+        let first = l.results.get(l.top).cloned();
+        l.results = results; l.run_src = sources;
+        l.sel = selected.and_then(|path| l.results.iter().position(|p| *p == path)).unwrap_or(0);
+        l.top = first.and_then(|path| l.results.iter().position(|p| *p == path)).unwrap_or(0).min(l.results.len().saturating_sub(l.rows_visible()));
+        l.sel_f = l.sel as f32 - l.top as f32;
+        l.row_clicks.cancel(); l.press_row = None; l.press_pos = None;
+        l.target_h = l.target_height();
+        self.start_launcher_anim(); self.render_launcher();
+    }
+    fn on_launcher_preview_data(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        let Some(data) = l.preview_worker.as_mut().and_then(crate::background::Latest::poll) else { return };
+        let (Some(preview), Some(gfx)) = (&mut l.preview, &l.gfx) else { return };
+        if !l.open || preview.path != data.path { return; }
+        preview.apply(data, gfx);
+        if preview.pending() { unsafe { SetTimer(Some(l.hwnd), T_PDF, 15, None); } }
+        self.render_launcher();
     }
 
     fn launcher_text_changed(&mut self) {
@@ -2080,7 +2063,7 @@ impl App {
             l.input = InputText::new(&rest);
             l.history_pending = false;
             l.history.set_prefill(false);
-            l.programs = run::programs();
+            l.programs.clear();
             l.reload_apps();
             l.results.clear();
             l.run_src.clear();
@@ -2091,7 +2074,7 @@ impl App {
         if l.run {
             l.history.set_prefill(false);
             let query = String::from_utf16_lossy(&l.input.units);
-            let (res, src): (Vec<_>, Vec<_>) = run::suggest(&query, &run::history(), &l.programs, &l.apps).into_iter().unzip();
+            let (res, src): (Vec<_>, Vec<_>) = run::suggest_fast(&query, &run::history(), &l.programs, &l.apps).into_iter().unzip();
             l.results = res;
             l.run_src = src;
             l.top = 0;
@@ -2536,7 +2519,7 @@ impl App {
         l.press_row = None;
         l.press_pos = None;
         run::forget(&line);
-        let (res, src): (Vec<_>, Vec<_>) = run::suggest("", &run::history(), &l.programs, &l.apps).into_iter().unzip();
+        let (res, src): (Vec<_>, Vec<_>) = run::suggest_fast("", &run::history(), &l.programs, &l.apps).into_iter().unzip();
         l.results = res;
         l.run_src = src;
         l.sel = l.sel.min(l.results.len().saturating_sub(1));
@@ -3098,6 +3081,7 @@ impl App {
     }
 
     fn render_launcher(&mut self) {
+        self.ensure_run_suggestions();
         self.ensure_icons();
         let accent = self.accent;
         let preview_on = self.cfg.search_preview;
@@ -3604,6 +3588,8 @@ impl App {
                 self.on_launcher_results();
                 LRESULT(0)
             }
+            m if m == WM_RUN => { self.on_run_suggestions(); LRESULT(0) }
+            m if m == WM_PREVIEW_DATA => { self.on_launcher_preview_data(); LRESULT(0) }
             m if m == WM_ICONS => {
                 self.on_launcher_icons();
                 LRESULT(0)
@@ -3616,6 +3602,53 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires isolated NOCK_TEST_APPDATA and native drawing; completion reads only temporary folders"]
+    fn async_run_completion_applies_only_latest_query() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile.clone()));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let root = PathBuf::from(profile);
+        std::fs::create_dir_all(root.join("one")).unwrap();
+        std::fs::create_dir_all(root.join("two")).unwrap();
+        std::env::set_var("PATH", &root);
+        let mut app = App::new(HWND::default(), 1.).unwrap();
+        let mut launcher = Launcher::new(HWND::default());
+        launcher.open = true; launcher.run = true;
+        launcher.input = InputText::new(&format!("{}\\o", root.display()));
+        app.launcher = Some(launcher);
+        app.ensure_run_suggestions();
+        let query = format!("{}\\t", root.display());
+        app.launcher.as_mut().unwrap().input = InputText::new(&query);
+        app.ensure_run_suggestions();
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        while app.launcher.as_ref().unwrap().run_worker.as_ref().unwrap().pending() {
+            app.on_run_suggestions();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let launcher = app.launcher.as_ref().unwrap();
+        assert_eq!(String::from_utf16_lossy(&launcher.input.units), query);
+        assert!(launcher.results.iter().any(|p| p.ends_with("\\two\\")));
+        assert!(!launcher.results.iter().any(|p| p.ends_with("\\one\\")));
+        let icon = root.join("custom.png");
+        std::fs::copy("assets/icon256.png", &icon).unwrap();
+        let launcher = app.launcher.as_mut().unwrap();
+        launcher.apps = vec![store::AppEntry { name: "固定程序".into(), target: "hotkey:Ctrl+K".into(), args: String::new(), icon: icon.to_string_lossy().into_owned() }];
+        launcher.results = vec!["固定程序".into()];
+        launcher.run_src = vec![run::Src::App(0)];
+        launcher.gfx = Some(Gfx::new(580, 500, 1.).unwrap());
+        launcher.icons.clear(); launcher.icon_pending.clear();
+        app.ensure_icons();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.launcher.as_ref().unwrap().icon_worker.as_ref().unwrap().pending() {
+            app.on_launcher_icons();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.launcher.as_ref().unwrap().icons["固定程序"].is_some());
+        drop(app);
+    }
 
     #[test]
     fn administrator_launch_preserves_pinned_paths_arguments_and_working_directory() {
@@ -3896,6 +3929,14 @@ mod tests {
         assert!(matches!(app_icon_request(&exe.to_string_lossy()), IconRequest::File(_)));
         let dir = std::env::temp_dir();
         assert!(matches!(app_icon_request(&dir.to_string_lossy()), IconRequest::File(_)));
+    }
+
+    #[test]
+    fn run_fast_suggestions_never_enumerate_paths() {
+        let path = r"\\unreachable-server\missing\prefix";
+        let rows = run::suggest_fast(path, &[], &[], &[]);
+        assert!(rows.iter().any(|(name, _)| name == path));
+        assert!(rows.iter().all(|(_, src)| !matches!(src, run::Src::Folder)));
     }
 
     #[test]

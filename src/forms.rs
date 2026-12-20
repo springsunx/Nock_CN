@@ -532,6 +532,7 @@ fn icon_library_round_trip() {
         assert!(lib.extract(25).unwrap().bitmap(&gfx).is_some());
         let mut app = crate::app::App::new(HWND::default(), 1.).unwrap();
         app.reload_apps();
+        app.wait_for_icons();
         assert_eq!(app.apps[0].icon, saved.icon);
         assert!(app.app_icons[0].is_some());
         assert!(app.app_icons[1].is_some());
@@ -539,6 +540,7 @@ fn icon_library_round_trip() {
         std::fs::write(&path, b"invalid").unwrap();
         assert!(Location::validate(&saved.icon).is_err());
         app.reload_apps();
+        app.wait_for_icons();
         assert!(app.app_icons[1].is_none());
         assert_eq!(app.apps[0].icon, saved.icon);
     }

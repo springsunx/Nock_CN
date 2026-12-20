@@ -164,9 +164,9 @@ pub(crate) struct Preview {
 }
 
 impl Preview {
-    pub(crate) fn start(path: &str, gfx: &Gfx, pane_w: f32, pane_h: f32, scale: f32) -> Self {
-        let data = FileData::read(path);
-        let mut out = Self {
+    pub(crate) fn start(path: &str, _gfx: &Gfx, pane_w: f32, pane_h: f32, scale: f32) -> Self {
+        let data = FileData::loading(path);
+        Self {
             path: path.into(),
             data,
             source: None,
@@ -180,10 +180,18 @@ impl Preview {
             pan: (0.0, 0.0),
             drag: None,
             scroll: 0,
-        };
+        }
+    }
+    pub(crate) fn apply(&mut self, mut data: FileData, gfx: &Gfx) {
+        data.image = None; // CPU pixels are ready; release the encoded copy.
+        self.pdf = data.document.take();
+        self.data = data;
+        let out = self;
+        let (pane_w, pane_h) = out.pane;
+        let scale = out.scale;
         let pane = Rect::new(0.0, 0.0, pane_w, pane_h);
         if out.data.pdf {
-            match Pdf::open(path) {
+            match out.pdf.take() {
                 Some(mut doc) => {
                     let area = image_area(pane);
                     let fit = fit_rect(area, doc.size.0, doc.size.1);
@@ -200,8 +208,8 @@ impl Preview {
                     out.data.lines = vec!["PDF 无法预览（可能已加密或文件损坏）".into()];
                 }
             }
-        } else if let Some(bytes) = out.data.image.take() {
-            match gfx.image_source(&bytes, 8192) {
+        } else if let Some(image) = out.data.raster.take() {
+            match gfx.source_from_raster(&image) {
                 Ok(src) => {
                     out.original = (src.width as f32, src.height as f32);
                     out.source = Some(src);
@@ -217,7 +225,6 @@ impl Preview {
             let units = (((pane_w - 2.0 * INSET - 16.0) / 6.5).floor() as usize).clamp(24, 80);
             out.data.lines = wrap_lines(&out.data.lines, units);
         }
-        out
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -533,6 +540,46 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires isolated NOCK_TEST_APPDATA and native drawing; only a temporary image is read"]
+    fn search_pane_installs_background_pixels_without_decoding_on_ui() {
+        use windows::Win32::{Foundation::HWND, System::Com::*};
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile.clone()));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let path = std::path::PathBuf::from(profile).join("picture.txt");
+        std::fs::copy("assets/icon256.png", &path).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let mut worker = crate::background::Latest::new(HWND::default(), 0, |path: String| FileData::read(&path)).unwrap();
+        let gfx = Gfx::new(600, 500, 1.).unwrap();
+        let mut pane = Preview::start(&path, &gfx, 520., 450., 1.);
+        assert!(pane.data.loading && pane.source.is_none());
+        worker.submit(path.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut data = loop {
+            if let Some(data) = worker.poll() { break data; }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(data.raster.is_some());
+        data.image = None; // Prove the UI only needs already-decoded pixels.
+        pane.apply(data, &gfx);
+        assert!(pane.source.is_some());
+        gfx.begin(600, 500).unwrap();
+        pane.paint(&gfx, Rect::new(0., 0., 520., 450.), 1., Color::white(1.));
+        gfx.end().unwrap();
+        assert!(pane.bitmap.is_some());
+        let mut damaged = FileData { path: path.clone(), image: Some(b"\x89PNG\r\n\x1a\ninvalid".to_vec()), ..Default::default() };
+        damaged.prepare();
+        assert!(damaged.raster.is_none() && damaged.image.is_some());
+        assert!(damaged.lines[0].contains("图片无法预览"));
+        let mut failure = Preview::start(&path, &gfx, 520., 450., 1.);
+        failure.apply(damaged, &gfx);
+        assert!(failure.source.is_none() && failure.data.lines.iter().any(|line| line.contains("图片无法预览")));
+        drop(failure);
+        drop(pane); drop(gfx); drop(worker);
+        unsafe { CoUninitialize(); }
+    }
 
     #[test]
     fn scrollbar_drag_maps_pointer_to_lines() {

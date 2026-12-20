@@ -1879,12 +1879,30 @@ pub fn resolve_path(target: &str) -> Option<PathBuf> {
         .find(|c| c.exists())
 }
 
+fn shell_file_path(path: &Path) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    // SHGetFileInfo does not accept every spelling supported by std::fs.
+    // absolute() resolves relative components without accessing the disk.
+    let absolute = std::path::absolute(path).ok()?;
+    let mut wide: Vec<u16> = absolute.as_os_str().encode_wide()
+        .map(|ch| if ch == b'/' as u16 { b'\\' as u16 } else { ch }).collect();
+    if wide.starts_with(&[92, 92, 63, 92]) {
+        if wide.get(4..8).is_some_and(|s| matches!(s[0], 85 | 117) && matches!(s[1], 78 | 110) && matches!(s[2], 67 | 99) && s[3] == 92) {
+            wide = [vec![b'\\' as u16; 2], wide[8..].to_vec()].concat();
+        } else if wide.get(5) == Some(&(b':' as u16)) {
+            wide.drain(..4);
+        }
+    }
+    wide.push(0);
+    Some(wide)
+}
+
 pub fn file_icon(path: &Path) -> Option<HICON> {
     unsafe {
-        let w = HSTRING::from(path.as_os_str().to_string_lossy().as_ref());
+        let w = shell_file_path(path)?;
         let mut sfi = SHFILEINFOW::default();
         let r = SHGetFileInfoW(
-            &w,
+            PCWSTR(w.as_ptr()),
             FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&mut sfi),
             std::mem::size_of::<SHFILEINFOW>() as u32,
@@ -1894,6 +1912,35 @@ pub fn file_icon(path: &Path) -> Option<HICON> {
             None
         } else {
             Some(sfi.hIcon)
+        }
+    }
+}
+
+/// Native generic folder icon without reading a folder or traversing a share.
+pub fn folder_icon() -> Option<HICON> {
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        let result = SHGetFileInfoW(w!("folder"), windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY,
+            Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
+        (result != 0 && !info.hIcon.is_invalid()).then_some(info.hIcon)
+    }
+}
+
+#[cfg(test)]
+mod file_icon_path_tests {
+    use super::*;
+    #[test]
+    fn shell_icon_paths_normalize_separators_and_extended_unc_without_io() {
+        for (input, expected) in [
+            (r"D:/文件夹/illustrator", r"D:\文件夹\illustrator"),
+            (r"\\?\D:\文件夹\illustrator", r"D:\文件夹\illustrator"),
+            (r"\\?\UNC\server\share\文件夹", r"\\server\share\文件夹"),
+            (r"\\?\unc\server\share\文件夹", r"\\server\share\文件夹"),
+        ] {
+            let wide = shell_file_path(Path::new(input)).unwrap();
+            assert_eq!(wide.last(), Some(&0));
+            assert_eq!(String::from_utf16(&wide[..wide.len() - 1]).unwrap(), expected);
         }
     }
 }

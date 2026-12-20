@@ -343,12 +343,37 @@ pub(crate) struct FileData {
     pub(crate) title: String,
     pub(crate) info: String,
     pub(crate) image: Option<Vec<u8>>,
+    pub(crate) raster: Option<crate::gfx::Raster>,
+    pub(crate) icon_pixels: Option<crate::gfx::Raster>,
+    pub(crate) document: Option<super::pdf::Pdf>,
+    pub(crate) loading: bool,
     pub(crate) pdf: bool,
     pub(crate) lines: Vec<String>,
     pub(crate) plain: bool,
 }
 impl FileData {
+    pub(crate) fn loading(path: &str) -> Self {
+        Self { path: path.into(), title: Path::new(path).file_name().map_or_else(|| "预览".into(), |s| s.to_string_lossy().into_owned()), lines: vec!["正在读取…".into()], plain: true, loading: true, ..Default::default() }
+    }
     pub(crate) fn read(path: &str) -> Self {
+        let mut data = Self::read_raw(path);
+        data.prepare();
+        data
+    }
+    pub(crate) fn prepare(&mut self) {
+        if self.pdf { self.document = super::pdf::Pdf::open(&self.path); }
+        if let Some(bytes) = &self.image {
+            self.raster = crate::icon_work::decode(bytes);
+            if self.raster.is_none() {
+                self.lines = vec!["图片无法预览（可能已损坏或格式不受支持）".into()];
+            }
+        }
+        if self.image.is_none() && !self.pdf && !self.plain && !self.path.is_empty() {
+            self.icon_pixels = crate::icon_work::load(vec![crate::icon_work::Key::file(self.path.clone())])
+                .pop().and_then(|tile| tile.image.map(|image| (*image).clone()));
+        }
+    }
+    fn read_raw(path: &str) -> Self {
         let p = Path::new(path);
         let mut out = Self {
             path: path.into(),
@@ -580,6 +605,7 @@ impl Viewer {
     pub fn has_image(&self) -> bool {
         self.image.is_some()
     }
+    #[cfg(test)]
     pub fn file(
         owner: HWND,
         monitor: RECT,
@@ -589,20 +615,6 @@ impl Viewer {
         rect: Option<(i32, i32, i32, i32)>,
     ) -> Option<Self> {
         Self::from_file(owner, monitor, FileData::read(path), full, pos, rect)
-    }
-    pub fn picture(
-        owner: HWND,
-        monitor: RECT,
-        bytes: &[u8],
-        full: bool,
-        pos: (usize, usize),
-        rect: Option<(i32, i32, i32, i32)>,
-    ) -> Option<Self> {
-        let data = FileData {
-            title: "剪贴板图片".into(),
-            ..Default::default()
-        };
-        Self::new(owner, monitor, data, Some(bytes), full, pos, rect)
     }
     pub fn from_file(
         owner: HWND,
@@ -642,10 +654,10 @@ impl Viewer {
         let gfx = Gfx::new(bw, bh, dpi).ok()?;
         // PDF pages are rendered asynchronously through Windows.Data.Pdf and then
         // use the same zoom/pan/full-screen image pipeline as ordinary pictures.
-        let mut pdf = None;
+        let pdf = data.document.take();
         let mut pdf_width = 0;
         if data.pdf {
-            if let Some(doc) = super::pdf::Pdf::open(&data.path) {
+            if let Some(doc) = &pdf {
                 let (wlog, hlog) = if full {
                     (w as f32 / dpi, h as f32 / dpi)
                 } else {
@@ -654,38 +666,24 @@ impl Viewer {
                 let fit = image_rect(wlog, hlog, doc.size.0, doc.size.1);
                 let fit_px = (fit.w * dpi).round() as u32;
                 pdf_width = super::pdf::initial_width(fit_px, doc.size);
-                pdf = Some(doc);
             }
         }
-        let source = if pdf.is_some() {
-            None
-        } else {
-            bytes.and_then(|b| gfx.image_source(b, 8192).ok())
-        };
+        let source = data.raster.take().and_then(|image| gfx.source_from_raster(&image).ok())
+            .or_else(|| if data.path.is_empty() && !data.loading { bytes.and_then(|bytes| gfx.image_source(bytes, 8192).ok()) } else { None });
         if data.pdf && pdf.is_none() {
             data.lines = vec!["PDF 无法预览（可能已加密或文件损坏）".into()];
         }
         if pdf.is_some() {
             data.lines = vec!["正在渲染…".into()];
         }
-        if data.path.is_empty() && source.is_none() && pdf.is_none() {
+        if data.path.is_empty() && source.is_none() && pdf.is_none() && !data.loading {
             return None;
         }
         let original = match &pdf {
             Some(doc) => doc.size,
             None => source.as_ref().map_or((1., 1.), |s| (s.width as f32, s.height as f32)),
         };
-        let icon = if source.is_none() && pdf.is_none() && !data.plain && !data.path.is_empty() {
-            sys::file_icon(Path::new(&data.path)).and_then(|ico| {
-                let bitmap = gfx.bitmap_from_hicon(ico).ok();
-                unsafe {
-                    let _ = DestroyIcon(ico);
-                }
-                bitmap
-            })
-        } else {
-            None
-        };
+        let icon = data.icon_pixels.take().and_then(|image| gfx.bitmap_from_raster(&image).ok());
         let hwnd = unsafe {
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
                 .ok()?
@@ -1542,7 +1540,16 @@ mod tests {
             CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap()
         };
         let bounds = RECT { left: 0, top: 0, right: 1200, bottom: 800 };
-        let mut v = Viewer::file(owner, bounds, path.to_string_lossy().as_ref(), false, (1, 1), None).unwrap();
+        let mut worker = crate::background::Latest::new(HWND::default(), 0, |path: String| FileData::read(&path)).unwrap();
+        worker.submit(path.to_string_lossy().into_owned());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let data = loop {
+            if let Some(data) = worker.poll() { break data; }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(data.document.is_some(), "PDF must open on its background worker");
+        let mut v = Viewer::from_file(owner, bounds, data, false, (1, 1), None).unwrap();
         let pump = |v: &mut Viewer| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while v.pdf.as_ref().is_some_and(|p| p.is_pending()) {

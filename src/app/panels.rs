@@ -7,9 +7,6 @@ impl App {
         let matches = crate::shelf::name_matcher(&self.grid_filter);
         self.apps.iter().enumerate().filter(move |(_, e)| self.grid_filter.is_empty() || matches(&e.name))
     }
-    pub(super) fn custom_icon(&self, path: &str) -> Option<ID2D1Bitmap> {
-        crate::icons::custom_bitmap(&self.gfx, path)
-    }
     pub(super) fn edit_launcher(&mut self, index: Option<usize>) {
         if self.entry_search {
             self.finish_entry(true, false);

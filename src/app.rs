@@ -38,6 +38,7 @@ pub(crate) const WM_SHELL_READY: u32 = shell_preview::READY;
 mod agenda;
 mod alarms;
 mod recycle;
+mod icon_jobs;
 mod capture;
 mod history;
 mod archive;
@@ -81,6 +82,8 @@ pub const WM_FRAME: u32 = 0x8000 + 12; // WM_APP + 12
 pub const WM_SHELF_FOLDER: u32 = 0x8000 + 14;
 pub const WM_DISK_SPACE: u32 = 0x8000 + 15;
 pub const WM_RECYCLE_READY: u32 = recycle::WM_READY;
+pub const WM_ICONS_READY: u32 = icon_jobs::WM_READY;
+pub const WM_PREVIEW_READY: u32 = preview_input::WM_READY;
 pub const WM_PREVIEW_CLOSE: u32 = WM_APP + 39;
 
 /// Seconds a page cross-fade takes.
@@ -382,6 +385,7 @@ struct ShelfPress {
     plain: bool,
 }
 
+#[derive(Clone)]
 pub struct ShelfTile {
     pub icon: Option<ID2D1Bitmap>,
     pub kind: &'static str,
@@ -575,6 +579,7 @@ pub struct App {
     // launcher
     pub apps: Vec<AppEntry>,
     pub app_icons: Vec<Option<ID2D1Bitmap>>,
+    icon_jobs: icon_jobs::Jobs,
 
     // tasks
     pub timer_total_s: u32,
@@ -608,6 +613,7 @@ pub struct App {
     pub shelf_pins: HashSet<String>,
     pub shelf_undo: Vec<(usize,String,bool)>,
     preview: Option<viewer::Viewer>,
+    preview_loader: Option<preview_input::Loader>,
     preview_hold: Option<u32>,
     preview_clip: Option<String>,
     /// Last user-chosen compact preview placement `(x, y, w, h)`, remembered
@@ -814,6 +820,7 @@ impl App {
             ignore_clip: None,
             apps: store::load_apps(),
             app_icons: Vec::new(),
+            icon_jobs: Default::default(),
             timer_total_s: 25 * 60,
             cycle: 0,
             cycle_until: None,
@@ -839,6 +846,7 @@ impl App {
                 .unwrap_or_default().lines().map(String::from).collect(),
             shelf_undo: Vec::new(),
             preview: None,
+            preview_loader: None,
             preview_hold: None,
             preview_clip: None,
             preview_rect: None,
@@ -964,6 +972,7 @@ impl App {
         let max_w = ((EXP_W + MARGIN) * scale).ceil() as i32 + 2;
         let max_h = ((TALL_EXP_H + MARGIN) * scale).ceil() as i32 + 2;
         if let Ok(g) = Gfx::new(max_w, max_h, scale) {
+            self.invalidate_shelf_icon_surfaces();
             self.gfx = g;
             self.scale = scale;
             self.load_art();
@@ -3562,30 +3571,6 @@ impl App {
         }
     }
 
-    fn load_app_icons(&mut self) {
-        let (columns, rows) = self.app_grid_shape();
-        self.app_icons = self.grid_items().map(|(_,e)|e)
-            .skip(self.app_grid_start())
-            .take(columns * rows)
-            .map(|e| {
-                if !e.icon.is_empty() {
-                    if let Some(icon)=self.custom_icon(&e.icon) {return Some(icon);}
-                }
-                if Hotkey::is_target(&e.target) { return None; }
-                let icon = if e.target.starts_with("shell:AppsFolder") {
-                    sys::shell_icon(&e.target)?
-                } else {
-                    sys::file_icon(&sys::resolve_path(&e.target)?)?
-                };
-                let bmp = self.gfx.bitmap_from_hicon(icon).ok();
-                unsafe {
-                    let _ = DestroyIcon(icon);
-                }
-                bmp
-            })
-            .collect();
-    }
-
     pub fn app_grid_shape(&self) -> (usize, usize) {
         if self.cfg.app_small_icons { (8, 4) } else { (6, 3) }
     }
@@ -4033,20 +4018,6 @@ impl App {
         true
     }
 
-    fn load_shelf_icons(&mut self) {
-        self.shelf_tiles = self.shelf_visible_items()
-            .map(|(_, p)| {
-                let path = Path::new(p);
-                let icon = sys::file_icon(path).and_then(|handle| {
-                    let bitmap = self.gfx.bitmap_from_hicon(handle).ok();
-                    unsafe { let _ = DestroyIcon(handle); }
-                    bitmap
-                });
-                ShelfTile { icon, kind: if !path.exists() {"失效"}else{crate::shelf::item_type(path)} }
-            })
-            .collect();
-    }
-
     fn shelf_changed(&mut self) {
         self.update_shelf_matches();
         store::save_shelf(&self.shelf);
@@ -4412,23 +4383,6 @@ impl App {
     }
 
     /// Load the icons of the rows the picker is showing (a few at a time, not all 150).
-    pub fn ensure_picker_icons(&mut self) {
-        let ids: Vec<String> = self.app_view().iter().skip(self.app_scroll).take(PICK_ROWS).map(|(_, id)| id.clone()).collect();
-        for id in ids {
-            if self.picker_icons.iter().any(|(k, _)| *k == id) {
-                continue;
-            }
-            let bmp = sys::shell_icon(&format!("shell:AppsFolder\\{id}")).and_then(|icon| {
-                let b = self.gfx.bitmap_from_hicon(icon).ok();
-                unsafe {
-                    let _ = DestroyIcon(icon);
-                }
-                b
-            });
-            self.picker_icons.push((id, bmp));
-        }
-    }
-
     /// The Start-menu list arrived.
     pub fn on_app_list(&mut self) {
         self.app_loading = false;
@@ -5013,9 +4967,11 @@ mod preview {
         a.page = Page::Clipboard;
         a.sh = Spring::new(a.page.expanded_height());
         a.clip_filter = "中文".into();
+        a.entering = Some(a.clip_filter.encode_utf16().collect());
         a.render();
         let clip = a.gfx.caret_rect().unwrap();
         a.clip_filter = "输入框".repeat(30);
+        a.entering = Some(a.clip_filter.encode_utf16().collect());
         a.render();
         let clipped = a.gfx.caret_rect().unwrap();
         assert!(clipped.x > clip.x && clipped.x < EXP_W - 120.0);
@@ -6342,6 +6298,7 @@ mod preview {
         drag(&mut a,Act::Launch(0),Act::Launch(1));
         assert!(a.pending_hotkey.is_none()&&a.expanded);
         assert_eq!(store::load_apps()[0].icon,image);
+        a.wait_for_icons();
         assert!(a.app_icons[0].is_some());
         a.grid_filter="zxjk".into();
         assert_eq!(a.grid_items().next().unwrap().0,0);
@@ -6394,6 +6351,7 @@ mod preview {
         assert_eq!(a.shelf.len(),3);
         a.shelf_selection=vec![1];
         a.shelf_key(VK_SPACE.0, false);
+        a.wait_for_preview();
         assert_eq!(a.preview.as_ref().unwrap().lines[0], "测试文本");
         a.preview_release(a.preview_hold.unwrap().wrapping_add(120));
         assert!(a.preview.is_some());
@@ -6425,6 +6383,7 @@ mod preview {
         a.shelf_key(VK_ESCAPE.0, false);
         assert!(a.preview.is_none() && a.preview_hold.is_none());
         a.shelf_key(VK_F5.0,false);
+        a.wait_for_icons();
         assert!(a.shelf_tiles.iter().any(|t|t.kind=="失效"));
         let b=App::new(HWND::default(),1.).unwrap();
         assert!(b.shelf_pins.contains(&paths[2]));

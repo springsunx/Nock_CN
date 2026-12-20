@@ -187,7 +187,9 @@ pub(crate) fn initial_width(fit_px: u32, size: (f32, f32)) -> u32 {
 }
 
 fn wait<T: Clone + windows::core::RuntimeType>(op: IAsyncOperation<T>) -> Option<T> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
+        if std::time::Instant::now() >= deadline { let _ = op.Cancel(); return None; }
         match op.Status().ok()? {
             AsyncStatus::Started => std::thread::sleep(std::time::Duration::from_millis(1)),
             _ => return op.GetResults().ok(),

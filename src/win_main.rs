@@ -411,6 +411,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == app::WM_SHELF_FOLDER => a.on_shelf_folder_ready(),
         m if m == app::WM_DISK_SPACE => a.on_disk_space_ready(),
         m if m == app::WM_RECYCLE_READY => a.on_recycle_ready(),
+        m if m == app::WM_ICONS_READY => a.on_icons_ready(),
+        m if m == app::WM_PREVIEW_READY => a.on_preview_ready(),
         m if m == desktop_layout::WM_FINISHED => a.on_desktop_layout(),
         m if m == desktop_layout::WM_REFRESH => a.on_desktop_view_refresh(),
         m if m == options::WM_OPEN => options::open(a),
@@ -587,6 +589,9 @@ mod tests {
             ("shelf folder", app::WM_SHELF_FOLDER),
             ("disk space", app::WM_DISK_SPACE),
             ("recycle bin", app::WM_RECYCLE_READY),
+            ("panel icons", app::WM_ICONS_READY),
+            ("panel preview", app::WM_PREVIEW_READY),
+            ("notices", notice::sources::WM_NOTICE),
             ("desktop layout", desktop_layout::WM_FINISHED),
             ("desktop refresh", desktop_layout::WM_REFRESH),
             ("options", options::WM_OPEN),
@@ -608,6 +613,8 @@ mod tests {
             ("preview selection", app::WM_SHELL_READY),
             ("launcher results", launcher::WM_RESULTS),
             ("launcher icons", launcher::WM_ICONS),
+            ("run completion", launcher::WM_RUN),
+            ("search preview data", launcher::WM_PREVIEW_DATA),
         ];
         for (i, (na, a)) in all.iter().enumerate() {
             for (nb, b) in &all[i + 1..] {

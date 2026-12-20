@@ -60,6 +60,30 @@ pub struct ImageSource {
     pub height: u32,
 }
 
+/// CPU pixels may cross worker threads; Direct2D/WIC surfaces stay on their owner.
+#[derive(Clone)]
+pub struct Raster {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+impl Raster {
+    fn validate(&self) -> Result<()> {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        if self.width == 0 || self.height == 0 || pixels > 24_000_000 || self.pixels.len() as u64 != pixels * 4 {
+            return Err(Error::from(E_INVALIDARG));
+        }
+        Ok(())
+    }
+}
+impl ImageSource {
+    pub fn pixels(&self) -> Result<Raster> {
+        let mut pixels = vec![0; self.width as usize * self.height as usize * 4];
+        unsafe { self.bitmap.CopyPixels(std::ptr::null(), self.width * 4, &mut pixels)?; }
+        Ok(Raster { width: self.width, height: self.height, pixels })
+    }
+}
+
 fn preview_bitmap_props() -> D2D1_BITMAP_PROPERTIES {
     D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -144,8 +168,7 @@ impl Gfx {
         }
     }
 
-    /// Test helper: the whole backing bitmap as top-down BGRA (premultiplied), plus its size.
-    #[cfg(test)]
+    /// Copy the backing bitmap as top-down premultiplied BGRA (also used by icon workers).
     pub fn snapshot(&self) -> (i32, i32, Vec<u8>) {
         unsafe {
             let (w, h) = self.dims;
@@ -157,7 +180,10 @@ impl Gfx {
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB.0;
             let mut buf = vec![0u8; (w * h * 4) as usize];
+            // GetDIBits requires the source bitmap to be deselected from its DC.
+            let selected = SelectObject(self.memdc, self.old);
             GetDIBits(self.memdc, self.dib, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
+            let _ = SelectObject(self.memdc, selected);
             (w, h, buf)
         }
     }
@@ -587,6 +613,18 @@ impl Gfx {
     }
 
     // ------------------------------------------------------------ images ----
+
+    pub fn bitmap_from_raster(&self, image: &Raster) -> Result<ID2D1Bitmap> {
+        image.validate()?;
+        unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: image.width, height: image.height },
+            Some(image.pixels.as_ptr().cast()), image.width * 4, &preview_bitmap_props()) }
+    }
+    pub fn source_from_raster(&self, image: &Raster) -> Result<ImageSource> {
+        image.validate()?;
+        let bitmap = unsafe { self.wic.CreateBitmapFromMemory(image.width, image.height,
+            &GUID_WICPixelFormat32bppPBGRA, image.width * 4, &image.pixels)? };
+        Ok(ImageSource { bitmap, width: image.width, height: image.height })
+    }
 
     /// Downscale before creating a bitmap for a local icon or file preview.
     pub fn thumbnail(&self, bytes: &[u8], edge: u32) -> Result<ID2D1Bitmap> {

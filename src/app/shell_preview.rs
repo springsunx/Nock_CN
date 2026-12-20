@@ -286,6 +286,9 @@ impl Session {
                         };
                         if last.as_ref() != Some(&current) {
                             let data = FileData::read(&current.0);
+                            if stop.load(Ordering::Acquire) || focused_view() != Some(HWND(id as _)) { break; }
+                            // Loading a large/offline file can outlast a selection change.
+                            if selection(&folder, 0).as_ref() != Some(&current) { continue; }
                             if !notify(Some((data, current.1, current.2))) {
                                 break;
                             }
@@ -304,6 +307,7 @@ impl Session {
                     }
                 }
                 notify(None);
+                crate::icon_work::clear_thread_cache();
                 CoUninitialize();
             })
             .ok()?;
