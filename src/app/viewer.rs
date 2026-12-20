@@ -344,6 +344,8 @@ pub(crate) struct FileData {
     pub(crate) info: String,
     pub(crate) image: Option<Vec<u8>>,
     pub(crate) raster: Option<crate::gfx::Raster>,
+    /// Original clipboard dimensions; request a full-resolution decode.
+    pub(crate) display_dimensions: Option<(u32, u32)>,
     pub(crate) icon_pixels: Option<crate::gfx::Raster>,
     pub(crate) document: Option<super::pdf::Pdf>,
     pub(crate) loading: bool,
@@ -363,7 +365,11 @@ impl FileData {
     pub(crate) fn prepare(&mut self) {
         if self.pdf { self.document = super::pdf::Pdf::open(&self.path); }
         if let Some(bytes) = &self.image {
-            self.raster = crate::icon_work::decode(bytes);
+            self.raster = if self.display_dimensions.is_some() {
+                crate::icon_work::decode_original(bytes)
+            } else {
+                crate::icon_work::decode(bytes)
+            };
             if self.raster.is_none() {
                 self.lines = vec!["图片无法预览（可能已损坏或格式不受支持）".into()];
             }
@@ -476,6 +482,7 @@ pub(super) struct Viewer {
     fit_render: bool,
     bitmap_px: (u32, u32),
     original: (f32, f32),
+    display_dimensions: Option<(u32, u32)>,
     dest: Rect,
     pub full: bool,
     pub position: (usize, usize),
@@ -605,6 +612,16 @@ impl Viewer {
     pub fn has_image(&self) -> bool {
         self.image.is_some()
     }
+    pub(super) fn image_caption(&self) -> String {
+        match self.display_dimensions {
+            Some((w, h)) => format!("{}    {w} × {h}", self.title),
+            None => format!("{}    {} × {}", self.title, self.original.0, self.original.1),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn image_dimensions(&self) -> Option<(u32, u32)> {
+        self.source.as_ref().map(|source| (source.width, source.height))
+    }
     #[cfg(test)]
     pub fn file(
         owner: HWND,
@@ -669,7 +686,10 @@ impl Viewer {
             }
         }
         let source = data.raster.take().and_then(|image| gfx.source_from_raster(&image).ok())
-            .or_else(|| if data.path.is_empty() && !data.loading { bytes.and_then(|bytes| gfx.image_source(bytes, 8192).ok()) } else { None });
+            // Original clipboard pixels must arrive from the background loader.
+            // A failed full-size decode must not silently retry a smaller image
+            // on the UI thread while retaining the original-size caption.
+            .or_else(|| if data.path.is_empty() && !data.loading && data.display_dimensions.is_none() { bytes.and_then(|bytes| gfx.image_source(bytes, 8192).ok()) } else { None });
         if data.pdf && pdf.is_none() {
             data.lines = vec!["PDF 无法预览（可能已加密或文件损坏）".into()];
         }
@@ -733,6 +753,7 @@ impl Viewer {
             fit_render: false,
             bitmap_px: (0, 0),
             original,
+            display_dimensions: data.display_dimensions,
             dest: Rect::new(0., 0., 1., 1.),
             position: pos,
             size: compact,
@@ -1093,10 +1114,7 @@ impl Viewer {
                         );
                     }
                 } else {
-                    let label = format!(
-                        "{}    {} × {}",
-                        self.title, self.original.0, self.original.1
-                    );
+                    let label = self.image_caption();
                     let length = (g.text_width(&label, &f.small) + 28.).min(w - 40.);
                     let name = Rect::new((w - length) / 2., r.y - 37., length, 29.);
                     g.fill_rrect(name, 14., Color(0., 0., 0., 0.72));

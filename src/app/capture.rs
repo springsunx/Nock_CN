@@ -13,6 +13,7 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 #[path = "rich_clipboard.rs"]
 mod rich;
 pub(super) const WM_RICH_READY: u32 = WM_APP + 52;
+pub(super) const WM_PASTE_READY: u32 = WM_APP + 53;
 
 pub(super) const T_CAPTURE: usize = 33;
 pub(super) const LIMIT: usize = 128 * 1024 * 1024;
@@ -31,10 +32,13 @@ pub struct Frame {
     // The BMP view is opaque. Retain a transparent PNG for lossless export and preview.
     alpha_png: Option<Vec<u8>>,
     // Large copied PNGs retain their original pixels in alpha_png, while the
-    // in-memory preview and compatibility DIB use a bounded working surface.
+    // thumbnail uses a bounded working surface; preview/export decode the original.
     original_size: Option<(u32, u32)>,
 }
 impl Frame {
+    pub(super) fn dimensions(&self) -> (u32, u32) {
+        self.original_size.unwrap_or((self.w as u32, self.h as u32))
+    }
     fn new(w: i32, h: i32) -> Option<Self> {
         if !(1..=32768).contains(&w) || !(1..=32768).contains(&h) {
             return None;
@@ -173,6 +177,9 @@ impl Frame {
     pub(super) fn preview_bytes(&self) -> &[u8] {
         if self.original_size.is_some() { &self.bytes } else { self.alpha_png.as_deref().unwrap_or(&self.bytes) }
     }
+    pub(super) fn original_bytes(&self) -> &[u8] {
+        self.alpha_png.as_deref().unwrap_or(&self.bytes)
+    }
     fn png(&self, wic: &IWICImagingFactory) -> Option<Vec<u8>> {
         self.alpha_png
             .clone()
@@ -200,6 +207,10 @@ impl Frame {
             }
             let original = (w, h);
             let scaled = u64::from(w) * u64::from(h) > 8 * 1024 * 1024;
+            let original_png = if scaled {
+                Some(if format == GUID_ContainerFormatPng { bytes.to_vec() }
+                    else { encode_source_png(wic, &source)? })
+            } else { None };
             let source: IWICBitmapSource = if scaled {
                 // Keep full-quality PNG data for export without allocating an
                 // unbounded decoded image on the window thread or in history.
@@ -225,8 +236,9 @@ impl Frame {
             )
             .ok()?;
             conv.CopyPixels(std::ptr::null(), w * 4, &mut frame.bytes[54..]).ok()?;
-            if scaled && format == GUID_ContainerFormatPng {
-                frame.alpha_png = Some(bytes.to_vec());
+            if let Some(png) = original_png {
+                if frame.bytes.len() + png.len() > budget { return None; }
+                frame.alpha_png = Some(png);
                 frame.original_size = Some(original);
             } else if frame.bytes[54..].chunks_exact(4).any(|p| p[3] != 255) {
                 let transparent = encode_png(wic, w, h, &frame.bytes[54..], true)?;
@@ -373,6 +385,20 @@ impl Frame {
 // Input is top-down BGR. Windows Imaging Component writes a real RGB PNG
 // in memory, without starting a helper or creating a temporary screenshot.
 fn encode_png(wic: &IWICImagingFactory, w: u32, h: u32, pixels: &[u8], alpha: bool) -> Option<Vec<u8>> {
+    encode_png_with(wic, w, h, alpha, PngInput::Pixels(pixels))
+}
+fn encode_source_png(wic: &IWICImagingFactory, source: &IWICBitmapFrameDecode) -> Option<Vec<u8>> {
+    unsafe {
+        let (mut w, mut h) = (0, 0);
+        source.GetSize(&mut w, &mut h).ok()?;
+        let converter = wic.CreateFormatConverter().ok()?;
+        converter.Initialize(source, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0., WICBitmapPaletteTypeCustom).ok()?;
+        encode_png_with(wic, w, h, true, PngInput::Source(&converter))
+    }
+}
+enum PngInput<'a> { Pixels(&'a [u8]), Source(&'a IWICFormatConverter) }
+#[inline(never)]
+fn encode_png_with(wic: &IWICImagingFactory, w: u32, h: u32, alpha: bool, input: PngInput<'_>) -> Option<Vec<u8>> {
     unsafe {
         let stream = SHCreateMemStream(None)?;
         let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).ok()?;
@@ -392,9 +418,10 @@ fn encode_png(wic: &IWICImagingFactory, w: u32, h: u32, pixels: &[u8], alpha: bo
         if format != desired {
             return None;
         }
-        output
-            .WritePixels(h, if alpha { w * 4 } else { (w * 3 + 3) & !3 }, pixels)
-            .ok()?;
+        match input {
+            PngInput::Pixels(pixels) => output.WritePixels(h, if alpha { w * 4 } else { (w * 3 + 3) & !3 }, pixels).ok()?,
+            PngInput::Source(source) => output.WriteSource(source, std::ptr::null()).ok()?,
+        }
         output.Commit().ok()?;
         encoder.Commit().ok()?;
         let mut stat = STATSTG::default();
@@ -420,6 +447,10 @@ struct ClipboardImage {
 
 impl ClipboardImage {
     fn prepare(frame: &Frame, wic: Option<&IWICImagingFactory>) -> Self {
+        if frame.original_size.is_some() {
+            return wic.and_then(|wic| Self::from_original_png(wic, frame.alpha_png.clone()?))
+                .unwrap_or_else(|| Self { dib: Vec::new(), png: frame.alpha_png.clone() });
+        }
         let mut dib = frame.bgr();
         let png = frame
             .alpha_png
@@ -432,6 +463,32 @@ impl ClipboardImage {
             a.swap_with_slice(b);
         }
         Self { dib, png }
+    }
+
+    fn from_original_png(wic: &IWICImagingFactory, png: Vec<u8>) -> Option<Self> {
+        unsafe {
+            let stream = SHCreateMemStream(Some(&png))?;
+            let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+            let source = decoder.GetFrame(0).ok()?;
+            let (mut w, mut h) = (0u32, 0u32);
+            source.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 || w > 32768 || h > 32768 || u64::from(w) * u64::from(h) > 64_000_000 { return None; }
+            let stride = (w as usize * 3 + 3) & !3;
+            let len = 40 + stride * h as usize;
+            let mut dib = Vec::new();
+            dib.try_reserve_exact(len).ok()?;
+            dib.resize(len, 0);
+            for (at, value) in [(0, 40u32), (4, w), (8, h), (12, 1 | (24 << 16)), (20, len as u32 - 40)] {
+                dib[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let converter = wic.CreateFormatConverter().ok()?;
+            converter.Initialize(&source, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, None, 0., WICBitmapPaletteTypeCustom).ok()?;
+            converter.CopyPixels(std::ptr::null(), stride as u32, &mut dib[40..]).ok()?;
+            // CF_DIB remains bottom-up for compatibility, at the original size.
+            let (top, bottom) = dib[40..].split_at_mut(stride * (h as usize / 2));
+            for (a, b) in top.chunks_exact_mut(stride).zip(bottom.rchunks_exact_mut(stride)) { a.swap_with_slice(b); }
+            Some(Self { dib, png: Some(png) })
+        }
     }
 
     fn on_capture_thread(frame: &Frame) -> Self {
@@ -754,7 +811,7 @@ impl Picture {
         let thumb = gfx.thumbnail(frame.preview_bytes(), 112).ok();
         Self {
             thumb,
-            label: { let (w,h) = frame.original_size.unwrap_or((frame.w as u32,frame.h as u32)); format!("{kind}   {w} × {h}") },
+            label: { let (w,h) = frame.dimensions(); format!("{kind}   {w} × {h}") },
             frame,
         }
     }
@@ -811,6 +868,27 @@ impl Drop for DragPng {
 }
 
 type Outcome = std::result::Result<Option<(Frame, ClipboardImage)>, ()>;
+struct PasteJob {
+    key: String,
+    png: Vec<u8>,
+    sequence: u32,
+    destination: Option<isize>,
+}
+struct PasteReady {
+    key: String,
+    image: Option<ClipboardImage>,
+    sequence: u32,
+    destination: Option<isize>,
+}
+impl PasteReady {
+    fn current(&self, sequence: u32, destination: Option<isize>) -> bool {
+        self.sequence == sequence && self.destination == destination
+    }
+}
+fn prepare_paste(job: PasteJob) -> PasteReady {
+    let image = crate::icon_work::with_gfx(|gfx| ClipboardImage::from_original_png(&gfx.wic, job.png)).flatten();
+    PasteReady { key: job.key, image, sequence: job.sequence, destination: job.destination }
+}
 #[derive(Default)]
 pub struct Pictures {
     pub items: HashMap<String, Picture>,
@@ -823,6 +901,7 @@ pub struct Pictures {
     retries: u32,
     rich: Option<crate::background::Latest<rich::Request, rich::Response>>,
     rich_seq: Option<u32>,
+    paste_worker: Option<crate::background::Latest<PasteJob, PasteReady>>,
 }
 impl Pictures {
     fn take_retry(&mut self, current: u32) -> Option<(u32, usize)> {
@@ -834,6 +913,55 @@ fn pinned_path(key: &str) -> Option<PathBuf> {
     Some(store::data_dir().join(DIR).join(format!("{id}.png")))
 }
 impl App {
+    pub(super) fn picture_copy_pending(&self) -> bool {
+        self.pictures.paste_worker.as_ref().is_some_and(crate::background::Latest::pending)
+    }
+    pub(super) fn paste_clip(&mut self, key: String, pinned: bool) {
+        if let Some(worker) = &mut self.pictures.paste_worker { worker.cancel(); }
+        let original = self.pictures.items.get(&key)
+            .filter(|picture| picture.frame.original_size.is_some())
+            .and_then(|picture| picture.frame.alpha_png.clone());
+        if let Some(png) = original {
+            if self.pictures.paste_worker.is_none() {
+                self.pictures.paste_worker = crate::background::Latest::new(self.hwnd, WM_PASTE_READY, prepare_paste);
+            }
+            if let Some(worker) = &mut self.pictures.paste_worker {
+                worker.submit(PasteJob { key, png, sequence: unsafe { GetClipboardSequenceNumber() }, destination: self.panel_prev_fg.map(|hwnd| hwnd.0 as isize) });
+            } else { self.pill_alert("图片复制失败，请重试", 2); }
+            return;
+        }
+        if self.copy_clip(&key) { self.complete_clip_paste(key, pinned); }
+    }
+    fn complete_clip_paste(&mut self, key: String, pinned: bool) {
+        if !pinned {
+            self.clips.retain(|item| *item != key);
+            self.clips.insert(0, key);
+            self.persist_history(None);
+        }
+        self.clip_scroll = 0;
+        self.pinned = false;
+        self.set_expanded(false);
+        self.set_timer(T_PASTE, 170);
+    }
+    pub fn on_picture_paste_ready(&mut self) {
+        let Some(ready) = self.pictures.paste_worker.as_mut().and_then(crate::background::Latest::poll) else { return };
+        let foreground = unsafe { GetForegroundWindow() };
+        let active = foreground == self.hwnd || ready.destination == Some(foreground.0 as isize);
+        if !active || !self.expanded || self.is_entering() || self.modal_open || self.page != Page::Clipboard || !self.pictures.items.contains_key(&ready.key)
+            || !ready.current(unsafe { GetClipboardSequenceNumber() }, self.panel_prev_fg.map(|hwnd| hwnd.0 as isize)) {
+            if self.expanded && !self.cursor_inside() { self.set_timer(T_LEAVE, 450); }
+            return;
+        }
+        let sequence = ready.image.and_then(|image| image.put(self.hwnd));
+        if sequence.is_some() {
+            self.pictures.saved_seq = sequence;
+            let pinned = self.pins.contains(&ready.key);
+            self.complete_clip_paste(ready.key, pinned);
+        } else {
+            self.pill_alert("图片复制失败，请重试", 2);
+            if !self.cursor_inside() { self.set_timer(T_LEAVE, 450); }
+        }
+    }
     pub fn capturing(&self) -> bool {
         self.pictures.rx.is_some()
     }
@@ -1423,10 +1551,23 @@ mod tests {
             assert_eq!(transparent.preview_bytes()[25], 6);
             assert_eq!(transparent.png(&wic).unwrap()[25], 6);
             let decoded = Frame::from_png(&wic, png, LIMIT).unwrap();
+            let original = ClipboardImage::from_original_png(&wic, png.clone()).unwrap();
+            assert_eq!(original.png.as_ref(), Some(png));
+            let original_dib = Frame::from_dib(&original.dib).unwrap();
+            assert_eq!((original_dib.w, original_dib.h), (3, 3));
             assert!(Frame::from_png(&wic, png, 89).is_none());
             for (i, pixel) in decoded.bytes[54..].chunks_exact(4).enumerate() {
                 assert_eq!(&pixel[..3], &[i as u8, 100 + i as u8, 250 - i as u8]);
+                assert_eq!(&original_dib.bytes[54 + i * 4..57 + i * 4], &pixel[..3]);
             }
+            let stream = SHCreateMemStream(Some(png)).unwrap();
+            let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).unwrap();
+            let source = decoder.GetFrame(0).unwrap();
+            let encoded_source = encode_source_png(&wic, &source).unwrap();
+            assert_eq!(Frame::from_png(&wic, &encoded_source, LIMIT).unwrap().bytes, decoded.bytes);
+            drop(source);
+            drop(decoder);
+            drop(stream);
             // Inspect the actual HGLOBAL objects without changing the user's clipboard.
             let blocks = image.blocks();
             assert_eq!(blocks.len(), 3);

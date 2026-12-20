@@ -85,6 +85,7 @@ pub const WM_RECYCLE_READY: u32 = recycle::WM_READY;
 pub const WM_ICONS_READY: u32 = icon_jobs::WM_READY;
 pub const WM_PREVIEW_READY: u32 = preview_input::WM_READY;
 pub const WM_RICH_CLIPBOARD: u32 = capture::WM_RICH_READY;
+pub const WM_PICTURE_PASTE: u32 = capture::WM_PASTE_READY;
 pub const WM_PREVIEW_CLOSE: u32 = WM_APP + 39;
 
 /// Seconds a page cross-fade takes.
@@ -1625,6 +1626,7 @@ impl App {
         self.expanded && self.cfg.auto_close && !self.pinned && self.entering.is_none() && self.clock.editing.is_none()
             && self.drag.is_none() && self.clip_press.is_none() && self.shelf_press.is_none() && self.shelf_box.is_none()
             && !self.modal_open && self.preview_hold.is_none() && self.preview.is_none()
+            && !self.picture_copy_pending()
             && !self.shelf_out && !self.shelf_hover && !self.apps_drop_hover
     }
 

@@ -83,18 +83,7 @@ impl App {
             Act::ClipItem(i) => {
                 let item = self.clip_view().get(i).map(|(t, p)| (t.to_string(), *p));
                 if let Some((t, pinned)) = item {
-                    if self.copy_clip(&t) {
-                        if !pinned {
-                            self.clips.retain(|c| *c != t);
-                            self.clips.insert(0, t);
-                            self.persist_history(None);
-                        }
-                        self.clip_scroll = 0;
-                        self.pinned = false;
-                        self.set_expanded(false);
-                        // give the target window a moment to regain input focus
-                        self.set_timer(T_PASTE, 170);
-                    }
+                    self.paste_clip(t, pinned);
                 }
             }
             Act::ClipPin(i) | Act::ClipDel(i) => {

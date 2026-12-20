@@ -1,13 +1,13 @@
 use super::*;
 use viewer::{Action, Viewer, FileData};
 pub(super) const WM_READY: u32 = WM_APP + 48;
-pub(super) enum Source { File(String), Picture(Vec<u8>) }
+pub(super) enum Source { File(String), Picture { bytes: Vec<u8>, dimensions: (u32, u32) } }
 pub(super) type Loader = crate::background::Latest<Source, FileData>;
 fn load(source: Source) -> FileData {
     match source {
         Source::File(path) => FileData::read(&path),
-        Source::Picture(bytes) => {
-            let mut data = FileData { title: "剪贴板图片".into(), image: Some(bytes), ..Default::default() };
+        Source::Picture { bytes, dimensions } => {
+            let mut data = FileData { title: "剪贴板图片".into(), image: Some(bytes), display_dimensions: Some(dimensions), ..Default::default() };
             data.prepare(); data
         }
     }
@@ -198,7 +198,7 @@ impl App {
             Some(path) => Source::File(path.clone()),
             None => {
                 let Some(picture) = self.pictures.items.get(&target.key) else { return };
-                Source::Picture(picture.frame.preview_bytes().to_vec())
+                Source::Picture { bytes: picture.frame.original_bytes().to_vec(), dimensions: picture.frame.dimensions() }
             }
         };
         let path = target.path.as_deref().unwrap_or("");
@@ -372,7 +372,7 @@ mod tests {
         // Picture decoding uses the same worker and returns CPU pixels.
         let bytes = std::fs::read("assets/icon256.png").unwrap();
         app.preview = Viewer::from_file(app.hwnd, app.mon, FileData::loading(""), false, (1, 1), None);
-        app.queue_preview(Source::Picture(bytes));
+        app.queue_preview(Source::Picture { bytes, dimensions: (256, 256) });
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while app.preview_loader.as_ref().is_some_and(Loader::pending) {
             app.on_preview_ready();

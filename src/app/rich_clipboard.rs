@@ -547,15 +547,56 @@ mod tests {
             true,
         );
         assert_eq!(app.clips.len(), count);
-        let source = Frame::new(4096, 2304).unwrap();
+        let source = Frame::new(4096, 6144).unwrap();
         let original = source.png(&app.gfx.wic).unwrap();
         drop(source);
         let bounded = Frame::from_png(&app.gfx.wic, &original, LIMIT).unwrap();
-        assert_eq!(bounded.original_size, Some((4096, 2304)));
+        assert_eq!(bounded.original_size, Some((4096, 6144)));
         assert!(bounded.w * bounded.h <= 8 * 1024 * 1024);
         assert_eq!(bounded.png(&app.gfx.wic).unwrap(), original);
         assert_eq!(bounded.preview_bytes()[..2], *b"BM");
         assert!(bounded.size() <= LIMIT);
+        app.add_picture(bounded, "金山文档图片", Some(&original));
+        assert!(app.pictures.items[&app.clips[0]].label.ends_with("4096 × 6144"));
+        app.preview_picture(0);
+        app.wait_for_preview();
+        let preview = app.preview.as_ref().unwrap();
+        assert!(preview.has_image());
+        assert_eq!(preview.image_caption(), "剪贴板图片    4096 × 6144");
+        assert_eq!(preview.image_dimensions(), Some((4096, 6144)), "preview must decode the original pixels, not just relabel a smaller copy");
+        app.close_preview();
+        let unavailable = crate::app::viewer::FileData {
+            image: Some(original.clone()),
+            display_dimensions: Some((4096, 6144)),
+            ..Default::default()
+        };
+        assert!(crate::app::viewer::Viewer::from_file(app.hwnd, app.mon, unavailable, false, (1, 1), None).is_none(),
+            "a failed original decode must not fall back to a smaller image with an original-size caption");
+        let ready = super::prepare_paste(super::PasteJob { key: app.clips[0].clone(), png: original.clone(), sequence: 80, destination: Some(40) });
+        assert!(ready.current(80, Some(40)));
+        assert!(!ready.current(81, Some(40)) && !ready.current(80, Some(41)));
+        let image = ready.image.unwrap();
+        assert_eq!(image.png.as_ref().unwrap(), &original);
+        let int = |at| i32::from_le_bytes(image.dib[at..at + 4].try_into().unwrap());
+        assert_eq!((int(4), int(8)), (4096, 6144), "DIB and PNG must have the same dimensions");
+        assert_eq!(image.dib.len(), 40 + 4096 * 3 * 6144);
+        drop(image);
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let key = app.clips[0].clone();
+        app.expanded = true;
+        app.cfg.auto_close = true;
+        app.pinned = false;
+        app.paste_clip(key, false);
+        assert!(app.picture_copy_pending());
+        assert!(!app.can_auto_close(), "auto-close must not cancel a paste while original pixels are being prepared");
+        app.expanded = false;
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        while app.picture_copy_pending() {
+            app.on_picture_paste_ready();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { GetClipboardSequenceNumber() }, sequence, "closing the panel must cancel the pending paste without changing the clipboard");
         crate::icon_work::clear_thread_cache();
         drop(app);
         unsafe {

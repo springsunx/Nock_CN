@@ -70,7 +70,7 @@ pub struct Raster {
 impl Raster {
     fn validate(&self) -> Result<()> {
         let pixels = u64::from(self.width) * u64::from(self.height);
-        if self.width == 0 || self.height == 0 || pixels > 24_000_000 || self.pixels.len() as u64 != pixels * 4 {
+        if self.width == 0 || self.height == 0 || pixels > 64_000_000 || self.pixels.len() as u64 != pixels * 4 {
             return Err(Error::from(E_INVALIDARG));
         }
         Ok(())
@@ -677,6 +677,13 @@ impl Gfx {
     /// Decode `bytes` once into a cached 32bpp WIC bitmap. Oversized sources are
     /// reduced to `edge` / 24 megapixels with a high-quality filter.
     pub fn image_source(&self, bytes: &[u8], edge: u32) -> Result<ImageSource> {
+        self.image_source_with_limit(bytes, edge, 24_000_000.)
+    }
+    /// Keep original clipboard pixels available for preview and export.
+    pub fn original_image_source(&self, bytes: &[u8]) -> Result<ImageSource> {
+        self.image_source_with_limit(bytes, 32768, 64_000_000.)
+    }
+    fn image_source_with_limit(&self, bytes: &[u8], edge: u32, max_pixels: f64) -> Result<ImageSource> {
         unsafe {
             let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_FAIL))?;
             let decoder = self.wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
@@ -686,9 +693,8 @@ impl Gfx {
             if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
                 return Err(Error::from(E_INVALIDARG));
             }
-            const MAX_PIXELS: f64 = 24_000_000.0;
             let scale = (edge as f64 / w.max(h) as f64)
-                .min((MAX_PIXELS / (w as f64 * h as f64)).sqrt())
+                .min((max_pixels / (w as f64 * h as f64)).sqrt())
                 .min(1.);
             let tw = ((w as f64 * scale) as u32).max(1);
             let th = ((h as f64 * scale) as u32).max(1);

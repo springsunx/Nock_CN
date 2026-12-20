@@ -131,6 +131,9 @@ pub fn with_gfx<T>(work: impl FnOnce(&Gfx) -> T) -> Option<T> {
 pub fn decode(bytes: &[u8]) -> Option<Raster> {
     with_gfx(|g| g.image_source(bytes, 8192).ok()?.pixels().ok()).flatten()
 }
+pub fn decode_original(bytes: &[u8]) -> Option<Raster> {
+    with_gfx(|g| g.original_image_source(bytes).ok()?.pixels().ok()).flatten()
+}
 pub fn load(keys: Vec<Key>) -> Vec<Tile> {
     CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
