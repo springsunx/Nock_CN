@@ -12,6 +12,9 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 
 #[path = "rich_clipboard.rs"]
 mod rich;
+#[path = "capture_picker.rs"]
+mod picker;
+use picker::Picker;
 pub(super) const WM_RICH_READY: u32 = WM_APP + 52;
 pub(super) const WM_PASTE_READY: u32 = WM_APP + 53;
 
@@ -593,7 +596,11 @@ fn selection(a: POINT, b: POINT) -> RECT {
     }
 }
 unsafe extern "system" fn windows_above(h: HWND, lp: LPARAM) -> BOOL {
-    if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && h != GetShellWindow() {
+    let mut class = [0u16; 32];
+    let n = GetClassNameW(h, &mut class).max(0) as usize;
+    if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && h != GetShellWindow()
+        && GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize == 0
+        && !matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW") {
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
         let mut r = RECT::default();
@@ -614,161 +621,16 @@ unsafe extern "system" fn windows_above(h: HWND, lp: LPARAM) -> BOOL {
     }
     BOOL(1)
 }
-struct Picker {
-    frame: Frame,
-    windows: Vec<RECT>,
-    origin: Option<POINT>,
-    area: Option<RECT>,
-    finished: bool,
+fn screens(bounds: RECT) -> Vec<RECT> {
+    unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, out: LPARAM) -> BOOL {
+        (*(out.0 as *mut Vec<RECT>)).push(*r); BOOL(1)
+    }
+    let mut all: Vec<RECT> = Vec::new();
+    unsafe { let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut all as *mut _ as isize)); }
+    all.into_iter().filter_map(|r| bounded(r,bounds)).map(|r| RECT {left:r.left-bounds.left,top:r.top-bounds.top,right:r.right-bounds.left,bottom:r.bottom-bounds.top}).collect()
 }
-impl Picker {
-    fn at(&self, p: POINT) -> Option<RECT> {
-        let bounds = RECT {
-            left: 0,
-            top: 0,
-            right: self.frame.w,
-            bottom: self.frame.h,
-        };
-        if let Some(a) = self.origin {
-            if (a.x - p.x).abs().max((a.y - p.y).abs()) >= 4 {
-                return bounded(selection(a, p), bounds);
-            }
-        }
-        self.windows
-            .iter()
-            .copied()
-            .find(|r| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)
-    }
-    unsafe fn paint(&self, h: HWND) {
-        let mut ps = PAINTSTRUCT::default();
-        let dc = BeginPaint(h, &mut ps);
-        let f = &self.frame;
-        StretchDIBits(
-            dc,
-            0,
-            0,
-            f.w,
-            f.h,
-            0,
-            0,
-            f.w,
-            f.h,
-            Some(f.bytes[54..].as_ptr().cast()),
-            &f.info(),
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-        if let Some(mut r) = self.area {
-            let brush = CreateSolidBrush(COLORREF(0x0066dfff));
-            for _ in 0..3 {
-                FrameRect(dc, &r, brush);
-                r.left += 1;
-                r.top += 1;
-                r.right -= 1;
-                r.bottom -= 1;
-            }
-            let _ = DeleteObject(brush.into());
-        }
-        let _ = EndPaint(h, &ps);
-    }
-    unsafe fn pick(mut self, bounds: RECT) -> Option<Frame> {
-        let class = w!("NockRegionPick");
-        let inst = GetModuleHandleW(None).ok()?.into();
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(picker_proc),
-            hInstance: inst,
-            lpszClassName: class,
-            hCursor: LoadCursorW(None, IDC_CROSS).ok()?,
-            ..Default::default()
-        };
-        if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-            return None;
-        }
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class,
-            w!(""),
-            WS_POPUP,
-            bounds.left,
-            bounds.top,
-            self.frame.w,
-            self.frame.h,
-            None,
-            None,
-            Some(inst),
-            None,
-        )
-        .ok()?;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut self as *mut Self as isize);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
-        let mut cursor = POINT::default();
-        if GetCursorPos(&mut cursor).is_ok() {
-            cursor.x -= bounds.left;
-            cursor.y -= bounds.top;
-            self.area = self.at(cursor);
-        }
-        let mut msg = MSG::default();
-        while !self.finished && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            DispatchMessageW(&msg);
-        }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let _ = DestroyWindow(hwnd);
-        if !self.finished {
-            return None;
-        }
-        self.area.and_then(|r| self.frame.crop(r))
-    }
-}
-unsafe extern "system" fn picker_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Picker;
-    if ptr.is_null() {
-        return DefWindowProcW(h, m, w, l);
-    }
-    let p = POINT {
-        x: l.0 as i16 as i32,
-        y: (l.0 >> 16) as i16 as i32,
-    };
-    match m {
-        WM_ERASEBKGND => return LRESULT(1),
-        WM_PAINT => (*ptr).paint(h),
-        WM_MOUSEMOVE | WM_LBUTTONDOWN => {
-            if m == WM_LBUTTONDOWN {
-                (*ptr).origin = Some(p);
-                SetCapture(h);
-            }
-            let area = (*ptr).at(p);
-            if (*ptr).area != area {
-                (*ptr).area = area;
-                let _ = InvalidateRect(Some(h), None, false);
-            }
-        }
-        WM_LBUTTONUP if (*ptr).origin.is_some() => {
-            (*ptr).area = (*ptr).at(p);
-            (*ptr).finished = (*ptr).area.is_some();
-            (*ptr).origin = None;
-            let _ = ReleaseCapture();
-        }
-        WM_KEYDOWN if w.0 == VK_ESCAPE.0 as usize => {
-            (*ptr).area = None;
-            (*ptr).finished = true
-        }
-        WM_CLOSE | WM_KILLFOCUS | WM_RBUTTONDOWN => {
-            (*ptr).area = None;
-            (*ptr).finished = true;
-            // A sent focus message can arrive while GetMessageW is waiting.
-            let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
-        }
-        _ => return DefWindowProcW(h, m, w, l),
-    }
-    LRESULT(0)
-}
-fn capture(monitor: RECT, full: bool) -> std::result::Result<Option<Frame>, ()> {
+fn capture(full: bool) -> std::result::Result<Option<Frame>, ()> {
     unsafe {
-        if full {
-            return Frame::desktop(monitor).map(Some).ok_or(());
-        }
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let bounds = RECT {
@@ -778,6 +640,7 @@ fn capture(monitor: RECT, full: bool) -> std::result::Result<Option<Frame>, ()> 
             bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
         };
         let frame = Frame::desktop(bounds).ok_or(())?;
+        if full { return Ok(Some(frame)); }
         let mut windows = Vec::<RECT>::new();
         let _ = EnumWindows(Some(windows_above), LPARAM(&mut windows as *mut _ as isize));
         windows = windows
@@ -791,8 +654,11 @@ fn capture(monitor: RECT, full: bool) -> std::result::Result<Option<Frame>, ()> 
             })
             .collect();
         let picker = Picker {
+            canvas: None,
             frame,
             windows,
+            screens: screens(bounds),
+            cursor: POINT::default(),
             origin: None,
             area: None,
             finished: false,
@@ -1311,18 +1177,19 @@ impl App {
                 let _ = ShowWindow(b.hwnd, SW_HIDE);
             }
         }
-        let monitor = self.mon;
         let (tx, rx) = mpsc::channel();
         self.pictures.rx = Some(rx);
         let _ = std::thread::Builder::new().name("nock-capture".into()).spawn(move || {
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             std::thread::sleep(std::time::Duration::from_millis(65));
-            let result = capture(monitor, full).map(|frame| {
+            let result = capture(full).map(|frame| {
                 frame.map(|frame| {
                     let image = ClipboardImage::on_capture_thread(&frame);
                     (frame, image)
                 })
             });
             let _ = tx.send(result);
+            if com { unsafe { CoUninitialize(); } }
         });
         self.set_timer(T_CAPTURE, 35);
     }
@@ -1625,7 +1492,9 @@ mod tests {
             bottom: 24,
         };
         let p = Picker {
+            canvas: None,
             frame: Frame::new(30, 25).unwrap(),
+            screens: vec![], cursor: POINT::default(),
             windows: vec![a, b],
             origin: Some(POINT { x: 5, y: 5 }),
             area: None,
@@ -1636,9 +1505,9 @@ mod tests {
             p.at(POINT { x: 17, y: 18 }),
             Some(RECT {
                 left: 5,
-                right: 17,
+                right: 18,
                 top: 5,
-                bottom: 18
+                bottom: 19
             })
         );
     }
