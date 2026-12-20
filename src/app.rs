@@ -38,6 +38,7 @@ pub(crate) const WM_SHELL_READY: u32 = shell_preview::READY;
 mod agenda;
 mod alarms;
 mod recycle;
+pub(crate) mod controls;
 mod icon_jobs;
 mod capture;
 mod history;
@@ -86,6 +87,7 @@ pub const WM_ICONS_READY: u32 = icon_jobs::WM_READY;
 pub const WM_PREVIEW_READY: u32 = preview_input::WM_READY;
 pub const WM_RICH_CLIPBOARD: u32 = capture::WM_RICH_READY;
 pub const WM_PICTURE_PASTE: u32 = capture::WM_PASTE_READY;
+pub const WM_CONTROLS_READY: u32 = controls::WM_READY;
 pub const WM_PREVIEW_CLOSE: u32 = WM_APP + 39;
 
 /// Seconds a page cross-fade takes.
@@ -206,18 +208,25 @@ pub enum ControlCard {
     Desktop,
     Installed,
     Recycle,
+    Topmost,
+    ShowDesktop,
+    Microphone,
+    AudioOutput,
 }
 
-pub const CONTROL_CARDS: [ControlCard; 9] = [
-    ControlCard::Screenshot, ControlCard::Display, ControlCard::Sound, ControlCard::Network,
-    ControlCard::Desktop, ControlCard::Power, ControlCard::Settings,
-    ControlCard::Installed, ControlCard::Recycle,
+pub const CONTROL_CARDS: [ControlCard; 13] = [
+    ControlCard::AudioOutput, ControlCard::Microphone,
+    ControlCard::Screenshot, ControlCard::ShowDesktop, ControlCard::Topmost,
+    ControlCard::Desktop, ControlCard::Recycle,
+    ControlCard::Display, ControlCard::Network, ControlCard::Power, ControlCard::Installed, ControlCard::Settings,
+    ControlCard::Sound, // Reserved persisted ID; no longer shown on the home page.
 ];
-pub const CONTROL_COLUMNS: usize = 3;
-pub const CONTROL_ROWS: usize = 3;
 
 impl ControlCard {
     pub fn visible(self, hidden: u64) -> bool { hidden & (1 << self as u8) == 0 }
+    pub fn opens_window(self) -> bool {
+        matches!(self, Self::Display | Self::Sound | Self::Network | Self::Power | Self::Settings | Self::Installed | Self::Recycle)
+    }
 }
 
 fn move_entry<T>(items: &mut [T], from: usize, to: usize) {
@@ -238,7 +247,7 @@ impl Page {
     }
 
     pub fn uses_tall_layout(self) -> bool {
-        matches!(self, Self::Todo | Self::Usage | Self::Stats | Self::Clipboard | Self::Shelf | Self::Apps)
+        matches!(self, Self::Controls | Self::Todo | Self::Usage | Self::Stats | Self::Clipboard | Self::Shelf | Self::Apps)
     }
 }
 
@@ -349,7 +358,13 @@ pub enum Act {
     ControlSettings,
     ControlCard(ControlCard),
     ControlGrip(ControlCard),
-    ControlScroll,
+    ControlReset,
+    MicrophoneMute,
+    AudioSettings,
+    OutputBack,
+    OutputRefresh,
+    OutputPick(usize),
+    OutputPage(bool),
     DesktopUndo,
 }
 
@@ -367,7 +382,6 @@ enum ScrollPane {
     AppPicker,
     Shelf,
     Status,
-    Controls,
 }
 
 #[derive(Clone, Copy)]
@@ -671,7 +685,7 @@ pub struct App {
     pub status_disks: Vec<sys::DiskSpace>,
     pub status_scroll: usize,
     pub control_options: bool,
-    pub control_scroll: usize,
+    pub controls: controls::State,
     pub desktop_feedback: String,
     desktop_undo: Vec<desktop_layout::Undo>,
     desktop_layouts: Vec<desktop_layout::Undo>,
@@ -890,7 +904,7 @@ impl App {
             status_disks: Vec::new(),
             status_scroll: 0,
             control_options: false,
-            control_scroll: 0,
+            controls: controls::State::default(),
             desktop_feedback: String::new(),
             desktop_undo: Vec::new(),
             desktop_layouts: Vec::new(),
@@ -931,6 +945,7 @@ impl App {
         a.snap_tab();
         a.load_pictures();
         a.restore_history();
+        a.remember_control_window(unsafe { GetForegroundWindow() });
         let (w, h) = a.target_size();
         a.sw = Spring::new(w);
         a.sh = Spring::new(h);
@@ -1315,7 +1330,9 @@ impl App {
         let want: u32 = if self.expanded && !self.hidden {
             match self.page {
                 Page::Game if self.hub.is_playing() => 16,
-                Page::Controls if ControlCard::Recycle.visible(self.cfg.hidden_control_cards) => 2000,
+                Page::Controls if !self.control_options && (self.controls.output_open
+                    || [ControlCard::Recycle, ControlCard::Microphone, ControlCard::AudioOutput].iter()
+                        .any(|card| card.visible(self.cfg.hidden_control_cards))) => 2000,
                 Page::Apps if self.picking && (self.app_list.is_none() || self.app_loading) => 33,
                 _ => 0,
             }
@@ -1489,14 +1506,6 @@ impl App {
                 if matches!(self.drag,Some(Drag::Reorder{moved:true,..})) {
                     self.scroll_reorder();
                 }
-                if matches!(self.drag, Some(Drag::ControlSort(_))) {
-                    let view = crate::ui::CONTROL_VIEW;
-                    let y = self.cursor_y - crate::ui::CONTENT_Y;
-                    let next = if y < view.y + 14.0 { self.control_scroll.saturating_sub(1) }
-                        else if y > view.y + view.h - 14.0 { self.control_scroll + 1 }
-                        else { self.control_scroll };
-                    if self.scroll_controls_to(next) { self.render(); }
-                }
             }
             T_DESKTOP_REFRESH => {
                 if self.desktop_job.is_none() {
@@ -1659,6 +1668,7 @@ impl App {
             }
         } else {
             self.close_preview();
+            self.controls.output_open = false;
             self.status_options = false;
             self.page_t = 1.0;
             self.finish_entry(false, false);
@@ -2173,7 +2183,8 @@ impl App {
                     self.show_panel_tip(&text, anchor.x, anchor.y);
                 }
             } else {
-                self.show_panel_tip(label, anchor.x, anchor.y);
+                let detail = self.control_tip(act);
+                self.show_panel_tip(detail.as_deref().unwrap_or(label), anchor.x, anchor.y);
             }
         }
     }
@@ -2181,6 +2192,13 @@ impl App {
     fn panel_tip_text(&self) -> Option<&'static str> {
         match self.hot {
             Some(Act::ShelfItem(_)) => Some("文件信息"),
+            Some(Act::ControlCard(ControlCard::Topmost)) => Some("切换打开 Nock 前工作窗口的置顶状态，再次点击取消"),
+            Some(Act::ControlCard(ControlCard::ShowDesktop)) => Some("最小化窗口，显示 Windows 桌面"),
+            Some(Act::ControlCard(ControlCard::Microphone)) => Some("选择默认录音设备，保留通话设备设置"),
+            Some(Act::MicrophoneMute) => Some("切换默认输入与默认通话输入的静音状态"),
+            Some(Act::OutputPick(_)) => Some("选择音频设备"),
+            Some(Act::ControlCard(ControlCard::AudioOutput)) => Some("在当前面板选择耳机或扬声器，不改变通话设备"),
+            Some(Act::ControlCard(card)) if card.opens_window() => Some("打开 Windows 窗口或系统对话框"),
             Some(Act::ShelfPin(i)) => self.shelf.get(i).map(|path| {
                 if self.shelf_pins.contains(path) { "取消固定" } else { "固定到顶部" }
             }),
@@ -2251,7 +2269,7 @@ impl App {
         }
         let mic_mid = (self.sw.x - AUTO_HIDE_SPACE) / 2.0;
         if !self.expanded && !self.alerting() && !self.timer_running() && !self.clock.active() && self.call_since.is_some() && x > mic_mid - 58.0 && x < mic_mid - 18.0 {
-            self.mic_muted = sys::toggle_mic_mute();
+            self.toggle_control_microphone();
             self.render();
             return;
         }
@@ -2333,6 +2351,7 @@ impl App {
         }
         self.mouse_down = false;
         self.drag = None;
+        self.controls.sort = None;
         self.seek_frac = None;
         self.clip_press = None;
         self.shelf_press = None;
@@ -2405,13 +2424,11 @@ impl App {
                 self.render();
                 return;
             }
-            Drag::ControlSort(card) => {
+            Drag::ControlSort(_) => {
                 self.kill_timer(T_CONTROL_SORT);
-                if let Some(target) = self.control_card_at(x, y) {
-                    let from = self.cfg.control_order.iter().position(|&entry| entry == card);
-                    let to = self.cfg.control_order.iter().position(|&entry| entry == target);
-                    if let Some((from, to)) = from.zip(to).filter(|(from, to)| from != to) {
-                        move_entry(&mut self.cfg.control_order, from, to);
+                if let Some(sort) = self.controls.sort.take() {
+                    if sort.target.is_some() && sort.order != self.cfg.control_order {
+                        self.cfg.control_order = sort.order;
                         store::save_config(&self.cfg);
                     }
                 }
@@ -2443,7 +2460,6 @@ impl App {
                     ScrollPane::AppPicker => self.max_app_picker_row(),
                     ScrollPane::Shelf => self.max_shelf_row(),
                     ScrollPane::Status => crate::ui::status_max_scroll(self),
-                    ScrollPane::Controls => self.max_control_row(),
                 };
                 let row = (fraction * max as f32).round() as usize;
                 match pane {
@@ -2453,7 +2469,6 @@ impl App {
                     ScrollPane::AppPicker => self.scroll_app_picker_to(row),
                     ScrollPane::Shelf => self.scroll_shelf_to(row),
                     ScrollPane::Status => self.scroll_status_to(row),
-                    ScrollPane::Controls => self.scroll_controls_to(row),
                 };
             }
             Some(Drag::Reorder{source,x:sx,y:sy,moved}) => {
@@ -2463,7 +2478,8 @@ impl App {
                 }
                 self.hot=self.hit_at(x,y);
             }
-            Some(Drag::ControlSort(_)) | None => {}
+            Some(Drag::ControlSort(card)) => self.preview_control_sort(card, x, y),
+            None => {}
         }
     }
 
@@ -2534,10 +2550,12 @@ impl App {
             self.todo_row=if delta<0 {(self.todo_row+1).min(self.todo_max())}else{self.todo_row.saturating_sub(1)};
             self.render();
         } else if self.page == Page::Controls {
-            let rows = (delta.unsigned_abs() as usize / 120).max(1);
-            let next = if delta < 0 { self.control_scroll.saturating_add(rows) }
-                else { self.control_scroll.saturating_sub(rows) };
-            if self.scroll_controls_to(next) { self.render(); }
+            if self.controls.output_open {
+                let next = if delta < 0 { self.controls.output_scroll.saturating_add(1) }
+                    else { self.controls.output_scroll.saturating_sub(1) };
+                self.scroll_outputs(next);
+                self.render();
+            }
         } else if self.page == Page::Apps && self.picking {
             let row = if delta < 0 { self.app_scroll.saturating_add(1) } else { self.app_scroll.saturating_sub(1) };
             if delta != 0 && self.scroll_app_picker_to(row) {
@@ -2584,28 +2602,15 @@ impl App {
     }
 
     pub(crate) fn control_cards(&self) -> impl Iterator<Item = ControlCard> + '_ {
-        self.cfg.control_order.iter().copied().filter(|card| {
-            self.control_options || card.visible(self.cfg.hidden_control_cards)
+        self.controls.sort.as_ref().map_or(self.cfg.control_order.as_slice(), |s| s.order.as_slice()).iter().copied().filter(|card| {
+            card.definition().is_some() && (self.control_options || card.visible(self.cfg.hidden_control_cards))
         })
     }
 
-    pub(crate) fn max_control_row(&self) -> usize {
-        self.control_cards().count().div_ceil(CONTROL_COLUMNS).saturating_sub(CONTROL_ROWS)
-    }
-
-    fn scroll_controls_to(&mut self, row: usize) -> bool {
-        let next = row.min(self.max_control_row());
-        if self.control_scroll == next { return false; }
-        self.control_scroll = next;
-        self.hot = None;
-        true
-    }
-
-    pub(crate) fn controls_thumb(&self, track: Rect) -> Option<Rect> {
-        crate::ui::scroll_thumb(track, CONTROL_ROWS, self.max_control_row(), self.control_scroll)
-    }
-
     fn control_card_at(&self, x: f32, y: f32) -> Option<ControlCard> {
+        if let Some(sort) = self.controls.sort.as_ref() {
+            return sort.slots.iter().find_map(|(card, r)| r.contains(x, y).then_some(*card));
+        }
         match self.hit_at(x, y) {
             Some(Act::ControlCard(card) | Act::ControlGrip(card)) => Some(card),
             _ => None,
@@ -2614,7 +2619,7 @@ impl App {
 
     pub(crate) fn control_sort_marker(&self) -> Option<(ControlCard, Option<ControlCard>)> {
         let Some(Drag::ControlSort(card)) = self.drag else { return None };
-        Some((card, self.control_card_at(self.cursor_x, self.cursor_y)))
+        Some((card, self.controls.sort.as_ref().and_then(|s| s.target)))
     }
 
     pub(crate) fn can_undo_desktop(&self) -> bool {
@@ -2623,6 +2628,7 @@ impl App {
                 self.desktop_undo.iter().any(|undo| undo.display.same_except_top(&display))
             })
     }
+    pub(crate) fn desktop_busy(&self) -> bool { self.desktop_job.is_some() }
 
     fn run_desktop_layout(&mut self, restore: bool) {
         if self.desktop_job.is_some() { return; }
@@ -2725,9 +2731,9 @@ impl App {
         self.drag_temporary_focus = false;
         self.cancel_pointer_drag();
         self.status_options = false;
+        self.controls.output_open = false;
         if self.control_options {
             self.control_options = false;
-            self.control_scroll = self.control_scroll.min(self.max_control_row());
         }
         self.close_preview();
         self.prev_page = self.page;
@@ -2759,6 +2765,9 @@ impl App {
     // ------------------------------------------------------------- actions --
 
     pub(crate) fn do_act(&mut self, act: Act, x: f32) {
+        if matches!(act, Act::ControlCard(card) if !matches!(card,
+            ControlCard::Topmost | ControlCard::ShowDesktop | ControlCard::Microphone | ControlCard::AudioOutput))
+            || act == Act::DesktopUndo { self.controls.feedback.clear(); }
         match act {
             Act::Options => crate::options::request_open(self.hwnd),
             Act::TextEntry => {
@@ -2898,7 +2907,7 @@ impl App {
                     self.entering = Some((if self.picking {&self.app_filter}else{&self.grid_filter}).encode_utf16().collect());
                 }
             }
-            Act::ClipScroll | Act::TodoScroll | Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll | Act::ControlScroll => {
+            Act::ClipScroll | Act::TodoScroll | Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll => {
                 if let Some(track) = self.rect_of(act) {
                     let (pane, thumb) = match act {
                         Act::ClipScroll => (ScrollPane::Clips, crate::ui::scroll_thumb(track,CLIP_ROWS,self.clip_max(),self.clip_scroll)),
@@ -2909,7 +2918,6 @@ impl App {
                             crate::ui::scroll_thumb(track, PICK_ROWS, self.max_app_picker_row(), self.app_scroll),
                         ),
                         Act::StatusScroll => (ScrollPane::Status, crate::ui::status_thumb(self, track)),
-                        Act::ControlScroll => (ScrollPane::Controls, self.controls_thumb(track)),
                         _ => (ScrollPane::Shelf, self.shelf_thumb(track)),
                     };
                     if let Some(thumb) = thumb {
@@ -2980,16 +2988,22 @@ impl App {
                 self.scroll_status_to(self.status_scroll_position());
             }
             Act::ControlSettings => {
+                self.controls.output_open = false;
                 self.control_options = !self.control_options;
                 if !self.control_options && ControlCard::Recycle.visible(self.cfg.hidden_control_cards) {
                     self.refresh_recycle();
                 }
                 self.sync_timers();
-                self.control_scroll = 0;
+                self.hot = None;
+            }
+            Act::ControlReset => {
+                self.cfg.control_order = CONTROL_CARDS.to_vec();
+                self.cfg.hidden_control_cards = 0;
+                store::save_config(&self.cfg);
+                self.hot = None;
             }
             Act::ControlGrip(card) => {
-                self.start_drag(Drag::ControlSort(card), x);
-                self.set_timer(T_CONTROL_SORT, 300);
+                self.begin_control_sort(card, x);
             }
             Act::ControlCard(card) if self.control_options => {
                 self.cfg.hidden_control_cards ^= 1u64 << card as u8;
@@ -2999,6 +3013,20 @@ impl App {
             Act::ControlCard(ControlCard::Installed) => sys::open("ms-settings:appsfeatures", ""),
             Act::ControlCard(ControlCard::Recycle) => self.recycle(),
             Act::ControlCard(ControlCard::Desktop) => self.run_desktop_layout(false),
+            Act::ControlCard(ControlCard::Topmost) => self.toggle_control_topmost(),
+            Act::ControlCard(ControlCard::ShowDesktop) => self.show_control_desktop(),
+            Act::ControlCard(ControlCard::Microphone) => self.open_control_devices(controls::DeviceKind::Input),
+            Act::MicrophoneMute => self.toggle_control_microphone(),
+            Act::AudioSettings => sys::open(if self.controls.kind == controls::DeviceKind::Input { "ms-settings:sound-devices" } else { "ms-settings:sound" }, ""),
+            Act::ControlCard(ControlCard::AudioOutput) => self.open_control_outputs(),
+            Act::OutputBack => { self.controls.output_open = false; self.hot = None; }
+            Act::OutputRefresh => self.refresh_control_audio(),
+            Act::OutputPick(index) => self.pick_control_output(index),
+            Act::OutputPage(next) => {
+                let row = if next { self.controls.output_scroll.saturating_add(self.controls.kind.rows()) }
+                    else { self.controls.output_scroll.saturating_sub(self.controls.kind.rows()) };
+                self.scroll_outputs(row);
+            }
             Act::ControlCard(card) => {
                 let index = match card {
                     ControlCard::Display => 0,
@@ -3085,8 +3113,13 @@ impl App {
                 play_sfx(out.sfx);
             }
             Page::Controls if !self.modal_open && !self.control_options => {
+                if (self.controls.output_open || ControlCard::Microphone.visible(self.cfg.hidden_control_cards)
+                    || ControlCard::AudioOutput.visible(self.cfg.hidden_control_cards))
+                    && self.controls.last_read.is_none_or(|at| at.elapsed().as_secs() >= 6) {
+                    self.refresh_control_audio();
+                }
                 let before = (self.recycle_available, self.recycle_busy());
-                self.refresh_recycle();
+                if !self.controls.output_open && ControlCard::Recycle.visible(self.cfg.hidden_control_cards) { self.refresh_recycle(); }
                 if before == (self.recycle_available, self.recycle_busy()) { return; }
             }
             _ => {}
@@ -4257,6 +4290,12 @@ impl App {
     }
 
     pub fn on_shelf_key(&mut self, vk: u16) -> bool {
+        if self.expanded && self.page == Page::Controls && self.controls.output_open && vk == VK_ESCAPE.0 {
+            self.controls.output_open = false;
+            self.hot = None;
+            self.render();
+            return true;
+        }
         if self.drag.is_some() && vk==VK_ESCAPE.0 {
             self.cancel_pointer_drag();
             return true;
@@ -4506,6 +4545,7 @@ impl App {
         // menu or a no-activate window): the card closes once it is no longer
         // the foreground window.
         let fg = unsafe { GetForegroundWindow() };
+        self.remember_control_window(fg);
         if self.launcher_foreground_lost(fg) {
             self.close_launcher();
         }
@@ -4671,6 +4711,8 @@ impl App {
     }
 
     fn refresh_controls(&mut self) {
+        self.remember_control_window(unsafe { GetForegroundWindow() });
+        self.refresh_control_audio();
         if ControlCard::Recycle.visible(self.cfg.hidden_control_cards) {
             self.refresh_recycle();
         }
@@ -5930,7 +5972,7 @@ mod preview {
         a.panel_prev_fg = Some(HWND::default());
         assert_eq!(a.target_size(), (EXP_W, TALL_EXP_H));
 
-        for next in [Page::Apps, Page::Stats, Page::Clipboard, Page::Todo, Page::Shelf] {
+        for next in [Page::Controls, Page::Apps, Page::Stats, Page::Clipboard, Page::Todo, Page::Shelf] {
             a.do_act(Act::Tab(next), 0.0);
             assert!(a.expanded);
             assert!(!a.hidden);
@@ -5947,7 +5989,7 @@ mod preview {
 
     #[test]
     #[ignore = "requires a Windows drawing surface and isolated NOCK_TEST_APPDATA"]
-    fn control_cards_use_equal_tiles_and_persist_pointer_reordering() {
+    fn grouped_controls_preserve_visibility_and_group_reordering() {
         let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
         assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
@@ -5956,54 +5998,72 @@ mod preview {
         app.prev_page = Page::Controls;
         app.expanded = true;
         app.sw = Spring::new(EXP_W);
-        app.sh = Spring::new(EXP_H);
+        app.sh = Spring::new(Page::Controls.expanded_height());
+        app.cfg.control_order = CONTROL_CARDS.to_vec();
+        app.controls.loaded = true;
+        app.controls.mic = controls::MicState::Live;
         app.recycle_available = Some(true);
         app.render();
-        let cards: Vec<_> = app.hits.iter().filter(|hit| matches!(hit.act, Act::ControlCard(_))).collect();
-        assert_eq!(cards.len(), CONTROL_CARDS.len()-1);
-        let region=app.rect_of(Act::Capture(false)).unwrap();
-        let full=app.rect_of(Act::Capture(true)).unwrap();
-        assert!(region.x+region.w<=full.x && region.y==full.y && region.w==full.w);
-        assert!(cards.iter().all(|hit| hit.r.w == 176.0 && hit.r.h == 48.0));
-        assert_eq!(region.cy(),cards[0].r.cy());
-        assert_eq!(cards[1].r.y, cards[0].r.y);
-        assert!(cards[2].r.y > cards[1].r.y);
-        let recycle = Act::ControlCard(ControlCard::Recycle);
-        assert!(app.rect_of(recycle).is_some());
-        for state in [Some(false), None] {
-            app.recycle_available = state;
-            app.render();
-            assert!(app.rect_of(recycle).is_none());
+        assert_eq!(app.target_size().1, Page::Todo.expanded_height());
+        let output = app.rect_of(Act::ControlCard(ControlCard::AudioOutput)).unwrap();
+        let mic = app.rect_of(Act::ControlCard(ControlCard::Microphone)).unwrap();
+        let mute = app.rect_of(Act::MicrophoneMute).unwrap();
+        assert!(output.x < mic.x && output.y == mic.y);
+        assert!(mic.x + mic.w <= mute.x);
+        let region = app.rect_of(Act::Capture(false)).unwrap();
+        let full = app.rect_of(Act::Capture(true)).unwrap();
+        let desktop = app.rect_of(Act::ControlCard(ControlCard::ShowDesktop)).unwrap();
+        assert!(region.x + region.w <= full.x && full.x < desktop.x);
+        assert!(app.rect_of(Act::ControlCard(ControlCard::Sound)).is_none());
+        for card in [ControlCard::Display, ControlCard::Network, ControlCard::Power, ControlCard::Installed, ControlCard::Settings] {
+            let r = app.rect_of(Act::ControlCard(card)).unwrap();
+            assert!(r.y > desktop.y && r.y + r.h < TALL_EXP_H);
         }
-        let click = |app: &mut App, action| {
-            let r = app.rect_of(action).unwrap();
+        app.recycle_available = Some(false);
+        app.render();
+        assert!(app.rect_of(Act::ControlCard(ControlCard::Recycle)).is_none());
+        let click = |app: &mut App, act| {
+            let r = app.rect_of(act).unwrap();
             app.on_lbutton_down(r.cx() as i32, r.cy() as i32);
             app.on_lbutton_up(r.cx() as i32, r.cy() as i32);
             app.render();
         };
         click(&mut app, Act::ControlSettings);
-        assert!(app.rect_of(recycle).is_some());
-        assert!(app.rect_of(Act::ControlGrip(ControlCard::Recycle)).is_some());
-        let grip = app.rect_of(Act::ControlGrip(ControlCard::Desktop)).unwrap();
-        let first = app.rect_of(Act::ControlCard(ControlCard::Screenshot)).unwrap();
-        app.on_lbutton_down(grip.cx() as i32, grip.cy() as i32);
-        app.on_mouse_move(first.cx() as i32, first.cy() as i32);
-        app.on_lbutton_up(first.cx() as i32, first.cy() as i32);
-        assert_eq!(store::load_config().control_order[0], ControlCard::Desktop);
+        assert!(app.rect_of(Act::ControlCard(ControlCard::Recycle)).is_some());
+        assert!(app.rect_of(Act::MicrophoneMute).is_none());
+        let outside: Vec<_> = app.cfg.control_order.iter().copied().filter(|c| c.group() != Some(controls::Group::Window)).collect();
+        let from = app.rect_of(Act::ControlGrip(ControlCard::Screenshot)).unwrap();
+        let to = app.rect_of(Act::ControlCard(ControlCard::Topmost)).unwrap();
+        assert!(from.x < to.x);
+        app.on_lbutton_down(from.cx() as i32, from.cy() as i32);
+        app.on_mouse_move(to.cx() as i32, to.cy() as i32);
+        app.on_lbutton_up(to.cx() as i32, to.cy() as i32);
+        let saved = store::load_config();
+        assert_eq!(saved.control_order.iter().copied().filter(|c| c.group() == Some(controls::Group::Window)).collect::<Vec<_>>(),
+            [ControlCard::ShowDesktop, ControlCard::Topmost, ControlCard::Screenshot, ControlCard::Desktop, ControlCard::Recycle]);
+        assert_eq!(app.cfg.control_order.iter().copied().filter(|c| c.group() != Some(controls::Group::Window)).collect::<Vec<_>>(), outside);
+        let before = app.cfg.control_order.clone();
+        assert!(!app.reorder_control_group(ControlCard::AudioOutput, ControlCard::Display));
+        assert_eq!(app.cfg.control_order, before);
+        app.render();
         click(&mut app, Act::ControlCard(ControlCard::Power));
         click(&mut app, Act::ControlSettings);
         assert!(app.rect_of(Act::ControlCard(ControlCard::Power)).is_none());
         assert!(!ControlCard::Power.visible(store::load_config().hidden_control_cards));
-
-        // Substitute future cards to exercise scrolling before the catalog grows.
-        app.cfg.control_order.extend([ControlCard::Network, ControlCard::Screenshot, ControlCard::Display, ControlCard::Settings]);
+        click(&mut app, Act::ControlSettings);
+        click(&mut app, Act::ControlReset);
+        assert_eq!(store::load_config().control_order, CONTROL_CARDS);
+        assert_eq!(app.cfg.hidden_control_cards, 0);
+        click(&mut app, Act::ControlSettings);
+        app.cfg.hidden_control_cards = u64::MAX;
         app.render();
-        assert!(app.rect_of(Act::ControlScroll).is_some());
-        let fixed = app.rect_of(Act::ControlSettings).unwrap();
-        app.on_wheel(-120, 240, 160);
-        assert_eq!(app.control_scroll, 1);
-        assert_eq!(app.rect_of(Act::ControlSettings).unwrap().y, fixed.y);
-        assert!(app.rect_of(Act::ControlCard(ControlCard::Desktop)).is_none());
+        assert!(app.rect_of(Act::ControlSettings).is_some());
+        assert!(app.rect_of(Act::Capture(false)).is_none());
+        assert!(!app.hits.iter().any(|h| matches!(h.act, Act::ControlCard(_))));
+        click(&mut app, Act::ControlSettings);
+        assert_eq!(app.hits.iter().filter(|h| matches!(h.act, Act::ControlGrip(_))).count(), 12);
+        drop(app);
+        unsafe { windows::Win32::System::Com::CoUninitialize(); }
     }
 
     #[test]

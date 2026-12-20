@@ -6,6 +6,7 @@ use crate::app::*;
 use crate::gfx::*;
 use crate::store::{clip_kind_of, preview, ClipKind};
 use crate::sys;
+mod control_center;
 
 const BLACK: Color = Color(0.0, 0.0, 0.0, 1.0);
 const T1: Color = Color::white(0.96);
@@ -17,7 +18,6 @@ const TIMER_GLYPH: char = '\u{E916}';
 
 /// How far the page area sits below the top of the open panel (the tab row is above it).
 pub const CONTENT_Y: f32 = 40.0;
-pub const CONTROL_VIEW: Rect = Rect::new(24.0, 35.0, 552.0, 158.0);
 pub const SHELF_GRID: Rect = Rect::new(14.0, CONTENT_Y + 77.0, EXP_W - 28.0, 190.0);
 const PANEL_BG: Color = Color(0.098, 0.094, 0.082, 1.0);
 const PANEL_SURFACE: Color = Color(0.137, 0.133, 0.118, 1.0);
@@ -516,7 +516,7 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let start = hits.len();
     let draw_page = |p: Page, ca: f32, hits: &mut Vec<Hit>| match p {
         Page::Media => page_media(a, ca, hits),
-        Page::Controls => page_controls(a, ca, hits),
+        Page::Controls => control_center::draw(a, ca, hits),
         Page::Clipboard => page_clipboard(a, ca, hits),
         Page::Apps => page_apps(a, ca, hits),
         Page::Shelf => page_shelf(a, ca, hits),
@@ -705,127 +705,6 @@ fn draw_media_volume(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     slider(a, volume, level, Act::MediaVolume, if muted { T3 } else { a.accent }, ca, hits, true);
     let label = db.map_or_else(|| format!("{:.0}%", level * 100.0), |db| format!("{db:.1} dB"));
     g.text(&label, value, &g.fonts.tiny, T2.fade(ca), Align::Right);
-}
-
-// -------------------------------------------------------------- controls ----
-
-/// One rounded tile: round icon, title, small state line. `on` fills it with the accent.
-#[allow(clippy::too_many_arguments)]
-fn tile(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, act: Act, glyph: char, title: &str, sub: &str, on: bool) {
-    let g = &a.gfx;
-    let f = &g.fonts;
-    let disabled = act == Act::ControlCard(ControlCard::Recycle)
-        && !a.control_options && (a.recycle_available != Some(true) || a.recycle_busy());
-    if !disabled { hits.push(Hit { r, act }); }
-    let hovered = !disabled && hot(a, act);
-    let bg = if on { a.accent } else if hovered { HOVER } else { SURF };
-    g.fill_rrect(r, 18.0, bg.fade(ca));
-    if on && hovered {
-        g.fill_rrect(r, 18.0, Color::white(0.10 * ca));
-    }
-    let ic = Rect::new(r.x + 12.0, r.y + (r.h - 34.0) / 2.0, 34.0, 34.0);
-    let tint = match glyph { '\u{E722}' => Color(0.98, 0.45, 0.55, 1.0), '\u{E7F4}' => C_MEM, '\u{E767}' => C_UP, '\u{E774}' => C_CPU, '\u{E83F}' => C_BAT, _ => T1 };
-    let tint = if disabled { T3 } else { tint };
-    g.fill_circle(ic.cx(), ic.cy(), 17.0, (if on { Color(0.0, 0.0, 0.0, 0.14) } else { tint.fade(0.16) }).fade(ca));
-    g.icon(glyph, ic, &f.icon14, (if on { BLACK } else { tint }).fade(ca));
-    let (tc, sc) = if disabled { (T3, T3) }
-        else if on { (BLACK, Color(0.0, 0.0, 0.0, 0.65)) } else { (T1, T3) };
-    // title and state line stacked, centred beside the icon
-    let ty = r.y + (r.h - 44.0) / 2.0;
-    g.text(title, Rect::new(r.x + 56.0, ty, r.w - 64.0, 22.0), &f.body, tc.fade(ca), Align::Left);
-    g.text(sub, Rect::new(r.x + 56.0, ty + 24.0, r.w - 64.0, 18.0), &f.tiny, sc.fade(ca), Align::Left);
-}
-
-fn page_controls(a: &App, ca: f32, hits: &mut Vec<Hit>) {
-    let (g, f) = (&a.gfx, &a.gfx.fonts);
-    let edit = Rect::new(450.0, 3.0, 126.0, 27.0);
-    hits.push(Hit { r: edit, act: Act::ControlSettings });
-    if hot(a, Act::ControlSettings) { g.fill_rrect(edit, 9.0, HOVER.fade(ca)); }
-    g.text(if a.control_options { "完成" } else { "自定义卡片" }, edit, &f.small, a.accent.fade(ca), Align::Center);
-
-    let feedback = if a.control_options { "点击切换显示，拖动右侧把手排序" } else { &a.desktop_feedback };
-    g.text(feedback, Rect::new(24.0, 3.0, 348.0, 27.0), &f.tiny, T2.fade(ca), Align::Left);
-    if !a.control_options && a.can_undo_desktop() {
-        let undo = Rect::new(382.0, 3.0, 56.0, 27.0);
-        hits.push(Hit { r: undo, act: Act::DesktopUndo });
-        g.fill_rrect(undo, 9.0, (if hot(a, Act::DesktopUndo) { HOVER } else { SURF }).fade(ca));
-        g.text("撤销", undo, &f.small, a.accent.fade(ca), Align::Center);
-    }
-
-    let marker = a.control_sort_marker();
-    let mut cards = a.control_cards().skip(a.control_scroll * CONTROL_COLUMNS)
-        .take(CONTROL_ROWS * CONTROL_COLUMNS).peekable();
-    if cards.peek().is_none() {
-        g.text("当前没有显示的控制卡片", CONTROL_VIEW, &f.small, T2.fade(ca), Align::Center);
-    }
-    for (i, card) in cards.enumerate() {
-        let r = Rect::new(CONTROL_VIEW.x + (i % CONTROL_COLUMNS) as f32 * 188.0,
-            CONTROL_VIEW.y + (i / CONTROL_COLUMNS) as f32 * 55.0, 176.0, 48.0);
-        let (glyph, title, detail) = match card {
-            ControlCard::Screenshot => ('\u{E722}', "截图", "截取屏幕区域"),
-            ControlCard::Display => ('\u{E7F4}', "显示", "分辨率、缩放"),
-            ControlCard::Sound => ('\u{E767}', "声音", "输出、音量合成器"),
-            ControlCard::Network => ('\u{E774}', "网络", "Wi-Fi、以太网、VPN"),
-            ControlCard::Power => ('\u{E83F}', "电源和电池", "睡眠、节电模式"),
-            ControlCard::Settings => ('\u{E713}', "全部设置", "打开 Windows 设置"),
-            ControlCard::Installed => ('\u{E71D}', "安装的应用", "管理或卸载应用"),
-            ControlCard::Recycle => ('\u{E74D}', "清空回收站", if a.recycle_emptying() {
-                "正在清理，请稍候"
-            } else if a.recycle_busy() {
-                "正在查询回收站"
-            } else { match a.recycle_available {
-                Some(true) => "清空前由系统确认",
-                Some(false) => "回收站为空",
-                None => "暂不可用",
-            }}),
-            ControlCard::Desktop => ('\u{E80A}', "整理桌面图标", "只整理当前屏幕"),
-        };
-        let shown = card.visible(a.cfg.hidden_control_cards);
-        let detail = if a.control_options { if shown { "✓ 已显示" } else { "已隐藏" } } else { detail };
-        let opacity = if a.control_options && !shown { ca * 0.60 } else { ca };
-        if card == ControlCard::Screenshot && !a.control_options {
-            g.fill_rrect(r, 14., PANEL_SURFACE.fade(ca));
-            g.text("截图", Rect::new(r.x + 4., r.y, 49., r.h), &f.body, T1.fade(ca), Align::Center);
-            for (i, label) in ["区域", "全屏"].iter().enumerate() {
-                let act = Act::Capture(i == 1);
-                let b = Rect::new(r.x + 54. + i as f32 * 60., r.y + 3., 57., r.h - 6.);
-                g.fill_rrect(b, 10., if hot(a, act) { a.accent.fade(ca * 0.22) } else { PANEL_FIELD.fade(ca) });
-                if i == 0 {
-                    for dx in [-1., 1.] {
-                        for dy in [-1., 1.] {
-                            let x = b.cx() + dx * 6.;
-                            let y = b.y + 11. + dy * 5.;
-                            g.fill_rrect(Rect::new(x - 1.5 * dx - 2., y - 0.75, 4., 1.5), 0.6, a.accent.fade(ca));
-                            g.fill_rrect(Rect::new(x - 0.75, y - 1.5 * dy - 2., 1.5, 4.), 0.6, a.accent.fade(ca));
-                        }
-                    }
-                } else {
-                    g.icon('\u{E7F4}', Rect::new(b.x, b.y + 2., b.w, 18.), &f.icon14, a.accent.fade(ca));
-                }
-                g.text(label, Rect::new(b.x, b.y + 19., b.w, 19.), &f.small, T1.fade(ca), Align::Center);
-                hits.push(Hit { r: b, act });
-            }
-            continue;
-        }
-        tile(a, opacity, hits, r, Act::ControlCard(card), glyph, title, detail, false);
-        if a.control_options {
-            let grip = Rect::new(r.x + r.w - 33.0, r.y + 6.0, 28.0, 36.0);
-            hits.push(Hit { r: grip, act: Act::ControlGrip(card) });
-            let dragged = marker.is_some_and(|(source, _)| source == card);
-            let target = marker.is_some_and(|(source, target)| source != card && target == Some(card));
-            if dragged || target { g.stroke_rrect(r, 18.0, a.accent.fade(ca), if target { 2.0 } else { 1.0 }); }
-            if dragged || hot(a, Act::ControlGrip(card)) { g.fill_rrect(grip, 8.0, HOVER.fade(ca)); }
-            for offset in [-4.0, 0.0, 4.0] {
-                for column in [-2.0, 2.0] {
-                    g.fill_circle(grip.cx() + column, grip.cy() + offset, 1.2, T2.fade(ca));
-                }
-            }
-        }
-    }
-    let track = Rect::new(581.0, CONTROL_VIEW.y, 11.0, CONTROL_VIEW.h);
-    if let Some(thumb) = a.controls_thumb(track) {
-        draw_scrollbar(a, ca, hits, Act::ControlScroll, track, thumb);
-    }
 }
 
 // ----------------------------------------------------------------- power ----

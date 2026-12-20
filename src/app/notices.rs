@@ -159,6 +159,7 @@ impl App {
         for event in events {
             match event {
                 Event::Rebind => {
+                    if self.expanded && self.page == Page::Controls { self.refresh_control_audio(); }
                     self.audio_feedback.clear_volume();
                     self.notices.cancel(&Key::Volume);
                     if let Some(source) = self.notice_sources.as_mut() {
@@ -169,6 +170,7 @@ impl App {
                     self.output_volume_notice(level, muted, Instant::now());
                 }
                 Event::Microphone(muted, _) => {
+                    if self.expanded && self.page == Page::Controls { self.refresh_control_audio(); }
                     self.mic_muted = muted;
                     if self.cfg.notices.microphone {
                         self.notices.cancel(&Key::MicrophoneUse);

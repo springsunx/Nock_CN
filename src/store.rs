@@ -445,7 +445,7 @@ pub fn load_config() -> Config {
                 #[cfg(windows)]
                 "notch_date_format" => cfg.notch_date_format = crate::cal::NotchDateFormat::from_id(v.trim().parse().unwrap_or_default()),
                 #[cfg(windows)]
-                "control_order" => cfg.control_order = parse_order(v, &crate::app::CONTROL_CARDS, |card| card as u8),
+                "control_order" => cfg.control_order = parse_control_order(v),
                 #[cfg(windows)]
                 "hidden_control_cards" => cfg.hidden_control_cards = v.trim().parse().unwrap_or_default(),
                 "smart_hide" => cfg.smart_hide = on,
@@ -568,6 +568,19 @@ pub fn save_config(c: &Config) {
 
 #[cfg(windows)]
 pub const WINDOWS_TAB_MASK: u16 = (1 << crate::app::PAGES.len()) - 1;
+
+#[cfg(windows)]
+fn parse_control_order(raw: &str) -> Vec<crate::app::ControlCard> {
+    use crate::app::CONTROL_CARDS;
+    let mut order = parse_order(raw, &CONTROL_CARDS, |card| card as u8);
+    // Recognize stock orders from both previous layouts. Custom relative order
+    // is retained inside each new group, and the reserved Sound ID is untouched.
+    let ids: Vec<_> = raw.split(',').filter_map(|v| v.trim().parse::<u8>().ok()).collect();
+    if ids == [9,10,11,12,0,6,1,2,3,4,5,7,8] || ids == [0,1,2,3,6,4,5,7,8] {
+        order = CONTROL_CARDS.to_vec();
+    }
+    order
+}
 
 #[cfg(windows)]
 fn parse_order<T: Copy + Eq>(raw: &str, defaults: &[T], id: impl Fn(T) -> u8) -> Vec<T> {
@@ -880,5 +893,30 @@ mod pin_tests {
             assert!(!one_line.contains('\n') && !one_line.contains('\r'));
             assert_eq!(pin_unescape(&one_line), t);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod control_order_tests {
+    use super::*;
+    use crate::app::{ControlCard::*, CONTROL_CARDS};
+    #[test]
+    fn legacy_controls_move_actions_first_and_keep_hidden_ids_and_custom_order() {
+        let legacy = parse_control_order("8,1,6,0,2,3,4,5,7,8,255");
+        assert_eq!(legacy.len(), 13);
+        assert_eq!(&legacy[..9], &[Recycle, Display, Desktop, Screenshot, Sound, Network, Power, Settings, Installed]);
+        assert_eq!(parse_control_order("9,10,11,12,0,6,1,2,3,4,5,7,8"), CONTROL_CARDS);
+        assert_eq!(parse_control_order("0,1,2,3,6,4,5,7,8"), CONTROL_CARDS);
+        for (card, id) in [(Screenshot,0), (Display,1), (Sound,2), (Network,3), (Power,4),
+            (Settings,5), (Desktop,6), (Installed,7), (Recycle,8)] {
+            assert_eq!(card as u8, id);
+            assert!(!card.visible(1 << id));
+        }
+        let mut custom = CONTROL_CARDS.to_vec();
+        custom.reverse();
+        let saved = format_order(custom.iter().map(|card| *card as u8));
+        assert_eq!(parse_control_order(&saved), custom);
+        assert!(Sound.definition().is_none());
+        assert_eq!(CONTROL_CARDS.iter().filter(|card| card.definition().is_some()).count(), 12);
     }
 }

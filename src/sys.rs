@@ -267,19 +267,9 @@ pub(crate) fn process_image(process: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-/// Default microphone: current mute state, or flip it. Returns the new state.
+/// Default microphone's current mute state.
 pub fn mic_muted() -> bool {
     mic_endpoint().and_then(|ep| unsafe { ep.GetMute().ok() }).is_some_and(|m| m.as_bool())
-}
-
-pub fn toggle_mic_mute() -> bool {
-    let now = !mic_muted();
-    if let Some(ep) = mic_endpoint() {
-        unsafe {
-            let _ = ep.SetMute(now, std::ptr::null());
-        }
-    }
-    now
 }
 
 fn mic_endpoint() -> Option<IAudioEndpointVolume> {
