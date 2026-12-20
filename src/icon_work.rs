@@ -4,6 +4,71 @@ use crate::{background::Latest, gfx::*, store::AppEntry, sys};
 use std::{cell::RefCell, collections::HashMap, path::Path, sync::Arc, time::SystemTime};
 use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::DestroyIcon};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Details {
+    pub modified: String,
+    pub size: String,
+}
+impl Details {
+    pub fn unavailable() -> Self {
+        Self {
+            modified: "—".into(),
+            size: "—".into(),
+        }
+    }
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::{
+            Foundation::{FILETIME, SYSTEMTIME},
+            System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        };
+        let ticks = meta.last_write_time();
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        let modified = unsafe {
+            if FileTimeToSystemTime(&ft, &mut utc).is_ok()
+                && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+            {
+                format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}",
+                    local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+                )
+            } else {
+                "—".into()
+            }
+        };
+        Self {
+            modified,
+            size: if meta.is_dir() {
+                "文件夹".into()
+            } else if meta.is_file() {
+                file_size(meta.len())
+            } else {
+                "—".into()
+            },
+        }
+    }
+}
+fn file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        value /= 1024.;
+        unit = next;
+        if value < 1024. {
+            break;
+        }
+    }
+    format!("{value:.1} {unit}")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
     pub target: String,
@@ -38,6 +103,7 @@ pub struct Tile {
     pub key: Key,
     pub image: Option<Arc<Raster>>,
     pub kind: &'static str,
+    pub details: Option<Details>,
 }
 type Stamp = Option<(u64, Option<SystemTime>)>;
 struct Cache {
@@ -144,7 +210,11 @@ pub fn load(keys: Vec<Key>) -> Vec<Tile> {
                     key: key.clone(),
                     image,
                     kind,
-
+                    details: key.inspect.then(|| {
+                        meta.as_ref()
+                            .map(Details::from_metadata)
+                            .unwrap_or_else(Details::unavailable)
+                    }),
                 };
                 cache.icons.insert(key, (stamp, tile.clone()));
                 tile
@@ -212,5 +282,14 @@ mod tests {
                 .iter()
                 .any(|pixel| pixel[3] != 0));
         }
+    }
+    #[test]
+    fn file_size_units_keep_zero_small_and_large_files_readable() {
+        assert_eq!(file_size(0), "0 B");
+        assert_eq!(file_size(1023), "1023 B");
+        assert_eq!(file_size(1024), "1.0 KB");
+        assert_eq!(file_size(1024 * 1024), "1.0 MB");
+        assert_eq!(file_size(5 * 1024 * 1024 * 1024), "5.0 GB");
+        assert_eq!(file_size(u64::MAX), "16.0 EB");
     }
 }

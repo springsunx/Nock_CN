@@ -1020,6 +1020,7 @@ pub struct Launcher {
     programs: Vec<String>,
     apps: Vec<store::AppEntry>,
     icons: HashMap<String, Option<ID2D1Bitmap>>,
+    file_details: HashMap<String, crate::icon_work::Details>,
     icon_pending: HashSet<String>,
     icon_worker: Option<crate::icon_work::Worker>,
     icon_rows: Vec<String>,
@@ -1118,6 +1119,7 @@ impl Launcher {
             programs: Vec::new(),
             apps: Vec::new(),
             icons: HashMap::new(),
+            file_details: HashMap::new(),
             icon_pending: HashSet::new(),
             icon_worker: None,
             icon_rows: Vec::new(),
@@ -1345,6 +1347,7 @@ fn draggable_result(run: bool, results: &[String], row: usize) -> Option<String>
 }
 
 struct RowDraw {
+    details: Option<crate::icon_work::Details>,
     name: String,
     sub: String,
     glyph: Option<char>,
@@ -1871,6 +1874,7 @@ impl App {
             // The card is transient: release the drawing surface and icon cache
             // while it is hidden so an idle Nock pays nothing for it.
             l.icons.clear();
+            l.file_details.clear();
             l.icon_pending.clear();
             l.gfx = None;
             unsafe {
@@ -1965,6 +1969,7 @@ impl App {
         if let Some(g) = &l.gfx {
             for (row, tile) in l.icon_rows.iter().zip(tiles) {
                 let bitmap = tile.image.as_ref().and_then(|image| g.bitmap_from_raster(image).ok());
+                if let Some(details) = tile.details { l.file_details.insert(row.clone(), details); }
                 l.icons.insert(row.clone(), bitmap);
             }
         }
@@ -1973,7 +1978,7 @@ impl App {
     fn ensure_icons(&mut self) {
         let Some(l) = self.launcher.as_mut() else { return };
         if !l.open { return; }
-        if l.icons.len() > 300 { l.icons.clear(); l.icon_pending.clear(); }
+        if l.icons.len() > 300 { l.icons.clear(); l.file_details.clear(); l.icon_pending.clear(); }
         let mut keys = Vec::new();
         for (index, path) in l.results.iter().enumerate().skip(l.top).take(l.rows_visible()) {
             if quick::split(path).is_some() || l.icons.contains_key(path) { continue; }
@@ -3198,7 +3203,8 @@ impl App {
                 } else {
                     RowFallback::Generic
                 };
-                RowDraw { name: a, sub: b, glyph, icon, fallback }
+                let details = (!run && l.file_result(i).is_some()).then(|| l.file_details.get(p).cloned().unwrap_or_else(crate::icon_work::Details::unavailable));
+                RowDraw { name: a, sub: b, glyph, icon, fallback, details }
             })
             .collect();
         let caret = {
@@ -3328,7 +3334,12 @@ impl App {
                             }
                             let left = PAD + 16.0 + 28.0 + 14.0;
                             let width = col_w - left - (PAD + 14.0);
-                            g.text(&row.name, Rect::new(left, y0 + 7.0, width, 22.0), &g.fonts.body, T1, Align::Left);
+                            let name_w = if row.details.is_some() { (width - 198.).max(1.) } else { width };
+                            g.text(&row.name, Rect::new(left, y0 + 7.0, name_w, 22.0), &g.fonts.body, T1, Align::Left);
+                            if let Some(details) = &row.details {
+                                g.text(&details.modified, Rect::new(left + name_w + 10., y0 + 7., 112., 22.), &g.fonts.tiny, T2, Align::Right);
+                                g.text(&details.size, Rect::new(left + width - 66., y0 + 7., 66., 22.), &g.fonts.tiny, T2, Align::Right);
+                            }
                             g.text(&row.sub, Rect::new(left, y0 + 29.0, width, 18.0), &g.fonts.tiny, T2, Align::Left);
                         }
                         if let Some((track, thumb, _)) = result_scrollbar(
@@ -3602,6 +3613,46 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires isolated NOCK_TEST_APPDATA and native drawing; reads temporary file metadata only"]
+    fn file_result_details_load_in_background_and_preserve_selection() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile.clone()));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let root = PathBuf::from(profile);
+        let file = root.join("example.txt"); let folder = root.join("folder");
+        std::fs::write(&file, vec![b'x'; 4096]).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths: Vec<_> = [file, folder, root.join("missing.txt")].iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut app = App::new(HWND::default(), 1.).unwrap();
+        let mut launcher = Launcher::new(HWND::default());
+        launcher.open = true;
+        launcher.input = InputText::new("example");
+        launcher.results = paths.clone(); launcher.sel = 1; launcher.result_focused = true;
+        launcher.width_px = 580; launcher.height = 400.; launcher.target_h = 400.;
+        launcher.gfx = Some(Gfx::new(1100, 600, 1.).unwrap());
+        app.launcher = Some(launcher);
+        app.ensure_icons();
+        assert!(app.launcher.as_ref().unwrap().file_details.is_empty());
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        while app.launcher.as_ref().unwrap().icon_worker.as_ref().unwrap().pending() {
+            app.on_launcher_icons();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let launcher = app.launcher.as_ref().unwrap();
+        let details = &launcher.file_details[&paths[0]];
+        assert_eq!(details.size, "4.0 KB");
+        assert_eq!(details.modified.len(), 16);
+        assert!(details.modified.starts_with('2'));
+        assert_eq!(launcher.file_details[&paths[1]].size, "文件夹");
+        assert_eq!(launcher.file_details[&paths[2]], crate::icon_work::Details::unavailable());
+        assert_eq!((launcher.sel, launcher.top), (1, 0));
+        assert_eq!(String::from_utf16_lossy(&launcher.input.units), "example");
+        let gfx = launcher.gfx.as_ref().unwrap();
+        assert!(gfx.text_width(&details.modified, &gfx.fonts.tiny) <= 112.);
+        assert!(gfx.text_width(&details.size, &gfx.fonts.tiny) <= 66.);
+    }
     #[test]
     #[ignore = "requires isolated NOCK_TEST_APPDATA and native drawing; completion reads only temporary folders"]
     fn async_run_completion_applies_only_latest_query() {
