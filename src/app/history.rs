@@ -352,6 +352,82 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires isolated NOCK_TEST_APPDATA and native drawing; reads temporary files without changing the system clipboard"]
+    fn clipboard_file_icon_previews_without_pasting_and_steps_group_files() {
+        use windows::Win32::System::Com::*;
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile.clone()));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let root = PathBuf::from(profile);
+        let image = root.join("picture.png"); let text = root.join("notes.txt"); let missing = root.join("missing.pdf");
+        std::fs::copy("assets/icon256.png", &image).unwrap();
+        std::fs::write(&text, "clipboard file preview text").unwrap();
+        let paths: Vec<_> = [image, text, missing].iter().map(|path| path.to_string_lossy().into_owned()).collect();
+        let key = file_key(&paths).unwrap();
+        let mut app = App::new(HWND::default(), 1.).unwrap();
+        app.clips = vec![key.clone()]; app.pins.clear();
+        app.page = Page::Clipboard; app.prev_page = Page::Clipboard;
+        app.expanded = true; app.sw = Spring::new(EXP_W); app.sh = Spring::new(EXP_H);
+        app.render();
+        let icon = app.rect_of(Act::PicturePreview(0)).expect("file icon must be a preview target");
+        assert_eq!(app.hit_at(icon.cx(), icon.cy()), Some(Act::PicturePreview(0)));
+        assert!(app.rect_of(Act::ClipLocate(0)).is_some());
+        let wait = |app: &mut App| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while app.preview_loader.as_ref().is_some_and(|loader| loader.pending()) {
+                app.on_preview_ready();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        app.on_lbutton_down(icon.cx() as i32, icon.cy() as i32);
+        app.on_lbutton_up(icon.cx() as i32, icon.cy() as i32);
+        wait(&mut app);
+        assert!(app.expanded && app.preview.as_ref().unwrap().has_image());
+        assert_eq!(app.preview.as_ref().unwrap().path, paths[0]);
+        assert_eq!(app.preview.as_ref().unwrap().position, (1, 3));
+        assert_eq!(app.clips.as_slice(), std::slice::from_ref(&key));
+        assert!(app.panel_preview_key(VK_RIGHT.0)); wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path, paths[1]);
+        assert!(app.preview.as_ref().unwrap().lines.iter().any(|line| line.contains("clipboard file preview text")));
+        assert!(app.panel_preview_key(VK_RIGHT.0)); wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path, paths[2]);
+        assert!(!app.preview.as_ref().unwrap().has_image());
+        assert!(app.panel_preview_key(VK_LEFT.0)); wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path, paths[1]);
+        assert!(app.panel_preview_key(VK_ESCAPE.0));
+        assert!(app.preview.is_none());
+        assert_eq!(app.clips.as_slice(), std::slice::from_ref(&key));
+        // Pinned file groups use the same icon action and stay pinned.
+        app.pins = vec![key.clone()]; app.clips.clear(); app.render();
+        app.do_act(Act::PicturePreview(0), 0.); wait(&mut app);
+        assert_eq!(app.pins, [key]);
+        assert_eq!(app.preview.as_ref().unwrap().path, paths[0]);
+        // Independently copied files and stored pictures share one browsing sequence.
+        app.close_preview(); app.pins.clear();
+        let first = file_key(&[paths[0].clone()]).unwrap();
+        let second = file_key(&[paths[1].clone()]).unwrap();
+        app.clips = vec![first.clone(), "普通文本记录".into(), second.clone()];
+        app.sample_picture();
+        let image_key = app.clips[0].clone();
+        app.preview_picture(0); wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().position, (1, 3));
+        assert_eq!(app.preview_clip.as_ref(), Some(&image_key));
+        assert!(app.panel_preview_key(VK_RIGHT.0)); wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path, paths[0]);
+        assert_eq!(app.preview.as_ref().unwrap().position, (2, 3));
+        assert!(app.panel_preview_key(VK_RIGHT.0)); wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path, paths[1]);
+        assert_eq!(app.preview.as_ref().unwrap().position, (3, 3));
+        assert!(app.panel_preview_key(VK_RIGHT.0));
+        assert_eq!(app.preview.as_ref().unwrap().position, (3, 3));
+        assert!(app.panel_preview_key(VK_LEFT.0)); wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path, paths[0]);
+        app.close_preview();
+        drop(app);
+        unsafe { CoUninitialize(); }
+    }
+    #[test]
     fn clipboard_groups_and_limits() {
         assert_eq!(limit("19"), None);
         assert_eq!(limit("20"), Some(20));

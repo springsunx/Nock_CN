@@ -13,6 +13,8 @@ fn load(source: Source) -> FileData {
     }
 }
 
+struct ClipTarget { key: String, path: Option<String>, row: usize }
+
 fn released_after_hold(start: u32, end: u32) -> bool {
     end.wrapping_sub(start) >= 750
 }
@@ -172,22 +174,41 @@ impl App {
         self.preview = Some(v);
         self.preview_clip = None;
     }
+    fn clip_preview_targets(&self) -> Vec<ClipTarget> {
+        let mut targets = Vec::new();
+        for (row, (key, _)) in self.clip_view().into_iter().enumerate() {
+            if let Some(paths) = file_paths(key) {
+                targets.extend(paths.into_iter().map(|path| ClipTarget { key: key.to_owned(), path: Some(path), row }));
+            } else if self.pictures.items.contains_key(key) {
+                targets.push(ClipTarget { key: key.to_owned(), path: None, row });
+            }
+        }
+        targets
+    }
     pub(super) fn preview_picture(&mut self, index: usize) {
         if self.entry_search { self.finish_entry(true, false); }
-        let view = self.clip_view();
-        let Some(&(key, _)) = view.get(index) else { return };
-        let Some(picture) = self.pictures.items.get(key) else { return };
-        let bytes = picture.frame.preview_bytes().to_vec();
-        let mut images = view.iter().filter(|(key, _)| self.pictures.items.contains_key(*key));
-        let count = images.clone().count();
-        let Some(at) = images.position(|&(current, _)| current == key) else { return };
-        let key = key.to_owned();
-        let Some(viewer) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(""), self.prefer_full(), (at + 1, count), self.preview_rect) else { return };
-        self.queue_preview(Source::Picture(bytes));
-        self.preview_clip = Some(key);
+        let targets = self.clip_preview_targets();
+        if let Some(at) = targets.iter().position(|target| target.row == index) {
+            self.show_clip_target(at, &targets);
+        }
+    }
+    fn show_clip_target(&mut self, index: usize, targets: &[ClipTarget]) {
+        let Some(target) = targets.get(index) else { return };
+        let source = match &target.path {
+            Some(path) => Source::File(path.clone()),
+            None => {
+                let Some(picture) = self.pictures.items.get(&target.key) else { return };
+                Source::Picture(picture.frame.preview_bytes().to_vec())
+            }
+        };
+        let path = target.path.as_deref().unwrap_or("");
+        let Some(view) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(path), self.prefer_full(), (index + 1, targets.len()), self.preview_rect) else { return };
+        self.queue_preview(source);
+        self.preview_clip = Some(target.key.clone());
+        self.clip_scroll = self.clip_scroll.clamp((target.row + 1).saturating_sub(CLIP_ROWS), target.row);
         self.cancel_panel_tip();
         self.focus_panel();
-        self.preview = Some(viewer);
+        self.preview = Some(view);
     }
     pub(super) fn switch_panel_preview(&mut self, hit: Option<Act>) -> bool {
         if self.shell_session.is_some() || self.is_entering() {
@@ -220,22 +241,13 @@ impl App {
             return;
         };
         if let Some(current) = &self.preview_clip {
-            let view = self.clip_view();
-            let ids: Vec<_> = view
-                .iter()
-                .enumerate()
-                .filter(|(_, (key, _))| self.pictures.items.contains_key(*key))
-                .map(|(i, _)| i)
-                .collect();
-            let Some(at) = ids.iter().position(|&i| view[i].0 == current) else {
-                self.close_preview();
-                return;
+            let targets = self.clip_preview_targets();
+            let path = (!v.path.is_empty()).then_some(v.path.as_str());
+            let Some(at) = targets.iter().position(|target| &target.key == current && target.path.as_deref() == path) else {
+                self.close_preview(); return;
             };
-            let Some(&i) = at.checked_add_signed(d as isize).and_then(|n| ids.get(n)) else {
-                return;
-            };
-            self.clip_scroll = self.clip_scroll.clamp((i + 1).saturating_sub(CLIP_ROWS), i);
-            self.preview_picture(i);
+            let Some(next) = at.checked_add_signed(d as isize).filter(|next| *next < targets.len()) else { return };
+            self.show_clip_target(next, &targets);
         } else {
             let Some(at) = self
                 .shelf_indices()

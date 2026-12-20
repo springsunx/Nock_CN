@@ -1359,6 +1359,7 @@ fn page_clipboard(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             let path = std::path::Path::new(first);
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(first);
             let icon = Rect::new(r.x + 9., r.y + 6., 27., 27.);
+            hits.push(Hit { r: icon, act: Act::PicturePreview(idx) });
             if let Some(bitmap) = a.clip_file_icon(first) {
                 g.draw_bitmap(&bitmap, icon, 2., ca);
             } else {

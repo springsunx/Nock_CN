@@ -2186,7 +2186,7 @@ impl App {
             }),
             Some(Act::ShelfDel(_)) => Some("从暂存区移除"),
             Some(Act::TodoFocus(_)) => Some("为这条待办开始 25 分钟专注，完成后仍需手动勾选"),
-            Some(Act::PicturePreview(_))=>Some("点击缩略图预览 · 滚轮缩放 · 右键关闭"),
+            Some(Act::PicturePreview(_))=>Some("点击图标或缩略图内置预览 · 右键关闭"),
             Some(Act::Capture(false))=>Some("单击窗口或拖动框选 · Esc 取消"),
             Some(Act::Capture(true))=>Some("截取当前屏幕并复制到剪贴板"),
             Some(Act::ClipItem(_)) => Some("单击粘贴 · 按住拖出"),
