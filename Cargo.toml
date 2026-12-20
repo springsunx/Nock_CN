@@ -75,6 +75,7 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -99,3 +100,7 @@ codegen-units = 1
 # is restarted by Task Scheduler if it ever aborts.
 panic = "abort"
 strip = true
+
+# Compact the UI executable while keeping the search service speed optimized.
+[profile.release.package.nock]
+opt-level = "s"

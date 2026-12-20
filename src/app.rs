@@ -6410,6 +6410,60 @@ mod preview {
     }
 
     #[test]
+    #[ignore = "native rendering timing probe; requires isolated NOCK_TEST_APPDATA and does not present windows"]
+    fn size_profile_render_latency() {
+        use windows::Win32::System::Com::CoUninitialize;
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let mut app = App::new(HWND::default(), 1.).unwrap();
+        app.cfg.countdown_sound = false;
+        app.cfg.eq_animation = true;
+        app.mstate.has_session = true;
+        app.mstate.title = "Render timing".into();
+        app.mstate.artist = "Local fixture".into();
+        app.mstate.playing = true;
+        app.media_volume = Some((0.46, false));
+        app.stats = Some((23, 61));
+        app.todos = (0..24).map(|i| Todo { text: format!("测试待办 {i}"), done: i % 3 == 0, schedule: Default::default() }).collect();
+        app.clips = (0..24).map(|i| format!("测试剪贴板内容 {i}")).collect();
+        app.apps = (0..24).map(|i| AppEntry { name: format!("工具 {i}"), target: "hotkey:Ctrl+K".into(), args: String::new(), icon: String::new() }).collect();
+        fn measure(app: &mut App, name: &str, w: f32, h: f32) {
+            let mut times = Vec::with_capacity(128);
+            for frame in 0..144 {
+                app.spin_t = frame as f32 * 0.15;
+                let started = Instant::now();
+                app.gfx.begin(w.ceil() as i32, h.ceil() as i32).unwrap();
+                let mut hits = Vec::new();
+                crate::ui::draw(app, w, h, &mut hits);
+                app.gfx.end().unwrap();
+                std::hint::black_box(hits.len());
+                if frame >= 16 { times.push(started.elapsed().as_secs_f64() * 1_000_000.); }
+            }
+            times.sort_by(f64::total_cmp);
+            println!("BENCH {{\"case\":\"{name}\",\"p50_us\":{:.3},\"p95_us\":{:.3}}}", times[64], times[121]);
+        }
+        app.expanded = true;
+        app.sw = Spring::new(EXP_W);
+        for page in PAGES {
+            app.page = page;
+            app.prev_page = page;
+            app.sh = Spring::new(page.expanded_height());
+            app.snap_tab();
+            measure(&mut app, &format!("panel-{page:?}"), EXP_W, page.expanded_height());
+        }
+        app.expanded = false;
+        for playing in [false, true] {
+            app.mstate.playing = playing;
+            let (w, h) = app.target_size();
+            app.sw = Spring::new(w);
+            app.sh = Spring::new(h);
+            measure(&mut app, if playing { "notch-playing" } else { "notch-paused" }, w, h);
+        }
+        drop(app);
+        unsafe { CoUninitialize(); }
+    }
+    #[test]
     #[ignore]
     fn render_pages() {
         unsafe {

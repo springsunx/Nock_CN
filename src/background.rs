@@ -1,16 +1,27 @@
 //! One worker and one replaceable pending request per consumer. Slow disk/COM
 //! calls never hold the queue lock, and stale results never reach the UI.
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::{
+    any::Any,
+    marker::PhantomData,
+    sync::{mpsc, Arc, Condvar, Mutex},
+};
 use windows::Win32::{Foundation::*, System::Com::*, UI::WindowsAndMessaging::*};
 
-struct State<I> {
-    pending: Option<(u64, I)>,
+type Value = Box<dyn Any + Send>;
+type Work = Box<dyn FnMut(Value) -> Value + Send>;
+
+struct State {
+    pending: Option<(u64, Value)>,
     sequence: u64,
     closed: bool,
 }
 pub struct Latest<I, O> {
-    state: Arc<(Mutex<State<I>>, Condvar)>,
-    results: mpsc::Receiver<(u64, O)>,
+    core: Core,
+    types: PhantomData<fn(I) -> O>,
+}
+struct Core {
+    state: Arc<(Mutex<State>, Condvar)>,
+    results: mpsc::Receiver<(u64, Value)>,
     outstanding: bool,
 }
 impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
@@ -19,6 +30,40 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
         message: u32,
         mut work: impl FnMut(I) -> O + Send + 'static,
     ) -> Option<Self> {
+        // Only this small adapter is specialized for each request/result pair.
+        // Thread startup, queues and cancellation have one shared implementation.
+        let work = Box::new(move |input: Value| {
+            let Ok(input) = input.downcast::<I>() else {
+                unreachable!("worker input type");
+            };
+            Box::new(work(*input)) as Value
+        });
+        Some(Self {
+            core: Core::new(hwnd, message, work)?,
+            types: PhantomData,
+        })
+    }
+    pub fn pending(&self) -> bool {
+        self.core.pending()
+    }
+    pub fn submit(&mut self, input: I) {
+        self.core.submit(Box::new(input));
+    }
+    pub fn poll(&mut self) -> Option<O> {
+        self.core.poll().map(|value| {
+            let Ok(value) = value.downcast::<O>() else {
+                unreachable!("worker output type");
+            };
+            *value
+        })
+    }
+    pub fn cancel(&mut self) {
+        self.core.cancel();
+    }
+}
+impl Core {
+    #[inline(never)]
+    fn new(hwnd: HWND, message: u32, mut work: Work) -> Option<Self> {
         let state = Arc::new((
             Mutex::new(State {
                 pending: None,
@@ -78,14 +123,14 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
     pub fn pending(&self) -> bool {
         self.outstanding
     }
-    pub fn submit(&mut self, input: I) {
+    fn submit(&mut self, input: Value) {
         self.outstanding = true;
         let mut state = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         state.sequence = state.sequence.wrapping_add(1);
         state.pending = Some((state.sequence, input));
         self.state.1.notify_one();
     }
-    pub fn poll(&mut self) -> Option<O> {
+    fn poll(&mut self) -> Option<Value> {
         let sequence = self
             .state
             .0
@@ -109,7 +154,7 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
         state.pending = None;
     }
 }
-impl<I, O> Drop for Latest<I, O> {
+impl Drop for Core {
     fn drop(&mut self) {
         let mut state = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
@@ -122,6 +167,69 @@ impl<I, O> Drop for Latest<I, O> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+    #[test]
+    fn shared_worker_preserves_distinct_types_and_stateful_handlers() {
+        fn wait<I: Send + 'static, O: Send + 'static>(worker: &mut Latest<I, O>) -> O {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(output) = worker.poll() {
+                    return output;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut sum = 0;
+        let mut numbers = Latest::new(HWND::default(), 0, move |value: u32| {
+            sum += value;
+            sum.to_string()
+        })
+        .unwrap();
+        let mut strings = Latest::new(HWND::default(), 0, |value: String| {
+            let length = value.chars().count();
+            (value, length)
+        })
+        .unwrap();
+        numbers.submit(7);
+        strings.submit("图片".into());
+        assert_eq!(wait(&mut numbers), "7");
+        assert_eq!(wait(&mut strings), ("图片".to_string(), 2));
+        numbers.submit(5);
+        assert_eq!(wait(&mut numbers), "12");
+    }
+    #[test]
+    fn replaced_and_cancelled_owned_payloads_are_released() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Payload(usize, Arc<AtomicUsize>);
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let mut worker = Latest::new(HWND::default(), 0, move |input: Payload| {
+            if input.0 == 0 {
+                entered.send(()).unwrap();
+                gate.recv().unwrap();
+            }
+            input
+        })
+        .unwrap();
+        worker.submit(Payload(0, dropped.clone()));
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        worker.submit(Payload(1, dropped.clone()));
+        worker.submit(Payload(2, dropped.clone()));
+        worker.cancel();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dropped.load(Ordering::SeqCst) != 3 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.poll().is_none());
+    }
     #[test]
     fn slow_work_coalesces_to_latest_and_cancel_discards_completed_results() {
         let (entered, started) = mpsc::channel();
@@ -141,7 +249,16 @@ mod tests {
         }
         assert_eq!(worker.poll(), None);
         assert_eq!(
-            worker.state.0.lock().unwrap().pending.as_ref().unwrap().0,
+            worker
+                .core
+                .state
+                .0
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .0,
             100
         );
         release.send(()).unwrap();

@@ -21,6 +21,8 @@
 
    构建会同时生成 `target\release\nock.exe` 和 `target\release\rs.exe`。`rs.exe` 是文件搜索服务（源码位于 `rs\` 目录），供启动器的文件搜索使用。
 
+   发布构建对 Nock 主程序采用 `s` 级体积优化，文件搜索组件 `rs.exe` 保留 `3` 级速度优化；完整 LTO、单代码生成单元、符号剥离及静态运行库配置保持启用。
+
 3. 运行 `target\release\nock.exe`。便携程序可放在固定目录使用，应用数据保存在 `%APPDATA%\Nock\`。如需文件搜索，请将 `rs.exe` 与 `nock.exe` 放在同一目录，并在「选项 → 应用与系统」中点击「安装搜索服务」。
 
 如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=0.13.0 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
