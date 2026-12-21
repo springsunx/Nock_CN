@@ -1,11 +1,15 @@
 //! Tiny plain-text persistence in %APPDATA%\Nock. No serde, no TOML crate.
 //!   config.ini  – a few switches
-//!   apps.txt    – pinned launcher entries, one per line:  Name|target|optional args
+//!   apps.txt    – Windows pinned apps: Name|target|args|icon (four fields)
 //!   todos.txt   – the to-do list, one per line:           0|text   (1 = done)
 
 use std::fs;
 use std::path::PathBuf;
 mod files;
+#[cfg(windows)]
+mod app_entries;
+#[cfg(windows)]
+pub use app_entries::{apps_error, load_apps, save_apps};
 
 pub fn data_dir() -> PathBuf {
     #[cfg(windows)]
@@ -609,19 +613,6 @@ pub struct AppEntry {
     pub icon: String,
 }
 
-#[cfg(windows)]
-const DEFAULT_APPS: &str = "\
-# 刘海面板中固定的应用。每行一项，格式为 名称|目标|可选参数
-# 目标可以是 EXE 文件名、路径、文件夹、网址或 ms-settings: 等系统链接。
-# 应用超过两行时，可以滚动浏览。
-文件资源管理器|explorer.exe
-终端|wt.exe
-记事本|notepad.exe
-计算器|calc.exe
-设置|ms-settings:
-浏览器|https://www.google.com
-";
-
 #[cfg(not(windows))]
 const DEFAULT_APPS: &str = "\
 # Pinned apps for the notch launcher. One per line:  Name|target|optional arguments
@@ -633,17 +624,11 @@ Browser|https://www.google.com
 ";
 
 /// Write the pinned apps back (the picker pins and unpins from the panel).
+#[cfg(not(windows))]
 pub fn save_apps(apps: &[AppEntry]) -> std::io::Result<()> {
-    #[cfg(windows)]
-    let header = "# 刘海面板中固定的应用。每行一项，格式为 名称|目标|可选参数\n# 可编辑此文件，也可在「应用」页添加应用或快捷键。\n# 快捷键目标示例：hotkey:Ctrl+Alt+K\n";
-    #[cfg(not(windows))]
     let header = "# Pinned apps for the notch launcher. One per line:  Name|target|optional arguments\n# You can edit this file, or just use the + and x buttons in the Apps tab.\n";
     let mut text = String::from(header);
     for a in apps {
-        #[cfg(windows)]
-        if !a.icon.is_empty() {
-            text.push_str(&format!("# icon={}\n", a.icon));
-        }
         text.push_str(&format!("{}|{}", a.name.replace('|', " "), a.target));
         if !a.args.is_empty() {
             text.push_str(&format!("|{}", a.args));
@@ -654,6 +639,7 @@ pub fn save_apps(apps: &[AppEntry]) -> std::io::Result<()> {
     files::replace(&path, text.as_bytes())
 }
 
+#[cfg(not(windows))]
 pub fn load_apps() -> Vec<AppEntry> {
     let path = apps_path();
     let text = match fs::read_to_string(&path) {
@@ -663,19 +649,10 @@ pub fn load_apps() -> Vec<AppEntry> {
             DEFAULT_APPS.to_string()
         }
     };
-    #[cfg(windows)]
-    let mut icon = String::new();
     let entries = text.lines()
         .map(str::trim)
         .filter_map(|l| {
-            #[cfg(windows)]
-            if let Some(path) = l.strip_prefix("# icon=") {
-                icon = path.trim().into();
-                return None;
-            }
             if l.is_empty() || l.starts_with('#') { return None; }
-            #[cfg(windows)]
-            let icon = std::mem::take(&mut icon);
             let mut it = l.splitn(3, '|');
             let name = it.next()?.trim().to_string();
             let target = it.next()?.trim().to_string();
@@ -683,7 +660,7 @@ pub fn load_apps() -> Vec<AppEntry> {
             if name.is_empty() || target.is_empty() {
                 None
             } else {
-                Some(AppEntry { name, target, args, #[cfg(windows)] icon })
+                Some(AppEntry { name, target, args })
             }
         });
     #[cfg(not(windows))]

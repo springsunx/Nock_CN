@@ -104,6 +104,7 @@ pub struct Tile {
     pub image: Option<Arc<Raster>>,
     pub kind: &'static str,
     pub details: Option<Details>,
+    pub warning: Option<&'static str>,
 }
 type Stamp = Option<(u64, Option<SystemTime>)>;
 struct Cache {
@@ -167,6 +168,9 @@ pub fn load(keys: Vec<Key>) -> Vec<Tile> {
                 let mut bitmap = (!key.custom.is_empty())
                     .then(|| crate::icons::custom_bitmap(g, &key.custom))
                     .flatten();
+                let warning = (!key.custom.is_empty() && bitmap.is_none()).then(|| {
+                    crate::icons::Location::validate(&key.custom).err().unwrap_or("无法读取图标内容，已使用默认图标")
+                });
                 if bitmap.is_none() && !crate::hotkey::Hotkey::is_target(&key.target) {
                     let icon = if key.target.starts_with("shell:AppsFolder") {
                         sys::shell_icon(&key.target)
@@ -210,6 +214,7 @@ pub fn load(keys: Vec<Key>) -> Vec<Tile> {
                     key: key.clone(),
                     image,
                     kind,
+                    warning,
                     details: key.inspect.then(|| {
                         meta.as_ref()
                             .map(Details::from_metadata)

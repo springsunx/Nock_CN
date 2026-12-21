@@ -6,6 +6,11 @@ use crate::{
 };
 use std::io::Read;
 use std::path::{Component, Path};
+const LONG_EXE: &str = "EXE 图标完整路径过长，Windows 图标接口不支持，请改用较短路径或 ICO/PNG 文件";
+const LONG_ICL: &str = "此 ICL 无法通过 Windows 图标接口读取长路径，请改用较短路径";
+fn long_native_path(path: &str) -> bool {
+    crate::sys::shell_file_path(Path::new(path)).map_or_else(|| path.encode_utf16().count() >= 260, |wide| wide.len() > 260)
+}
 use windows::{
     core::HSTRING,
     Win32::UI::{
@@ -95,11 +100,17 @@ impl Location {
             return Err("找不到图标文件，请检查路径或用文件夹按钮重新选择");
         }
         match extras::extension(&loc.path).as_str() {
-            "ico" | "exe" | "png" => Ok(()),
+            "ico" | "png" => {
+                if std::fs::metadata(&loc.path).is_ok_and(|meta| meta.len() > 16 * 1024 * 1024) {
+                    Err("图标文件超过 16 MB，请选择较小的 ICO 或 PNG")
+                } else { Ok(()) }
+            }
+            "exe" if long_native_path(&loc.path) => Err(LONG_EXE),
+            "exe" => Ok(()),
             "icl" => Library::open(&loc.path)?
                 .extract(loc.index)
                 .map(|_| ())
-                .ok_or("该图标编号不存在或无法读取，请重新选择"),
+                .ok_or(if long_native_path(&loc.path) { LONG_ICL } else { "该图标编号不存在或无法读取，请重新选择" }),
             _ => Err("请选择 ICO、PNG、EXE 或 ICL 文件"),
         }
     }
@@ -112,6 +123,7 @@ pub fn custom_bitmap(gfx: &Gfx, spec: &str) -> Option<Bitmap> {
         return loc.library_bitmap(gfx);
     }
     if extras::extension(&loc.path) == "exe" {
+        if long_native_path(&loc.path) { return None; }
         let icon = crate::sys::file_icon(Path::new(&loc.path))?;
         let bmp = gfx.bitmap_from_hicon(icon).ok();
         unsafe {
@@ -119,6 +131,7 @@ pub fn custom_bitmap(gfx: &Gfx, spec: &str) -> Option<Bitmap> {
         }
         return bmp;
     }
+    if !matches!(extras::extension(&loc.path).as_str(), "ico" | "png") { return None; }
     const LIMIT: u64 = 16 * 1024 * 1024;
     let mut bytes = Vec::new();
     std::fs::File::open(&loc.path).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
@@ -154,7 +167,7 @@ impl Library {
         let path = HSTRING::from(path);
         let count = unsafe { ExtractIconExW(&path, -1, None, None, 0) };
         if count == 0 || count > 65535 {
-            return Err("无法读取此 ICL 图标库，请检查文件和路径");
+            return Err(if long_native_path(&path.to_string_lossy()) { LONG_ICL } else { "无法读取此 ICL 图标库，请检查文件和路径" });
         }
         Ok(Self { source: Source::Native(path), count })
     }
@@ -219,6 +232,81 @@ mod tests {
         }
         assert!(Location::parse_at(r"C:icon.ico", base).is_none());
         assert!(Location::parse_at(r"\icon.ico", base).is_none());
+    }
+
+    #[test]
+    fn native_path_limit_counts_resolved_utf16_path_not_utf8_or_whole_records() {
+        let chinese=format!(r"C:\图标\{}.exe","图".repeat(90));
+        assert!(chinese.len()>260);assert!(!long_native_path(&chinese));
+        for count in [259,260,300] {
+            let path=format!(r"C:\{}.exe","a".repeat(count-7));
+            assert_eq!(path.encode_utf16().count(),count);
+            assert_eq!(long_native_path(&path),count>=260);
+            let extended=format!(r"\\?\{path}");
+            assert_eq!(long_native_path(&extended),count>=260);
+        }
+        let emoji=format!(r"C:\{}.exe","😀".repeat(130));
+        assert!(long_native_path(&emoji));
+    }
+
+    #[test]
+    #[ignore = "isolated native icon fixtures at exact path lengths; only temporary files and resource reads"]
+    fn native_icon_paths_at_259_260_and_300_keep_pixels_or_report_native_limit() {
+        use windows::Win32::System::Com::*;
+        assert_eq!(std::env::var_os("APPDATA"),std::env::var_os("NOCK_TEST_APPDATA"));
+        assert!(std::env::var_os("NOCK_TEST_APPDATA").is_some());
+        let root=std::env::temp_dir().join(format!("nock-icon-paths-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        fn path(root:&Path,length:usize,extension:&str)->std::path::PathBuf {
+            let mut folder=root.to_owned();
+            while length-folder.to_str().unwrap().encode_utf16().count()-extension.len()-2>180 {
+                folder=folder.join("中文目录, 含空格");
+                std::fs::create_dir_all(&folder).unwrap();
+            }
+            let letters=length-folder.to_str().unwrap().encode_utf16().count()-extension.len()-2;
+            let path=folder.join(format!("{}.{}","图".repeat(letters),extension));
+            assert_eq!(path.to_str().unwrap().encode_utf16().count(),length);
+            path
+        }
+        unsafe {CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();}
+        let gfx=Gfx::new(64,64,1.).unwrap();
+        for length in [259,260,300] {
+            for (extension,bytes) in [("png",include_bytes!("../assets/icon256.png").as_slice()),("ico",include_bytes!("../assets/notch.ico").as_slice())] {
+                let file=path(&root,length,extension);
+                std::fs::write(&file,bytes).unwrap();
+                let raw=file.to_str().unwrap();
+                assert!(Location::validate(raw).is_ok());
+                assert!(custom_bitmap(&gfx,raw).is_some(),"{extension}: {length}");
+                assert_eq!(Location::parse(raw).unwrap().path,raw);
+            }
+            let file=path(&root,length,"icl");
+            std::fs::write(&file,legacy_fixture()).unwrap();
+            let spec=format!("{},0",file.to_string_lossy());
+            assert!(Location::validate(&spec).is_ok());
+            assert!(custom_bitmap(&gfx,&spec).is_some());
+        }
+        let exe=path(&root,300,"exe");
+        std::fs::write(&exe,b"fixture, never executed").unwrap();
+        let exe=exe.to_str().unwrap();
+        assert!(Location::validate(exe).unwrap_err().contains("路径过长"));
+        assert!(custom_bitmap(&gfx,exe).is_none());
+        let target=std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let key=crate::icon_work::Key::app(&crate::store::AppEntry {name:"长路径图标".into(),target,args:String::new(),icon:exe.into()});
+        let tile=crate::icon_work::load(vec![key]).pop().unwrap();
+        assert!(tile.warning.unwrap().contains("路径过长"));
+        assert!(tile.image.is_some(),"a failed custom icon must fall back to the application's icon");
+        let windows=std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let resource=windows.join(r"SystemResources\shell32.dll.mun");
+        let short=root.join("native.icl");std::fs::copy(&resource,&short).unwrap();
+        assert!(Location::validate(short.to_str().unwrap()).is_ok());
+        let long=path(&root,300,"icl");std::fs::copy(&resource,&long).unwrap();
+        let raw=long.to_str().unwrap();
+        match Location::validate(raw) {
+            Ok(())=>assert!(custom_bitmap(&gfx,raw).is_some()),
+            Err(error)=>{assert!(error.contains("长路径"));assert!(custom_bitmap(&gfx,raw).is_none());}
+        }
+        crate::icon_work::clear_thread_cache();drop(gfx);
+        unsafe {CoUninitialize();}
     }
 
     // A resource-only NE icon library containing one icon from the project.

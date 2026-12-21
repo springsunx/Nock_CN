@@ -1,9 +1,10 @@
 use super::*;
 use crate::icon_work::{self, Key, Worker};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 pub(super) const WM_READY: u32 = WM_APP + 49;
 #[derive(Default)]
 pub(super) struct Jobs {
+    warned: HashSet<Key>,
     apps: Option<Worker>,
     shelf: Option<Worker>,
     picker: Option<Worker>,
@@ -124,6 +125,15 @@ impl App {
     pub(crate) fn on_icons_ready(&mut self) {
         let mut changed = false;
         if let Some(tiles) = self.icon_jobs.apps.as_mut().and_then(Worker::poll) {
+            let mut warnings = Vec::new();
+            for tile in &tiles {
+                if let Some(reason) = tile.warning {
+                    if self.icon_jobs.warned.insert(tile.key.clone()) {
+                        let name = self.apps.iter().find(|app| Key::app(app) == tile.key).map_or("应用", |app| app.name.as_str());
+                        warnings.push(format!("{name}：{reason}"));
+                    }
+                } else { self.icon_jobs.warned.remove(&tile.key); }
+            }
             self.app_icons = tiles
                 .iter()
                 .map(|t| {
@@ -132,6 +142,9 @@ impl App {
                         .and_then(|p| self.gfx.bitmap_from_raster(p).ok())
                 })
                 .collect();
+            if let Some(first) = warnings.first() {
+                self.buddy_say(&format!("{} 个自定义图标不可用，已回退默认图标。{first}",warnings.len()),5000);
+            }
             changed = true;
         }
         if let Some(tiles) = self.icon_jobs.shelf.as_mut().and_then(Worker::poll) {

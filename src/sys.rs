@@ -1869,7 +1869,7 @@ pub fn resolve_path(target: &str) -> Option<PathBuf> {
         .find(|c| c.exists())
 }
 
-fn shell_file_path(path: &Path) -> Option<Vec<u16>> {
+pub(crate) fn shell_file_path(path: &Path) -> Option<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
     // SHGetFileInfo does not accept every spelling supported by std::fs.
     // absolute() resolves relative components without accessing the disk.

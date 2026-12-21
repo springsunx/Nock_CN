@@ -3661,8 +3661,8 @@ impl App {
     }
 
     fn update_apps(&mut self, apps: Vec<AppEntry>) -> bool {
-        if store::save_apps(&apps).is_err() {
-            self.buddy_say("无法保存固定的应用", 4000);
+        if let Err(error) = store::save_apps(&apps) {
+            self.buddy_say(&format!("无法保存固定应用：{error}"), 5000);
             return false;
         }
         // A removed (or renamed) pinned app must not linger in the Run history.
@@ -4455,6 +4455,7 @@ impl App {
 
     pub fn reload_apps(&mut self) {
         self.apps = store::load_apps();
+        if let Some(error) = store::apps_error() { self.buddy_say(&error,5000); }
         self.app_grid_row = self.app_grid_row.min(self.max_app_grid_row());
         self.load_app_icons();
         self.render();

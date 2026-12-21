@@ -1362,7 +1362,8 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         }
     }
     if a.grid_items().next().is_none() {
-        g.text(if a.grid_filter.is_empty() {"暂无固定应用"}else{"没有匹配的应用"}, Rect::new(PANEL_X, 132.0, PANEL_W, 34.0),
+        let error = crate::store::apps_error();
+        g.text(error.as_deref().unwrap_or(if a.grid_filter.is_empty() {"暂无固定应用"}else{"没有匹配的应用"}), Rect::new(PANEL_X, 132.0, PANEL_W, if error.is_some() {68.0}else{34.0}),
             &f.body, T2.fade(ca), Align::Center);
     }
     let track = Rect::new(583.0, PANEL_HEAD.y, 11.0, PANEL_BODY_END - PANEL_HEAD.y);
