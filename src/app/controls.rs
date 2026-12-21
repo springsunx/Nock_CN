@@ -298,7 +298,6 @@ pub(crate) struct State {
     operation: bool,
 }
 pub(crate) struct SortPreview {
-    pub position: (f32, f32),
     pub order: Vec<ControlCard>,
     pub slots: Vec<(ControlCard, Rect)>,
     pub target: Option<ControlCard>,
@@ -670,7 +669,6 @@ impl App {
             })
             .collect();
         self.controls.sort = Some(SortPreview {
-            position: (x, self.cursor_y),
             order: self.cfg.control_order.clone(),
             slots,
             target: Some(card),
@@ -685,7 +683,6 @@ impl App {
             .and_then(|c| reordered(&self.cfg.control_order, card, c))
             .unwrap_or_else(|| self.cfg.control_order.clone());
         if let Some(sort) = self.controls.sort.as_mut() {
-            sort.position = (x, y);
             sort.target = target;
             sort.order = order;
         }

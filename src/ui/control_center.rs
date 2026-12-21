@@ -499,25 +499,6 @@ pub(super) fn draw(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         T2.fade(ca),
         Align::Left,
     );
-    if let Some((card, _)) = a.control_sort_marker() {
-        if let Some(sort) = a.controls.sort.as_ref() {
-            let r = Rect::new(
-                (sort.position.0 + 12.).clamp(20., 410.),
-                (sort.position.1 - CONTENT_Y + 12.).clamp(25., 272.),
-                170.,
-                27.,
-            );
-            a.gfx.fill_rrect(r, 8., PANEL_BG.fade(ca));
-            a.gfx.stroke_rrect(r, 8., a.accent.fade(ca), 1.);
-            a.gfx.text(
-                card.definition().unwrap().title,
-                r,
-                &a.gfx.fonts.small,
-                a.accent.fade(ca),
-                Align::Center,
-            );
-        }
-    }
 }
 
 fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {

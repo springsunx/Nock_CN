@@ -26,6 +26,7 @@ use crate::store::{self, AppEntry, Config, Todo};
 use crate::sys;
 use crate::text_input;
 mod panels;
+mod todo_drag;
 mod actions;
 mod notices;
 pub(crate) mod pdf;
@@ -623,6 +624,7 @@ pub struct App {
     timer_start: Option<Instant>,
     pub todos: Vec<Todo>,
     pub todo_row: usize,
+    todo_sort: Option<todo_drag::Preview>,
     pub draft: agenda::Draft,
     pub clock: agenda::Countdown,
     pub alarm: alarms::Alarm,
@@ -862,6 +864,7 @@ impl App {
             alarm: alarms::Alarm::default(),
             show_done: false,
             todo_undo: None,
+            todo_sort: None,
             grid_filter: String::new(),
             shelf_pins: std::fs::read_to_string(store::data_dir().join("shelf_pins.txt"))
                 .unwrap_or_default().lines().map(String::from).collect(),
@@ -2358,6 +2361,7 @@ impl App {
         self.mouse_down = false;
         self.drag = None;
         self.controls.sort = None;
+        self.todo_sort = None;
         self.seek_frac = None;
         self.clip_press = None;
         self.shelf_press = None;
@@ -2423,7 +2427,9 @@ impl App {
             }
             Drag::Reorder{source,moved,..} => {
                 self.kill_timer(T_CONTROL_SORT);
-                let target=self.hit_at(x,y);
+                let target=if matches!(source, Act::TodoEdit(_)) && moved {
+                    self.todo_sort.take().and_then(|sort| sort.target.map(Act::TodoEdit))
+                } else { self.hit_at(x,y) };
                 unsafe { let _=ReleaseCapture(); }
                 if moved {self.reorder(source,target);}
                 else if target==Some(source) {self.do_act(source,x);}
@@ -2480,9 +2486,11 @@ impl App {
             Some(Drag::Reorder{source,x:sx,y:sy,moved}) => {
                 if !moved && (x-sx).hypot(y-sy)>6.0 {
                     self.drag=Some(Drag::Reorder{source,x:sx,y:sy,moved:true});
+                    if let Act::TodoEdit(i) = source { self.begin_todo_sort(i); }
                     self.set_timer(T_CONTROL_SORT,320);
                 }
                 self.hot=self.hit_at(x,y);
+                if let Act::TodoEdit(_) = source { self.preview_todo_sort(x,y); }
             }
             Some(Drag::ControlSort(card)) => self.preview_control_sort(card, x, y),
             None => {}

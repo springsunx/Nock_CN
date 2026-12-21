@@ -1975,7 +1975,7 @@ fn page_todo(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.fill_rrect(row, 10.0, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
         let (glyph, color) = if t.done { ('\u{E73A}', C_BAT) } else { ('\u{E739}', T2) };
         g.icon(glyph, cb, &f.icon14, color.fade(ca));
-        if a.reorder_target(edit){g.stroke_rrect(row,10.,a.accent.fade(ca),1.5);}
+        if a.todo_sort_marker(i){g.stroke_rrect(row,10.,a.accent.fade(ca),1.5);}
         let label=t.schedule.label();
         let badge=if !label.is_empty(){label.as_str()}else if hot(a,edit){"编辑 · 提醒"}else{""};
         let width=if badge.is_empty(){0.}else{g.text_width(badge,&f.tiny)+14.};

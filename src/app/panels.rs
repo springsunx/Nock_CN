@@ -33,11 +33,11 @@ impl App {
         self.begin_todo(index, index.is_none());
     }
     pub fn todo_items(&self) -> impl Iterator<Item = (usize, &Todo)> {
-        self.todos
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !t.done)
-            .chain(self.todos.iter().enumerate().filter(|(_, t)| self.show_done && t.done))
+        let ordered = || (0..self.todos.len()).filter_map(|slot| {
+            let i = self.todo_sort.as_ref().and_then(|s| s.order.get(slot)).copied().unwrap_or(slot);
+            self.todos.get(i).map(|todo| (i,todo))
+        });
+        ordered().filter(|(_,t)| !t.done).chain(ordered().filter(|(_,t)| self.show_done && t.done))
     }
     pub fn todo_max(&self) -> usize {
         self.todo_items().count().saturating_sub(TODO_ROWS)
@@ -97,7 +97,16 @@ impl App {
             Page::Apps => {
                 self.scroll_apps_to(next(self.app_grid_row));
             }
-            Page::Todo => self.todo_row = next(self.todo_row).min(self.todo_max()),
+            Page::Todo => {
+                let row = self.todo_sort.as_ref().and_then(|sort| sort.rows.first().zip(sort.rows.last()))
+                    .map_or_else(|| next(self.todo_row), |(first,last)| {
+                        if self.cursor_y < first.y + 10. { self.todo_row.saturating_sub(1) }
+                        else if self.cursor_y > last.y + last.h - 10. { self.todo_row + 1 }
+                        else { self.todo_row }
+                    });
+                self.todo_row = row.min(self.todo_max());
+                self.preview_todo_sort(self.cursor_x,self.cursor_y);
+            }
             Page::Shelf => {
                 self.scroll_shelf_to(next(self.shelf_row));
             }
