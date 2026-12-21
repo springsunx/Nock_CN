@@ -1,5 +1,17 @@
 # Changelog
 
+## 简体中文定制版 6.5.0（基于 0.13.0）
+
+- 图片预览增加 L/R 旋转、H/V 翻转、F 适应窗口与原尺寸切换，Ctrl+C 复制处理后的原尺寸图片，不修改原文件。
+- 预览区分文件浏览和图片操作；Tab 或单击切换，浏览模式支持英文、数字、中文拼音首字母循环定位及多音字。
+- 控制中心按声音设备、窗口与桌面、Windows 设置分组；支持麦克风和音频设备选择、窗口置顶、显示桌面，以及带遮罩的区域和全屏截图。
+- 控制卡片和待办拖动时实时让位占位，取消可还原；新待办置顶并保留专注任务和撤销关联。
+- 刘海提示统一队列、优先级和状态恢复，接入音量、亮度、麦克风及 Caps Lock。计时器与待办共享流动边缘光、鼠标变色、声音和可配置的保持时间。
+- 剪贴板文件支持内置预览与切换，金山文档图片可转换为通用图片格式，自动重试暂未就绪的内容；预览、复制和粘贴保持原尺寸。
+- 搜索结果增加修改日期和大小；鼠标单击选择、双击运行，Ctrl+Shift+双击以管理员权限运行。Total Commander 定位参数完全由用户设置。
+- 回收站、预览、路径补全、图标等操作改为后台处理，减少界面等待；精简代码与发布构建体积。
+- **配置格式变更：** Windows 的 `apps.txt` 只支持 `名称|目标|参数|图标` 四列；空列保留分隔符，旧两列、三列及 `# icon=` 配置需手动转换。支持字段引用、相对或绝对图标路径和长路径；加载失败提示原因并回退默认图标，格式错误时保护原文件不被覆盖。
+
 ## 0.13.0
 
 - Linux preview (X11 / XWayland): the pill, the nine tabs (Media through MPRIS, Controls, Today, Stats, Clipboard, Shelf, Apps, Games, Power) and the top bar with Wi-Fi, Bluetooth, sound, brightness, battery and calendar dropdowns. Packaged as a `.deb` and a user-level tarball; CI builds, tests and smoke-tests both. Not yet on Linux: game sounds, smart pill alerts, reminders, tray menu, buddy and scenes.
