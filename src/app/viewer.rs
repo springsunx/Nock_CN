@@ -1,6 +1,10 @@
 //! One non-activating viewer for panel and Shell selections.
 use super::*;
 use std::io::Read;
+use super::image_ops::{self, Key as ImageKey, Orientation};
+#[cfg(test)]
+#[path = "image_ops_viewer_tests.rs"]
+mod image_ops_tests;
 
 pub(super) const WM_VIEW_INPUT: u32 = WM_APP + 40;
 const BG: Color = Color::rgb(25, 24, 22);
@@ -344,7 +348,7 @@ pub(crate) struct FileData {
     pub(crate) info: String,
     pub(crate) image: Option<Vec<u8>>,
     pub(crate) raster: Option<crate::gfx::Raster>,
-    /// Original clipboard dimensions; request a full-resolution decode.
+    /// Original dimensions, shared by the caption, 100% view and copy output.
     pub(crate) display_dimensions: Option<(u32, u32)>,
     pub(crate) icon_pixels: Option<crate::gfx::Raster>,
     pub(crate) document: Option<super::pdf::Pdf>,
@@ -365,11 +369,10 @@ impl FileData {
     pub(crate) fn prepare(&mut self) {
         if self.pdf { self.document = super::pdf::Pdf::open(&self.path); }
         if let Some(bytes) = &self.image {
-            self.raster = if self.display_dimensions.is_some() {
-                crate::icon_work::decode_original(bytes)
-            } else {
-                crate::icon_work::decode(bytes)
-            };
+            self.raster = crate::icon_work::decode_original(bytes);
+            if self.display_dimensions.is_none() {
+                self.display_dimensions = self.raster.as_ref().map(|r| (r.width, r.height));
+            }
             if self.raster.is_none() {
                 self.lines = vec!["图片无法预览（可能已损坏或格式不受支持）".into()];
             }
@@ -483,6 +486,12 @@ pub(super) struct Viewer {
     bitmap_px: (u32, u32),
     original: (f32, f32),
     display_dimensions: Option<(u32, u32)>,
+    encoded: Option<Arc<Vec<u8>>>,
+    orientation: Orientation,
+    actual_size: bool,
+    copier: Option<image_ops::Copier>,
+    image_focus: bool,
+    loading: bool,
     dest: Rect,
     pub full: bool,
     pub position: (usize, usize),
@@ -613,10 +622,9 @@ impl Viewer {
         self.image.is_some()
     }
     pub(super) fn image_caption(&self) -> String {
-        match self.display_dimensions {
-            Some((w, h)) => format!("{}    {w} × {h}", self.title),
-            None => format!("{}    {} × {}", self.title, self.original.0, self.original.1),
-        }
+        let (w, h) = self.display_dimensions.unwrap_or((self.original.0 as u32, self.original.1 as u32));
+        let (w, h) = self.orientation.size(w, h);
+        format!("{}    {w} × {h}", self.title)
     }
     #[cfg(test)]
     pub(super) fn image_dimensions(&self) -> Option<(u32, u32)> {
@@ -642,13 +650,13 @@ impl Viewer {
         rect: Option<(i32, i32, i32, i32)>,
     ) -> Option<Self> {
         let bytes = data.image.take();
-        Self::new(owner, monitor, data, bytes.as_deref(), full, pos, rect)
+        Self::new(owner, monitor, data, bytes, full, pos, rect)
     }
     fn new(
         owner: HWND,
         monitor: RECT,
         mut data: FileData,
-        bytes: Option<&[u8]>,
+        bytes: Option<Vec<u8>>,
         full: bool,
         pos: (usize, usize),
         rect: Option<(i32, i32, i32, i32)>,
@@ -689,7 +697,7 @@ impl Viewer {
             // Original clipboard pixels must arrive from the background loader.
             // A failed full-size decode must not silently retry a smaller image
             // on the UI thread while retaining the original-size caption.
-            .or_else(|| if data.path.is_empty() && !data.loading && data.display_dimensions.is_none() { bytes.and_then(|bytes| gfx.image_source(bytes, 8192).ok()) } else { None });
+            .or_else(|| if data.path.is_empty() && !data.loading && data.display_dimensions.is_none() { bytes.as_deref().and_then(|bytes| gfx.image_source(bytes, 8192).ok()) } else { None });
         if data.pdf && pdf.is_none() {
             data.lines = vec!["PDF 无法预览（可能已加密或文件损坏）".into()];
         }
@@ -754,6 +762,12 @@ impl Viewer {
             bitmap_px: (0, 0),
             original,
             display_dimensions: data.display_dimensions,
+            encoded: bytes.map(Arc::new),
+            orientation: Orientation::default(),
+            actual_size: false,
+            copier: None,
+            image_focus: false,
+            loading: data.loading,
             dest: Rect::new(0., 0., 1., 1.),
             position: pos,
             size: compact,
@@ -865,7 +879,10 @@ impl Viewer {
             self.origin = self.place;
         }
         let (w, h) = self.dims();
-        self.dest = image_rect(w, h, self.original.0, self.original.1);
+        let (iw, ih) = self.orientation.size(self.original.0, self.original.1);
+        self.dest = if self.actual_size {
+            constrain(Rect::new((w - iw / self.dpi) / 2., (h - ih / self.dpi) / 2., iw / self.dpi, ih / self.dpi), w, h)
+        } else { image_rect(w, h, iw, ih) };
         if self.source.is_some() {
             self.refresh_image();
         }
@@ -901,10 +918,11 @@ impl Viewer {
             }
         }
         let Some(source) = self.source.as_ref() else { return; };
-        if self.image.is_none() || self.bitmap_px != (tw, th) {
-            let Ok(bitmap) = self.gfx.image_bitmap(source, tw, th) else { return; };
+        let (bw, bh) = self.orientation.size(tw, th);
+        if self.image.is_none() || self.bitmap_px != (bw, bh) {
+            let Ok(bitmap) = self.gfx.image_bitmap(source, bw, bh) else { return; };
             self.image = Some(bitmap);
-            self.bitmap_px = (tw, th);
+            self.bitmap_px = (bw, bh);
         }
         self.dest.w = tw as f32 / dpi;
         self.dest.h = th as f32 / dpi;
@@ -942,11 +960,12 @@ impl Viewer {
     /// that exact pixel size, so it is drawn 1:1 with no extra resampling.
     fn pixel_dest(&self) -> Rect {
         let dpi = self.dpi;
+        let (w, h) = self.orientation.size(self.bitmap_px.0, self.bitmap_px.1);
         Rect::new(
             (self.dest.x * dpi).round() / dpi,
             (self.dest.y * dpi).round() / dpi,
-            self.bitmap_px.0 as f32 / dpi,
-            self.bitmap_px.1 as f32 / dpi,
+            w as f32 / dpi,
+            h as f32 / dpi,
         )
     }
     fn wake(&mut self) {
@@ -1021,16 +1040,26 @@ impl Viewer {
             let frame = Rect::new(0., 0., w, h);
             let dest = self.pixel_dest();
             let bg = Color::rgb(13, 13, 13);
+            let (iw, ih) = self.orientation.size(dest.w, dest.h);
+            let unrotated = Rect::new(dest.cx() - iw / 2., dest.cy() - ih / 2., iw, ih);
+            let draw = || g.rotated(dest.cx(), dest.cy(), self.orientation.turns as f32 * 90., || {
+                g.scaled(dest.cx(), dest.cy(), if self.orientation.mirror { -1. } else { 1. }, 1., || {
+                    g.draw_bitmap(image, unrotated, 0., 1.);
+                });
+            });
             if radius > 0. {
                 // Background and image share one antialiased rounded mask so the
                 // corners have a single clean edge.
                 g.clipped_rrect(frame, radius, || {
                     g.fill_rrect(frame, 0., bg);
-                    g.draw_bitmap(image, dest, 0., 1.);
+                    draw();
                 });
             } else {
                 g.fill_rrect(frame, 0., bg);
-                g.clipped(frame, || g.draw_bitmap(image, dest, 0., 1.));
+                g.clipped(frame, draw);
+            }
+            if self.image_focus && self.editable_image() {
+                g.stroke_rrect(Rect::new(1., 1., w - 2., h - 2.), radius, GOLD.fade(0.8), 1.5);
             }
         } else {
             g.fill_rrect(Rect::new(0., 0., w, h), radius, BG);
@@ -1095,7 +1124,7 @@ impl Viewer {
             );
             if self.image.is_some() {
                 g.text(
-                    &format!("{:.0}%", self.bitmap_px.0 as f32 / self.original.0 * 100.),
+                    &format!("{:.0}%", self.dest.w * self.dpi / self.orientation.size(self.original.0, self.original.1).0 * 100.),
                     Rect::new(r.x + 200., r.y, 60., r.h),
                     &f.small,
                     GOLD,
@@ -1148,6 +1177,14 @@ impl Viewer {
                 );
             }
         }
+        if self.visible && self.editable_image() {
+            let text = if self.image_focus { "图片操作 · L/R 旋转 · H/V 翻转 · F 缩放 · Tab 返回列表" }
+                else { "浏览文件 · 字母/拼音首字母定位 · 单击图片或 Tab 操作" };
+            let width = (g.text_width(text, &f.small) + 24.).min(w - 24.);
+            let pill = Rect::new((w - width) / 2., 12., width, 28.);
+            g.fill_rrect(pill, 14., Color(0., 0., 0., 0.75));
+            g.text(text, pill, &f.small, LIGHT, Align::Center);
+        }
         g.end()?;
         g.present(self.hwnd, self.origin.0, self.origin.1, pw, ph)
     }
@@ -1160,21 +1197,71 @@ impl Viewer {
     }
     fn magnify(&mut self, x: f32, y: f32, factor: Option<f32>) {
         let (w, h) = self.dims();
-        let fit = image_rect(w, h, self.original.0, self.original.1);
-        let actual = self.original.0 / self.dpi;
+        let (iw, ih) = self.orientation.size(self.original.0, self.original.1);
+        let fit = image_rect(w, h, iw, ih);
+        let actual = iw / self.dpi;
         let width = match factor {
-            None if (self.bitmap_px.0 as f32 - self.original.0).abs() < 1.0 => {
+            None if self.actual_size => {
+                self.actual_size = false;
                 self.dest = fit;
                 self.refresh_image();
                 return;
             }
-            None => actual,
+            None => { self.actual_size = true; actual },
             Some(k) => {
+                self.actual_size = false;
                 (self.dest.w * k).clamp((actual * 0.05).min(fit.w), (actual * 16.).max(fit.w * 2.))
             }
         };
         self.dest = zoom(self.dest, x, y, width / self.dest.w, w, h);
         self.refresh_image();
+    }
+    pub(super) fn editable_image(&self) -> bool {
+        self.pdf.is_none() && self.image.is_some() && self.encoded.is_some()
+    }
+    pub(super) fn image_focused(&self) -> bool { self.image_focus }
+    pub(super) fn set_image_focus(&mut self, focused: bool) {
+        let focused = focused && (self.editable_image() || self.loading);
+        if self.image_focus == focused { return; }
+        self.image_focus = focused;
+        if !focused { if let Some(copier) = &mut self.copier { copier.cancel(); } }
+        self.wake();
+        let _ = self.paint();
+    }
+    pub(super) fn copy_original(&mut self) -> bool {
+        self.editable_image() && self.queue_copy(Orientation::default())
+    }
+    fn queue_copy(&mut self, orientation: Orientation) -> bool {
+        let Ok(owner) = (unsafe { GetWindow(self.hwnd, GW_OWNER) }) else { return false; };
+        if self.copier.is_none() { self.copier = image_ops::Copier::new(owner, image_ops::WM_READY, image_ops::prepare); }
+        let Some(copier) = &mut self.copier else { return false; };
+        let (sequence, foreground) = image_ops::context();
+        copier.submit(image_ops::CopyRequest { bytes: self.encoded.as_ref().unwrap().clone(), orientation, sequence, foreground });
+        true
+    }
+    pub(super) fn image_key(&mut self, key: ImageKey) -> bool {
+        if !self.editable_image() { return false; }
+        if key == ImageKey::Copy {
+            return self.queue_copy(self.orientation);
+        }
+        self.pan = None;
+        self.drag = None;
+        if key == ImageKey::Fit {
+            self.actual_size = !self.actual_size;
+        } else {
+            self.orientation.apply(key);
+            if let Some(copier) = &mut self.copier { copier.cancel(); }
+        }
+        self.layout();
+        self.wake();
+        let _ = self.paint();
+        true
+    }
+    pub(super) fn finish_copy(&mut self, owner: HWND) -> Option<bool> {
+        let reply = self.copier.as_mut()?.poll()?;
+        let (sequence, foreground) = image_ops::context();
+        if !reply.current(sequence, foreground) { return None; }
+        Some(reply.image.and_then(|image| image.put(owner)).is_some())
     }
     pub fn input(&mut self, packed: isize) -> Option<Action> {
         let packed = packed as u64;
@@ -1262,6 +1349,8 @@ impl Viewer {
             }
             WM_LBUTTONDOWN => {
                 self.pressed = self.hover;
+                if self.editable_image() && self.hover.is_none() && !self.bar().contains(x, y)
+                    && (self.full || edge_zone(w, h, x, y) == 0) { self.image_focus = true; }
                 if self.hover.is_none() && !self.bar().contains(x, y) {
                     let edge = if self.full { 0 } else { edge_zone(w, h, x, y) };
                     let start = (self.origin.0 + px, self.origin.1 + py);

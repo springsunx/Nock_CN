@@ -32,9 +32,13 @@ pub(crate) mod pdf;
 pub(crate) mod viewer;
 mod shell_preview;
 mod preview_input;
+mod image_ops;
+mod preview_nav;
 pub(crate) const WM_VIEW_INPUT: u32 = viewer::WM_VIEW_INPUT;
 pub(crate) const WM_SHELL_KEY: u32 = shell_preview::KEY;
 pub(crate) const WM_SHELL_READY: u32 = shell_preview::READY;
+pub(crate) const WM_PREVIEW_COPY: u32 = image_ops::WM_READY;
+pub(crate) const WM_PREVIEW_NAV: u32 = preview_nav::WM_READY;
 mod agenda;
 mod alarms;
 mod recycle;
@@ -630,6 +634,7 @@ pub struct App {
     pub shelf_undo: Vec<(usize,String,bool)>,
     preview: Option<viewer::Viewer>,
     preview_loader: Option<preview_input::Loader>,
+    preview_nav: preview_nav::State,
     preview_hold: Option<u32>,
     preview_clip: Option<String>,
     /// Last user-chosen compact preview placement `(x, y, w, h)`, remembered
@@ -863,6 +868,7 @@ impl App {
             shelf_undo: Vec::new(),
             preview: None,
             preview_loader: None,
+            preview_nav: preview_nav::State::default(),
             preview_hold: None,
             preview_clip: None,
             preview_rect: None,
@@ -4309,6 +4315,7 @@ impl App {
             return false;
         }
         if vk == VK_SPACE.0 && shell_preview::modified() { return false; }
+        if self.preview.is_some() { return self.panel_preview_key(vk); }
         if self.page == Page::Clipboard { return self.panel_preview_key(vk); }
         if !self.can_focus_shelf() {
             return false;

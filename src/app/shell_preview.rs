@@ -7,10 +7,22 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
 use windows::Win32::System::{Com::*, Threading::GetCurrentThreadId, Variant::VARIANT};
 use windows::Win32::UI::Shell::*;
+#[cfg(test)]
+#[path = "preview_shell_nav_tests.rs"]
+mod navigation_tests;
 
 pub(super) const KEY: u32 = WM_APP + 41;
 pub(super) const READY: u32 = WM_APP + 42;
 static ACTIVE: AtomicIsize = AtomicIsize::new(0);
+static IMAGE_ACTIVE: AtomicIsize = AtomicIsize::new(0);
+static IMAGE_AVAILABLE: AtomicIsize = AtomicIsize::new(0);
+static PREVIEW_WINDOW: AtomicIsize = AtomicIsize::new(0);
+pub(super) fn set_preview_keys(view: isize, state: Option<(HWND, bool, bool)>) {
+    let (hwnd, editable, focused) = state.unwrap_or((HWND::default(), false, false));
+    PREVIEW_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+    IMAGE_AVAILABLE.store(if editable { view } else { 0 }, Ordering::Relaxed);
+    IMAGE_ACTIVE.store(if focused { view } else { 0 }, Ordering::Relaxed);
+}
 thread_local! {
     static OWNER:Cell<HWND>=Cell::new(HWND::default());
     static SPACE:Cell<isize>=const {Cell::new(0)};
@@ -70,12 +82,18 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     let key = &*(lp.0 as *const KBDLLHOOKSTRUCT);
     let vk = VIRTUAL_KEY(key.vkCode as u16);
     let active = ACTIVE.load(Ordering::Relaxed);
+    let pressed = |key: VIRTUAL_KEY| GetAsyncKeyState(key.0 as i32) < 0;
+    let route = if active != 0 && PREVIEW_WINDOW.load(Ordering::Relaxed) != 0 {
+        preview_nav::route(vk.0, IMAGE_ACTIVE.load(Ordering::Relaxed) == active,
+            IMAGE_AVAILABLE.load(Ordering::Relaxed) == active, pressed(VK_CONTROL), pressed(VK_SHIFT),
+            pressed(VK_MENU), pressed(VK_LWIN) || pressed(VK_RWIN))
+    } else { preview_nav::Route::Pass };
     if vk != VK_SPACE
         && (active == 0
-            || !matches!(
+            || (route == preview_nav::Route::Pass && !matches!(
                 vk,
                 VK_ESCAPE | VK_F11 | VK_RETURN | VK_LEFT | VK_RIGHT | VK_DOWN | VK_UP | VK_PRIOR | VK_NEXT
-            ))
+            )))
     {
         return pass();
     }
@@ -99,13 +117,23 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             return LRESULT(1);
         }
     }
-    if !down || modified() {
+    if !down || (modified() && route == preview_nav::Route::Pass) {
         return pass();
     }
     let Some(view) = focused_view() else {
         return pass();
     };
     let id = view.0 as isize;
+    if active == id {
+        match route {
+            preview_nav::Route::Key(code) => {
+                if send(VIRTUAL_KEY(code), id) { return LRESULT(1); }
+                return pass();
+            }
+            preview_nav::Route::Ignore => return LRESULT(1),
+            preview_nav::Route::Pass => {}
+        }
+    }
     if vk == VK_SPACE {
         if send(vk, id) {
             SPACE.set(id);
@@ -120,6 +148,24 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
 }
 
 pub(super) struct Hook(u32);
+unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && wp.0 as u32 == WM_LBUTTONDOWN {
+        let active = ACTIVE.load(Ordering::Relaxed);
+        let preview = HWND(PREVIEW_WINDOW.load(Ordering::Relaxed) as *mut _);
+        if active != 0 && !preview.is_invalid() && focused_view() == Some(HWND(active as *mut _)) {
+            let point = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
+            let mut bounds = RECT::default();
+            let mut list = RECT::default();
+            if GetWindowRect(preview, &mut bounds).is_ok()
+                && GetWindowRect(HWND(active as *mut _), &mut list).is_ok()
+                && point.x >= list.left && point.x < list.right && point.y >= list.top && point.y < list.bottom
+                && !(point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom) {
+                let _ = PostMessageW(Some(OWNER.with(Cell::get)), KEY, WPARAM(preview_nav::LIST_FOCUS as usize), LPARAM(active));
+            }
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
 impl Hook {
     pub fn install(owner: HWND) -> Option<Self> {
         let dest = owner.0 as isize;
@@ -137,6 +183,10 @@ impl Hook {
                 else {
                     return;
                 };
+                let Ok(mouse_hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(module.into()), 0) else {
+                    let _ = UnhookWindowsHookEx(hook);
+                    return;
+                };
                 let mut msg = MSG::default();
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                 if tx.send(GetCurrentThreadId()).is_ok() {
@@ -145,6 +195,7 @@ impl Hook {
                     }
                 }
                 let _ = UnhookWindowsHookEx(hook);
+                let _ = UnhookWindowsHookEx(mouse_hook);
             })
             .ok()?;
         rx.recv().ok().map(Self)
@@ -216,6 +267,44 @@ unsafe fn selection(folder: &IFolderView2, step: i32) -> Option<(String, usize, 
 }
 
 pub(super) type Selection = (FileData, usize, usize);
+unsafe fn item_name(folder: &IFolderView2, index: i32) -> Option<String> {
+    let item: IShellItem = folder.GetItem(index).ok()?;
+    let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let path = raw.to_string();
+    CoTaskMemFree(Some(raw.0.cast()));
+    let path = path.ok()?;
+    Some(Path::new(&path).file_name().map_or(path.clone(), |name| name.to_string_lossy().into_owned()))
+}
+unsafe fn select_commands(folder: &IFolderView2, commands: &[i32], cache: &mut preview_nav::Index) -> Option<()> {
+    let commands = &commands[commands.iter().rposition(|command| *command == preview_nav::RESET).map_or(0, |at| at + 1)..];
+    let before = selection(folder, 0)?;
+    let count = before.2;
+    let mut target = before.1 - 1;
+    let mut names = Vec::new();
+    let initials_requested = commands.iter().any(|command| preview_nav::command_key(*command).is_some());
+    if initials_requested {
+        // Refresh view order/filter on the worker, reusing the initial masks
+        // when names are unchanged. No Shell enumeration occurs in the hook/UI.
+        names = (0..count).map(|i| item_name(folder, i as i32).unwrap_or_default()).collect();
+        cache.refresh(Arc::new(names.clone()));
+    }
+    for command in commands {
+        if let Some(key) = preview_nav::command_key(*command) {
+            target = cache.next(target, key).unwrap_or(target);
+        } else if matches!(*command, -1 | 1) {
+            target = target.saturating_add_signed(*command as isize).min(count - 1);
+        }
+    }
+    // Selection, rename and sorting may change while Shell is enumerating.
+    if selection(folder, 0)? != before { return None; }
+    let active = ACTIVE.load(Ordering::Relaxed);
+    if initials_requested && active != 0 && IMAGE_ACTIVE.load(Ordering::Relaxed) == active { return None; }
+    if target != before.1 - 1 {
+        if !names.is_empty() && item_name(folder, target as i32).as_deref() != Some(names[target].as_str()) { return None; }
+        folder.SelectItem(target as i32, (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_SELECTIONMARK.0) as u32).ok()?;
+    }
+    Some(())
+}
 pub(super) struct Session {
     pub view: isize,
     pub monitor: RECT,
@@ -227,6 +316,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         ACTIVE.store(0, Ordering::Relaxed);
+        set_preview_keys(0, None);
     }
 }
 impl Session {
@@ -276,12 +366,17 @@ impl Session {
                 }
                 if let Some(folder) = folder_for(HWND(id as _)) {
                     let mut last = None;
-                    let mut step = 0;
+                    let mut pending = Vec::new();
+                    let mut initials = preview_nav::Index::default();
                     loop {
                         if stop.load(Ordering::Acquire) || focused_view() != Some(HWND(id as _)) {
                             break;
                         }
-                        let Some(current) = selection(&folder, step) else {
+                        if !pending.is_empty() {
+                            let _ = select_commands(&folder, &pending, &mut initials);
+                            pending.clear();
+                        }
+                        let Some(current) = selection(&folder, 0) else {
                             break;
                         };
                         if last.as_ref() != Some(&current) {
@@ -294,16 +389,17 @@ impl Session {
                             }
                             last = Some(current);
                         }
-                        step = match commands.recv_timeout(Duration::from_millis(350)) {
+                        match commands.recv_timeout(Duration::from_millis(350)) {
                             Ok(d) => {
                                 if d == 0 {
                                     std::thread::sleep(Duration::from_millis(40));
                                 }
-                                d
+                                pending.push(d);
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) => 0,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {},
                             Err(_) => break,
                         };
+                        pending.extend(commands.try_iter());
                     }
                 }
                 notify(None);
@@ -312,6 +408,7 @@ impl Session {
             })
             .ok()?;
         ACTIVE.store(id, Ordering::Relaxed);
+        set_preview_keys(0, None);
         Some(Self {
             view: id,
             monitor: mi.rcMonitor,

@@ -47,6 +47,7 @@ impl App {
         }
     }
     pub(super) fn close_preview(&mut self) {
+        self.preview_nav.cancel();
         if let Some(loader) = &mut self.preview_loader { loader.cancel(); }
         if let Some(v) = &self.preview {
             self.preview_rect = Some(v.compact_rect());
@@ -71,6 +72,8 @@ impl App {
         let action = v.input(packed);
         let rect = v.compact_rect();
         self.preview_rect = Some(rect);
+        if v.image_focused() { self.preview_nav.cancel(); }
+        self.sync_preview_keys();
         match action {
             Some(Action::Step(d)) => self.step_preview(d),
             Some(Action::Close) => self.close_preview(),
@@ -87,6 +90,23 @@ impl App {
             || crate::tray_menu_open()
         {
             return;
+        }
+        if self.shell_session.as_ref().is_some_and(|session| session.view == id) {
+            if vk.0 == preview_nav::LIST_FOCUS { self.set_preview_image_focus(false); return; }
+            if vk == VK_TAB {
+                let focused = self.preview.as_ref().is_some_and(Viewer::image_focused);
+                self.set_preview_image_focus(!focused);
+                return;
+            }
+            if self.preview.as_ref().is_some_and(Viewer::image_focused) {
+                if let Some(operation) = image_ops::Key::from_code(vk.0) {
+                    self.preview_image_key(operation);
+                    return;
+                }
+            } else if let Some(initial) = preview_nav::initial_key(vk.0) {
+                if let Some(session) = &self.shell_session { let _ = session.command.send(preview_nav::command(initial)); }
+                return;
+            }
         }
         if let Some(session) = &self.shell_session {
             if session.view != id {
@@ -131,6 +151,7 @@ impl App {
             return;
         };
         let full = self.prefer_full();
+        let focused = self.preview.as_ref().is_some_and(Viewer::image_focused);
         self.preview = Viewer::from_file(
             self.hwnd,
             session.monitor,
@@ -139,6 +160,8 @@ impl App {
             (index, total),
             self.preview_rect,
         );
+        if let Some(v) = &mut self.preview { v.set_image_focus(focused); }
+        self.sync_preview_keys();
         if self.preview.is_none() {
             self.close_preview();
         }
@@ -150,7 +173,9 @@ impl App {
     pub(crate) fn on_preview_ready(&mut self) {
         let Some(data) = self.preview_loader.as_mut().and_then(Loader::poll) else { return };
         let Some(current) = &self.preview else { return };
+        let focused = current.image_focused();
         self.preview = Viewer::from_file(self.hwnd, current.monitor, data, current.full, current.position, Some(current.compact_rect()));
+        if let Some(v) = &mut self.preview { v.set_image_focus(focused); }
     }
     pub(super) fn preview_focus_changed(&mut self) {
         if self.shell_session.as_ref().is_some_and(|s| !s.current()) {
@@ -161,6 +186,8 @@ impl App {
         self.preview.as_ref().map_or(self.cfg.preview_fullscreen, |v| v.full)
     }
     fn show_shelf_file(&mut self, index: usize) {
+        self.preview_nav.cancel();
+        let focused = self.preview.as_ref().is_some_and(Viewer::image_focused);
         let Some(path) = self.shelf_entries().get(index) else {
             return;
         };
@@ -168,7 +195,8 @@ impl App {
             return;
         };
         let path = path.clone();
-        let Some(v) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(&path), self.prefer_full(), (at + 1, self.shelf_visible_count()), self.preview_rect) else { return };
+        let Some(mut v) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(&path), self.prefer_full(), (at + 1, self.shelf_visible_count()), self.preview_rect) else { return };
+        v.set_image_focus(focused);
         self.queue_preview(Source::File(path));
         self.cancel_panel_tip();
         self.preview = Some(v);
@@ -193,6 +221,8 @@ impl App {
         }
     }
     fn show_clip_target(&mut self, index: usize, targets: &[ClipTarget]) {
+        self.preview_nav.cancel();
+        let focused = self.preview.as_ref().is_some_and(Viewer::image_focused);
         let Some(target) = targets.get(index) else { return };
         let source = match &target.path {
             Some(path) => Source::File(path.clone()),
@@ -202,7 +232,8 @@ impl App {
             }
         };
         let path = target.path.as_deref().unwrap_or("");
-        let Some(view) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(path), self.prefer_full(), (index + 1, targets.len()), self.preview_rect) else { return };
+        let Some(mut view) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(path), self.prefer_full(), (index + 1, targets.len()), self.preview_rect) else { return };
+        view.set_image_focus(focused);
         self.queue_preview(source);
         self.preview_clip = Some(target.key.clone());
         self.clip_scroll = self.clip_scroll.clamp((target.row + 1).saturating_sub(CLIP_ROWS), target.row);
@@ -216,13 +247,15 @@ impl App {
         }
         match hit {
             Some(Act::ShelfItem(i)) => {
+                self.set_preview_image_focus(false);
                 self.shelf_selection = vec![i];
                 self.shelf_anchor = Some(i);
                 self.show_shelf_file(i);
                 self.render();
                 true
             }
-            Some(Act::PicturePreview(i)) => {
+            Some(Act::PicturePreview(i) | Act::ClipItem(i)) if self.clip_preview_targets().iter().any(|target| target.row == i) => {
+                self.set_preview_image_focus(false);
                 self.preview_picture(i);
                 true
             }
@@ -270,6 +303,65 @@ impl App {
         }
         self.render();
     }
+    fn preview_names(&self) -> Option<(Vec<String>, usize)> {
+        let view = self.preview.as_ref()?;
+        let filename = |path: &str| Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
+        if let Some(current) = &self.preview_clip {
+            let targets = self.clip_preview_targets();
+            let path = (!view.path.is_empty()).then_some(view.path.as_str());
+            let at = targets.iter().position(|t| &t.key == current && t.path.as_deref() == path)?;
+            let names = targets.iter().map(|t| t.path.as_deref().map(&filename)
+                .unwrap_or_else(|| self.pictures.items.get(&t.key).map_or_else(|| "剪贴板图片".into(), |p| p.label.clone()))).collect();
+            Some((names, at))
+        } else {
+            let indices: Vec<_> = self.shelf_indices().collect();
+            let at = indices.iter().position(|i| self.shelf_entries()[*i] == view.path)?;
+            Some((indices.iter().map(|i| filename(&self.shelf_entries()[*i])).collect(), at))
+        }
+    }
+    fn select_panel_preview(&mut self, index: usize) {
+        if self.preview_clip.is_some() {
+            let targets = self.clip_preview_targets();
+            self.show_clip_target(index, &targets);
+        } else {
+            let Some(i) = self.shelf_indices().nth(index) else { return; };
+            self.show_shelf_file(i);
+            self.shelf_selection = vec![i];
+            self.shelf_anchor = Some(i);
+            let (cols, rows) = self.shelf_shape();
+            self.scroll_shelf_to(self.shelf_row.clamp((index / cols + 1).saturating_sub(rows), index / cols));
+        }
+        self.render();
+    }
+    fn jump_preview_initial(&mut self, key: u8) {
+        if let Some((names, current)) = self.preview_names() {
+            self.preview_nav.submit(self.hwnd, names, current, key);
+        }
+    }
+    pub(crate) fn on_preview_nav_ready(&mut self) {
+        let Some(reply) = self.preview_nav.poll() else { return; };
+        if self.is_entering() || self.modal_open || self.preview.as_ref().is_none_or(Viewer::image_focused) { return; }
+        let Some((names, current)) = self.preview_names() else { return; };
+        if reply.current(&names, current) && reply.target != current { self.select_panel_preview(reply.target); }
+    }
+    fn sync_preview_keys(&self) {
+        if let Some(session) = &self.shell_session {
+            shell_preview::set_preview_keys(session.view, self.preview.as_ref().map(|v| (v.hwnd, v.editable_image(), v.image_focused())));
+        }
+    }
+    pub(super) fn set_preview_image_focus(&mut self, focused: bool) {
+        self.preview_nav.cancel();
+        if let Some(session) = &self.shell_session { let _ = session.command.send(preview_nav::RESET); }
+        if let Some(view) = &mut self.preview { view.set_image_focus(focused); }
+        self.sync_preview_keys();
+    }
+    fn copy_preview_list_item(&mut self) {
+        if let Some(view) = self.preview.as_ref().filter(|v| !v.path.is_empty()) {
+            crate::shelf::copy_files(std::slice::from_ref(&view.path));
+        } else if let Some(view) = &mut self.preview {
+            if !view.copy_original() { self.pill_alert("图片复制失败，请重试", 2); }
+        }
+    }
     pub(super) fn preview_release(&mut self, time: u32) {
         if self
             .preview_hold
@@ -284,6 +376,28 @@ impl App {
     }
     pub(super) fn panel_preview_key(&mut self, vk: u16) -> bool {
         if self.preview.is_some() {
+            let pressed = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) < 0 };
+            let ctrl = pressed(VK_CONTROL);
+            let shift = pressed(VK_SHIFT);
+            let alt = pressed(VK_MENU);
+            let win = pressed(VK_LWIN) || pressed(VK_RWIN);
+            if vk == VK_TAB.0 && !ctrl && !alt && !win {
+                let focused = self.preview.as_ref().is_some_and(Viewer::image_focused);
+                self.set_preview_image_focus(!focused);
+                return true;
+            }
+            let image_focus = self.preview.as_ref().is_some_and(Viewer::image_focused);
+            if !image_focus {
+                if ctrl && vk == 0x43 && !shift && !alt && !win { self.copy_preview_list_item(); return true; }
+                if !ctrl && !alt && !win {
+                    if let Some(initial) = preview_nav::initial_key(vk) { self.jump_preview_initial(initial); return true; }
+                }
+            }
+            if let Some(operation) = image_focus.then(|| image_ops::Key::code(vk, ctrl, shift, alt, win)).flatten().and_then(image_ops::Key::from_code) {
+                self.preview_image_key(operation);
+                return true;
+            }
+            if ctrl || shift || alt || win { return true; }
             match VIRTUAL_KEY(vk) {
                 VK_ESCAPE | VK_SPACE => self.close_preview(),
                 VK_LEFT | VK_UP => self.step_preview(-1),
@@ -337,11 +451,109 @@ impl App {
         }
         self.preview.is_some()
     }
+    pub(super) fn preview_image_key(&mut self, key: image_ops::Key) {
+        if let Some(view) = self.preview.as_mut() {
+            let supported = view.editable_image();
+            if supported && view.image_focused() && !view.image_key(key) && key == image_ops::Key::Copy {
+                self.pill_alert("图片复制失败，请重试", 2);
+            }
+        }
+    }
+    pub(crate) fn on_preview_copy_ready(&mut self) {
+        if self.modal_open || self.is_entering() { return; }
+        let result = self.preview.as_mut().and_then(|v| v.finish_copy(self.hwnd));
+        if let Some(success) = result {
+            self.pill_alert(if success { "图片已复制" } else { "图片复制失败，请重试" }, 2);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "isolated native profile and temporary images; initials/focus/navigation without clipboard writes"]
+    fn native_preview_initials_and_image_focus_share_keys_without_changing_files() {
+        use windows::Win32::System::Com::*;
+        let profile=std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"),Some(profile.clone()));
+        unsafe {CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();}
+        let mut app=App::new(HWND::default(),1.).unwrap();
+        app.page=Page::Shelf; app.expanded=true;
+        let png=image_ops::tests::fixture(&app.gfx.wic,120,80,false);
+        let root=PathBuf::from(profile);
+        app.shelf=["背景.png","Beach.png","报告.png","book.png","重庆.png","2026报告.png","【合同】.png","人物.png"]
+            .iter().map(|name| {let path=root.join(name); std::fs::write(&path,&png).unwrap();path.to_string_lossy().into_owned()}).collect();
+        let order=app.shelf.clone();
+        app.show_shelf_file(0);app.wait_for_preview();
+        assert!(!app.preview.as_ref().unwrap().image_focused());
+        fn wait(app:&mut App) {
+            let deadline=Instant::now()+std::time::Duration::from_secs(4);
+            while app.preview_nav.pending() {
+                app.on_preview_nav_ready();
+                assert!(Instant::now()<deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.wait_for_preview();
+        }
+        for _ in 0..3 {assert!(app.on_shelf_key(u16::from(b'B')));}
+        wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path,order[3]);
+        assert_eq!(app.shelf_selection,[3]);
+        for (key,index) in [(b'B',0),(b'C',4),(b'Z',4),(b'2',5),(b'H',6),(b'R',7)] {
+            assert!(app.on_shelf_key(u16::from(key)));wait(&mut app);
+            assert_eq!(app.preview.as_ref().unwrap().path,order[index]);
+            assert!(!app.preview.as_ref().unwrap().image_focused());
+        }
+        assert!(app.preview.as_ref().unwrap().image_caption().ends_with("120 × 80"));
+        assert!(app.on_shelf_key(VK_TAB.0));
+        assert!(app.preview.as_ref().unwrap().image_focused());
+        assert!(app.on_shelf_key(u16::from(b'R')));
+        assert!(app.preview.as_ref().unwrap().image_caption().ends_with("80 × 120"));
+        assert!(app.on_shelf_key(u16::from(b'B')));
+        assert_eq!(app.preview.as_ref().unwrap().path,order[7]);
+        assert!(!app.preview_nav.pending());
+        assert!(app.on_shelf_key(VK_LEFT.0));app.wait_for_preview();
+        assert!(app.preview.as_ref().unwrap().image_focused());
+        assert_eq!(app.preview.as_ref().unwrap().path,order[6]);
+        assert!(app.on_shelf_key(VK_TAB.0));
+        assert!(!app.preview.as_ref().unwrap().image_focused());
+        assert!(app.on_shelf_key(u16::from(b'B')));wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path,order[0]);
+        let hwnd=app.preview.as_ref().unwrap().hwnd;
+        let packed=|msg:u32| (u64::from(msg)|(200u64<<32)|(120u64<<48)) as isize;
+        app.viewer_input(hwnd,packed(WM_MOUSEMOVE));
+        assert!(!app.preview.as_ref().unwrap().image_focused());
+        app.jump_preview_initial(b'B');
+        app.viewer_input(hwnd,packed(WM_LBUTTONDOWN));
+        app.viewer_input(hwnd,packed(WM_LBUTTONUP));
+        assert!(app.preview.as_ref().unwrap().image_focused());
+        assert!(!app.preview_nav.pending());
+        app.on_preview_nav_ready();
+        assert_eq!(app.preview.as_ref().unwrap().path,order[0]);
+        assert!(app.switch_panel_preview(Some(Act::ShelfItem(1))));app.wait_for_preview();
+        assert!(!app.preview.as_ref().unwrap().image_focused());
+        assert_eq!(app.preview.as_ref().unwrap().path,order[1]);
+        assert!(app.on_shelf_key(u16::from(b'Q')));wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path,order[1]);
+        assert_eq!(app.shelf,order);
+        for file in &order {assert_eq!(std::fs::read(file).unwrap(),png);}
+        app.close_preview();app.page=Page::Clipboard;
+        app.clips=order[..4].iter().map(|path| format!("\0文件:{path}")).collect();
+        app.preview_picture(0);app.wait_for_preview();
+        assert!(!app.preview.as_ref().unwrap().image_focused());
+        assert!(app.panel_preview_key(u16::from(b'B')));
+        assert!(app.panel_preview_key(u16::from(b'B')));wait(&mut app);
+        assert_eq!(app.preview.as_ref().unwrap().path,order[2]);
+        app.set_preview_image_focus(true);
+        assert!(app.switch_panel_preview(Some(Act::ClipItem(0))));app.wait_for_preview();
+        assert_eq!(app.preview.as_ref().unwrap().path,order[0]);
+        assert!(!app.preview.as_ref().unwrap().image_focused());
+        app.jump_preview_initial(b'B');app.close_preview();app.on_preview_nav_ready();
+        assert!(app.preview.is_none() && !app.preview_nav.pending());
+        crate::icon_work::clear_thread_cache();drop(app);
+        unsafe {CoUninitialize();}
+    }
     #[test]
     #[ignore = "requires isolated NOCK_TEST_APPDATA and native drawing; only temporary preview files are read"]
     fn async_preview_uses_latest_selection_and_closing_cancels_pending_results() {

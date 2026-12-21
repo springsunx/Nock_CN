@@ -212,7 +212,7 @@ impl Frame {
             let scaled = u64::from(w) * u64::from(h) > 8 * 1024 * 1024;
             let original_png = if scaled {
                 Some(if format == GUID_ContainerFormatPng { bytes.to_vec() }
-                    else { encode_source_png(wic, &source)? })
+                    else { encode_source_png(wic, &source.cast().ok()?)? })
             } else { None };
             let source: IWICBitmapSource = if scaled {
                 // Keep full-quality PNG data for export without allocating an
@@ -390,7 +390,7 @@ impl Frame {
 fn encode_png(wic: &IWICImagingFactory, w: u32, h: u32, pixels: &[u8], alpha: bool) -> Option<Vec<u8>> {
     encode_png_with(wic, w, h, alpha, PngInput::Pixels(pixels))
 }
-fn encode_source_png(wic: &IWICImagingFactory, source: &IWICBitmapFrameDecode) -> Option<Vec<u8>> {
+pub(super) fn encode_source_png(wic: &IWICImagingFactory, source: &IWICBitmapSource) -> Option<Vec<u8>> {
     unsafe {
         let (mut w, mut h) = (0, 0);
         source.GetSize(&mut w, &mut h).ok()?;
@@ -443,9 +443,9 @@ fn encode_png_with(wic: &IWICImagingFactory, w: u32, h: u32, alpha: bool, input:
     }
 }
 
-struct ClipboardImage {
-    dib: Vec<u8>,
-    png: Option<Vec<u8>>,
+pub(super) struct ClipboardImage {
+    pub(super) dib: Vec<u8>,
+    pub(super) png: Option<Vec<u8>>,
 }
 
 impl ClipboardImage {
@@ -468,7 +468,7 @@ impl ClipboardImage {
         Self { dib, png }
     }
 
-    fn from_original_png(wic: &IWICImagingFactory, png: Vec<u8>) -> Option<Self> {
+    pub(super) fn from_original_png(wic: &IWICImagingFactory, png: Vec<u8>) -> Option<Self> {
         unsafe {
             let stream = SHCreateMemStream(Some(&png))?;
             let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
@@ -524,7 +524,7 @@ impl ClipboardImage {
         blocks
     }
 
-    fn put(&self, owner: HWND) -> Option<u32> {
+    pub(super) fn put(&self, owner: HWND) -> Option<u32> {
         // Allocate before opening or clearing the clipboard. One successful
         // format is sufficient; never skip the fallback after publishing PNG.
         let mut blocks = self.blocks();
@@ -1430,7 +1430,7 @@ mod tests {
             let stream = SHCreateMemStream(Some(png)).unwrap();
             let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).unwrap();
             let source = decoder.GetFrame(0).unwrap();
-            let encoded_source = encode_source_png(&wic, &source).unwrap();
+            let encoded_source = encode_source_png(&wic, &source.cast().unwrap()).unwrap();
             assert_eq!(Frame::from_png(&wic, &encoded_source, LIMIT).unwrap().bytes, decoded.bytes);
             drop(source);
             drop(decoder);
