@@ -527,10 +527,18 @@ impl ClipboardImage {
     pub(super) fn put(&self, owner: HWND) -> Option<u32> {
         // Allocate before opening or clearing the clipboard. One successful
         // format is sufficient; never skip the fallback after publishing PNG.
-        let mut blocks = self.blocks();
+        put_blocks(self.blocks(),owner,None)
+    }
+}
+pub(super) struct ClipboardBlocks(pub Vec<ClipBlock>);
+impl ClipboardBlocks {pub(super) fn put(self,owner:HWND,sequence:u32)->Option<u32>{put_blocks(self.0,owner,Some(sequence))}}
+fn put_blocks(mut blocks:Vec<ClipBlock>,owner:HWND,expected:Option<u32>)->Option<u32> {
         unsafe {
             if blocks.is_empty() || OpenClipboard(Some(owner)).is_err() {
                 return None;
+            }
+            if expected.is_some_and(|sequence|sequence!=GetClipboardSequenceNumber()) {
+                let _=CloseClipboard();return None;
             }
             let mut wrote = false;
             if EmptyClipboard().is_ok() {
@@ -544,16 +552,18 @@ impl ClipboardImage {
             let _ = CloseClipboard();
             wrote.then(|| GetClipboardSequenceNumber())
         }
-    }
 }
 
 // Each successful SetClipboardData transfers a distinct movable block to Windows.
-struct ClipBlock {
-    format: u32,
-    mem: HGLOBAL,
+pub(super) struct ClipBlock {
+    pub(super) format: u32,
+    pub(super) mem: HGLOBAL,
 }
+// A block exclusively owns movable byte storage, never a COM/GDI object.
+// Producers unlock it before passing ownership to the UI thread.
+unsafe impl Send for ClipBlock {}
 impl ClipBlock {
-    fn new(format: u32, bytes: &[u8]) -> Option<Self> {
+    pub(super) fn new(format: u32, bytes: &[u8]) -> Option<Self> {
         if format == 0 || bytes.is_empty() {
             return None;
         }
@@ -779,6 +789,12 @@ fn pinned_path(key: &str) -> Option<PathBuf> {
     Some(store::data_dir().join(DIR).join(format!("{id}.png")))
 }
 impl App {
+    #[cfg(feature = "psd-preview")]
+    pub(super) fn mark_internal_picture_copy(&mut self) {
+        // Avoid asking Windows to synthesize another enormous CF_BITMAP just
+        // to re-import the original-sized image that Nock has just prepared.
+        self.pictures.saved_seq=Some(unsafe {GetClipboardSequenceNumber()});
+    }
     pub(super) fn picture_copy_pending(&self) -> bool {
         self.pictures.paste_worker.as_ref().is_some_and(crate::background::Latest::pending)
     }

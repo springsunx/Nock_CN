@@ -48,6 +48,50 @@ pub(super) struct Orientation {
     pub mirror: bool,
 }
 impl Orientation {
+    pub(super) fn source_point(&self, x: u32, y: u32, w: u32, h: u32) -> (u32, u32) {
+        let (x, y) = match self.turns {
+            0 => (x, y),
+            1 => (y, h - 1 - x),
+            2 => (w - 1 - x, h - 1 - y),
+            _ => (w - 1 - y, x),
+        };
+        (if self.mirror { w - 1 - x } else { x }, y)
+    }
+    #[cfg(feature = "psd-preview")]
+    pub(super) fn source_view(&self, dest: Rect, view: Rect) -> (Rect, Rect) {
+        let (w, h) = self.size(dest.w, dest.h);
+        let (cx, cy) = (dest.cx(), dest.cy());
+        let source = Rect::new(cx - w / 2., cy - h / 2., w, h);
+        let mut bounds = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for (x, y) in [
+            (view.x, view.y),
+            (view.x + view.w, view.y),
+            (view.x, view.y + view.h),
+            (view.x + view.w, view.y + view.h),
+        ] {
+            let (x, y) = (x - cx, y - cy);
+            let (x, y) = match self.turns {
+                0 => (x, y),
+                1 => (y, -x),
+                2 => (-x, -y),
+                _ => (-y, x),
+            };
+            let (x, y) = (cx + if self.mirror { -x } else { x }, cy + y);
+            bounds.0 = bounds.0.min(x);
+            bounds.1 = bounds.1.min(y);
+            bounds.2 = bounds.2.max(x);
+            bounds.3 = bounds.3.max(y);
+        }
+        (
+            source,
+            Rect::new(bounds.0, bounds.1, bounds.2 - bounds.0, bounds.3 - bounds.1),
+        )
+    }
     pub(super) fn apply(&mut self, key: Key) {
         match key {
             Key::Left => self.turns = (self.turns + 3) % 4,
@@ -68,18 +112,32 @@ impl Orientation {
     }
 }
 
+pub(super) enum CopySource {
+    Encoded(Arc<Vec<u8>>),
+    Ai(super::ai::Source),
+    #[cfg(feature = "psd-preview")]
+    Psd(Arc<super::psd::Document>),
+}
 pub(super) struct CopyRequest {
-    pub bytes: Arc<Vec<u8>>,
+    pub source: CopySource,
     pub orientation: Orientation,
     pub sequence: u32,
     pub foreground: isize,
 }
 pub(super) struct CopyReply {
     pub image: Option<capture::ClipboardImage>,
+    pub prepared: Option<capture::ClipboardBlocks>,
     sequence: u32,
     foreground: isize,
+    pub dimensions: Option<(u32, u32)>,
 }
 impl CopyReply {
+    pub(super) fn put(self, owner: HWND) -> Option<u32> {
+        if let Some(blocks) = self.prepared {
+            return blocks.put(owner, self.sequence);
+        }
+        self.image.and_then(|image| image.put(owner))
+    }
     pub(super) fn current(&self, sequence: u32, foreground: isize) -> bool {
         self.sequence == sequence && self.foreground == foreground
     }
@@ -124,12 +182,53 @@ fn convert(
         capture::ClipboardImage::from_original_png(wic, png)
     }
 }
+#[cfg(test)]
 pub(super) fn prepare(request: CopyRequest) -> CopyReply {
-    let image =
-        crate::icon_work::with_gfx(|g| convert(&g.wic, &request.bytes, request.orientation))
-            .flatten();
+    prepare_with(request, || false)
+}
+pub(super) fn prepare_cancellable(
+    request: CopyRequest,
+    cancel: crate::background::Cancellation,
+) -> CopyReply {
+    let expected = (request.sequence, request.foreground);
+    prepare_with(request, || cancel.cancelled() || context() != expected)
+}
+fn prepare_with(request: CopyRequest, cancelled: impl Fn() -> bool) -> CopyReply {
+    let mut prepared = None;
+    let mut dimensions = None;
+    let image = if cancelled() {
+        None
+    } else {
+        match request.source {
+            CopySource::Encoded(bytes) => {
+                crate::icon_work::with_gfx(|g| convert(&g.wic, &bytes, request.orientation))
+                    .flatten()
+            }
+            CopySource::Ai(source) => {
+                let wic = crate::icon_work::with_gfx(|g| g.wic.clone());
+                if let Some((blocks, size)) = wic
+                    .and_then(|wic| super::ai::copy(&source, &wic, request.orientation, &cancelled))
+                {
+                    prepared = Some(blocks);
+                    dimensions = Some(size);
+                }
+                None
+            }
+            #[cfg(feature = "psd-preview")]
+            CopySource::Psd(doc) => {
+                // CMYK ICC conversion borrows this thread's graphics cache too.
+                // Retain only the COM factory, never the RefCell borrow, while decoding.
+                let wic = crate::icon_work::with_gfx(|g| g.wic.clone());
+                prepared = wic
+                    .and_then(|wic| super::psd::copy(&doc, &wic, request.orientation, &cancelled));
+                None
+            }
+        }
+    };
     CopyReply {
         image,
+        prepared,
+        dimensions,
         sequence: request.sequence,
         foreground: request.foreground,
     }
@@ -217,6 +316,8 @@ pub(super) mod tests {
         assert_eq!(Key::from_code(packed as u16), Some(Key::Copy));
         let reply = CopyReply {
             image: None,
+            prepared: None,
+            dimensions: None,
             sequence: 3,
             foreground: 6,
         };
@@ -233,7 +334,12 @@ pub(super) mod tests {
         [220, 30, 210, 255],
         [210, 200, 20, 255],
     ];
-    pub(in crate::app) fn fixture(wic: &IWICImagingFactory, w: u32, h: u32, alpha: bool) -> Vec<u8> {
+    pub(in crate::app) fn fixture(
+        wic: &IWICImagingFactory,
+        w: u32,
+        h: u32,
+        alpha: bool,
+    ) -> Vec<u8> {
         let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
         for y in 0..h {
             for x in 0..w {

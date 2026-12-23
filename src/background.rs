@@ -3,12 +3,22 @@
 use std::{
     any::Any,
     marker::PhantomData,
+    sync::atomic::{AtomicU64, Ordering},
     sync::{mpsc, Arc, Condvar, Mutex},
 };
 use windows::Win32::{Foundation::*, System::Com::*, UI::WindowsAndMessaging::*};
 
 type Value = Box<dyn Any + Send>;
-type Work = Box<dyn FnMut(Value) -> Value + Send>;
+type Work = Box<dyn FnMut(Value, Cancellation) -> Value + Send>;
+pub struct Cancellation {
+    generation: Arc<AtomicU64>,
+    sequence: u64,
+}
+impl Cancellation {
+    pub fn cancelled(&self) -> bool {
+        self.generation.load(Ordering::Relaxed) != self.sequence
+    }
+}
 
 struct State {
     pending: Option<(u64, Value)>,
@@ -23,6 +33,7 @@ struct Core {
     state: Arc<(Mutex<State>, Condvar)>,
     results: mpsc::Receiver<(u64, Value)>,
     outstanding: bool,
+    generation: Arc<AtomicU64>,
 }
 impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
     pub fn new(
@@ -30,13 +41,20 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
         message: u32,
         mut work: impl FnMut(I) -> O + Send + 'static,
     ) -> Option<Self> {
+        Self::new_cancellable(hwnd, message, move |input, _| work(input))
+    }
+    pub fn new_cancellable(
+        hwnd: HWND,
+        message: u32,
+        mut work: impl FnMut(I, Cancellation) -> O + Send + 'static,
+    ) -> Option<Self> {
         // Only this small adapter is specialized for each request/result pair.
         // Thread startup, queues and cancellation have one shared implementation.
-        let work = Box::new(move |input: Value| {
+        let work = Box::new(move |input: Value, cancellation: Cancellation| {
             let Ok(input) = input.downcast::<I>() else {
                 unreachable!("worker input type");
             };
-            Box::new(work(*input)) as Value
+            Box::new(work(*input, cancellation)) as Value
         });
         Some(Self {
             core: Core::new(hwnd, message, work)?,
@@ -73,6 +91,8 @@ impl Core {
             Condvar::new(),
         ));
         let shared = state.clone();
+        let generation = Arc::new(AtomicU64::new(0));
+        let token = generation.clone();
         let (send, results) = mpsc::channel();
         let hwnd = hwnd.0 as isize;
         std::thread::Builder::new()
@@ -90,12 +110,20 @@ impl Core {
                         }
                         state.pending.take().unwrap()
                     };
-                    let output = work(input);
-                    let current = {
+                    let output = work(
+                        input,
+                        Cancellation {
+                            generation: token.clone(),
+                            sequence,
+                        },
+                    );
+                    let delivered = {
                         let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                        !state.closed && state.sequence == sequence
+                        !state.closed
+                            && state.sequence == sequence
+                            && send.send((sequence, output)).is_ok()
                     };
-                    if current && send.send((sequence, output)).is_ok() && hwnd != 0 {
+                    if delivered && hwnd != 0 {
                         unsafe {
                             let _ = PostMessageW(
                                 Some(HWND(hwnd as *mut _)),
@@ -118,15 +146,20 @@ impl Core {
             state,
             results,
             outstanding: false,
+            generation,
         })
     }
     pub fn pending(&self) -> bool {
         self.outstanding
     }
     fn submit(&mut self, input: Value) {
+        // Superseded decoded images must not accumulate if pointer messages
+        // temporarily outrun the UI's result-poll timer.
+        for _ in self.results.try_iter() {}
         self.outstanding = true;
         let mut state = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         state.sequence = state.sequence.wrapping_add(1);
+        self.generation.store(state.sequence, Ordering::Relaxed);
         state.pending = Some((state.sequence, input));
         self.state.1.notify_one();
     }
@@ -151,13 +184,17 @@ impl Core {
         self.outstanding = false;
         let mut state = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         state.sequence = state.sequence.wrapping_add(1);
+        self.generation.store(state.sequence, Ordering::Relaxed);
         state.pending = None;
+        drop(state);
+        for _ in self.results.try_iter() {}
     }
 }
 impl Drop for Core {
     fn drop(&mut self) {
         let mut state = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
+        self.generation.fetch_add(1, Ordering::Relaxed);
         state.pending = None;
         self.state.1.notify_one();
     }
@@ -167,6 +204,52 @@ impl Drop for Core {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+    #[test]
+    fn running_decode_observes_replace_cancel_and_drop_without_waiting_for_completion() {
+        for action in 0..3 {
+            let (entered, started) = mpsc::channel();
+            let (exited, stopped) = mpsc::channel();
+            let mut worker =
+                Latest::new_cancellable(HWND::default(), 0, move |value: u32, token| {
+                    if value == 0 {
+                        entered.send(()).unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while !token.cancelled() {
+                            assert!(Instant::now() < deadline);
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        exited.send(()).unwrap();
+                    }
+                    value
+                })
+                .unwrap();
+            worker.submit(0);
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+            match action {
+                0 => worker.submit(1),
+                1 => worker.cancel(),
+                _ => {
+                    drop(worker);
+                    stopped.recv_timeout(Duration::from_secs(3)).unwrap();
+                    continue;
+                }
+            }
+            stopped.recv_timeout(Duration::from_secs(3)).unwrap();
+            if action == 0 {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Some(value) = worker.poll() {
+                        assert_eq!(value, 1);
+                        break;
+                    }
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                assert!(worker.poll().is_none());
+            }
+        }
+    }
     #[test]
     fn shared_worker_preserves_distinct_types_and_stateful_handlers() {
         fn wait<I: Send + 'static, O: Send + 'static>(worker: &mut Latest<I, O>) -> O {

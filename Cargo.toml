@@ -10,11 +10,15 @@ edition = "2021"
 description = "A tiny native notch and top bar for Windows, written in Rust"
 
 [features]
-default = ["media"]
+default = ["media", "psd-preview"]
+# PSD preview ships in normal builds; measurement tools remain opt-in.
+psd-preview = []
+preview-probe = []
 # Now-playing via the Windows media session API (SMTC). Needs the WinRT bindings.
 media = [
   "windows/Media_Control",
   "windows/Storage_Streams",
+  "windows/UI",
   "windows/Data_Pdf",
   "windows/Foundation",
   "windows/Foundation_Collections",
@@ -50,6 +54,7 @@ windows = { version = "0.62.2", features = [
   "Win32_Security",
   "Win32_Security_Cryptography",
   "Win32_System_Com",
+  "Win32_System_WinRT",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Variant",
   "Win32_System_DataExchange",

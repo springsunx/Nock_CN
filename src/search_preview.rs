@@ -4,6 +4,10 @@
 //! PDF/AI renderer from `app::pdf`, but paints into the search card's existing
 //! Direct2D surface so switching results stays fast.
 
+#[cfg(all(test,feature = "psd-preview"))]
+#[path = "app/psd/search_tests.rs"]
+mod psd_tests;
+
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 use crate::app::pdf::Pdf;
@@ -150,6 +154,8 @@ pub(crate) struct Preview {
     data: FileData,
     source: Option<ImageSource>,
     pdf: Option<Pdf>,
+    #[cfg(feature = "psd-preview")]
+    psd: Option<crate::app::psd::Detail>,
     bitmap: Option<ID2D1Bitmap>,
     bitmap_px: (u32, u32),
     original: (f32, f32),
@@ -171,6 +177,8 @@ impl Preview {
             data,
             source: None,
             pdf: None,
+            #[cfg(feature = "psd-preview")]
+            psd: None,
             bitmap: None,
             bitmap_px: (0, 0),
             original: (1.0, 1.0),
@@ -185,6 +193,8 @@ impl Preview {
     pub(crate) fn apply(&mut self, mut data: FileData, gfx: &Gfx) {
         data.image = None; // CPU pixels are ready; release the encoded copy.
         self.pdf = data.document.take();
+        #[cfg(feature = "psd-preview")]
+        {self.psd=data.psd.take().and_then(crate::app::psd::Detail::new);}
         self.data = data;
         let out = self;
         let (pane_w, pane_h) = out.pane;
@@ -211,7 +221,8 @@ impl Preview {
         } else if let Some(image) = out.data.raster.take() {
             match gfx.source_from_raster(&image) {
                 Ok(src) => {
-                    out.original = (src.width as f32, src.height as f32);
+                    out.original = out.data.display_dimensions.map(|(w,h)|(w as f32,h as f32))
+                        .unwrap_or((src.width as f32, src.height as f32));
                     out.source = Some(src);
                 }
                 Err(_) => {
@@ -228,8 +239,12 @@ impl Preview {
     }
 
     pub(crate) fn pending(&self) -> bool {
+        #[cfg(feature = "psd-preview")]
+        if self.psd.as_ref().is_some_and(|p|p.pending()) {return true;}
         self.pdf.as_ref().is_some_and(|p| p.is_pending())
     }
+    #[cfg(feature = "psd-preview")]
+    pub(crate) fn psd_pending(&self)->bool {self.psd.as_ref().is_some_and(|p|p.pending())}
 
     pub(crate) fn dragging(&self) -> bool {
         self.drag.is_some()
@@ -237,6 +252,8 @@ impl Preview {
 
     /// Polls the asynchronous PDF render; returns true while it is still running.
     pub(crate) fn poll(&mut self, gfx: &Gfx) -> bool {
+        #[cfg(feature = "psd-preview")]
+        if let Some(psd)=&mut self.psd {psd.poll(gfx);return psd.pending();}
         let Some(p) = self.pdf.as_mut() else { return false };
         if !p.is_pending() {
             return false;
@@ -439,11 +456,17 @@ impl Preview {
                 g.fill_rrect(area, 8.0, CANVAS);
                 let fit = fit_rect(area, self.original.0, self.original.1);
                 let dest = self.image_dest(area, fit);
+                #[cfg(feature = "psd-preview")]
+                if let Some(psd)=&mut self.psd {psd.poll(g);psd.request(dest,area,scale);}
                 let mut tw = ((dest.w * scale).round() as u32).max(1);
                 let mut th = ((dest.h * scale).round() as u32).max(1);
                 let shrink = (BITMAP_EDGE / tw.max(th) as f32)
                     .min((BITMAP_PIXELS / (tw as f32 * th as f32)).sqrt())
                     .min(1.0);
+                #[cfg(feature = "psd-preview")]
+                let shrink=if self.psd.is_some() {
+                    shrink.min(crate::app::psd::PREVIEW_EDGE as f32/tw.max(th) as f32)
+                } else {shrink};
                 if shrink < 1.0 {
                     tw = ((tw as f32 * shrink).round() as u32).max(1);
                     th = ((th as f32 * shrink).round() as u32).max(1);
@@ -457,6 +480,8 @@ impl Preview {
                 if let Some(bmp) = &self.bitmap {
                     g.clipped_rrect(area, 8.0, || {
                         g.draw_bitmap(bmp, dest, 4.0, 1.0);
+                        #[cfg(feature = "psd-preview")]
+                        if let Some(psd)=&self.psd {psd.draw(g,dest);}
                     });
                 }
                 let cap = Rect::new(
@@ -474,7 +499,8 @@ impl Preview {
                     Align::Left,
                 );
                 let zoomed = self.zoom > 1.005;
-                let right = match &self.pdf {
+                #[allow(unused_mut)]
+                let mut right = match &self.pdf {
                     Some(p) if p.pages > 1 && zoomed => {
                         format!("第 {} / {} 页 · {:.0}%", p.page + 1, p.pages, self.zoom * 100.0)
                     }
@@ -482,6 +508,11 @@ impl Preview {
                     _ if zoomed => format!("{:.0}%", self.zoom * 100.0),
                     _ => format!("{:.0} × {:.0}", self.original.0, self.original.1),
                 };
+                #[cfg(feature = "psd-preview")]
+                if let Some(psd)=&self.psd {
+                    if psd.failed() {right="细节读取失败".into();}
+                    else if psd.pending() {right="正在读取细节…".into();}
+                }
                 g.text(
                     &right,
                     Rect::new(cap.x + cap.w - right_w, cap.y, right_w, cap.h),

@@ -5,6 +5,9 @@ use super::image_ops::{self, Key as ImageKey, Orientation};
 #[cfg(test)]
 #[path = "image_ops_viewer_tests.rs"]
 mod image_ops_tests;
+#[cfg(all(test,feature = "psd-preview"))]
+#[path = "psd/viewer_tests.rs"]
+mod psd_tests;
 
 pub(super) const WM_VIEW_INPUT: u32 = WM_APP + 40;
 const BG: Color = Color::rgb(25, 24, 22);
@@ -348,6 +351,8 @@ pub(crate) struct FileData {
     pub(crate) info: String,
     pub(crate) image: Option<Vec<u8>>,
     pub(crate) raster: Option<crate::gfx::Raster>,
+    #[cfg(feature = "psd-preview")]
+    pub(crate) psd: Option<Arc<super::psd::Document>>,
     /// Original dimensions, shared by the caption, 100% view and copy output.
     pub(crate) display_dimensions: Option<(u32, u32)>,
     pub(crate) icon_pixels: Option<crate::gfx::Raster>,
@@ -361,8 +366,13 @@ impl FileData {
     pub(crate) fn loading(path: &str) -> Self {
         Self { path: path.into(), title: Path::new(path).file_name().map_or_else(|| "预览".into(), |s| s.to_string_lossy().into_owned()), lines: vec!["正在读取…".into()], plain: true, loading: true, ..Default::default() }
     }
+    #[cfg(any(test, feature = "preview-probe"))]
     pub(crate) fn read(path: &str) -> Self {
-        let mut data = Self::read_raw(path);
+        Self::read_cancellable(path,||false)
+    }
+    pub(crate) fn read_cancellable(path:&str,cancelled:impl Fn()->bool)->Self {
+        let mut data = Self::read_raw(path,&cancelled);
+        if cancelled() {return data;}
         data.prepare();
         data
     }
@@ -382,7 +392,9 @@ impl FileData {
                 .pop().and_then(|tile| tile.image.map(|image| (*image).clone()));
         }
     }
-    fn read_raw(path: &str) -> Self {
+    fn read_raw(path: &str, cancelled:&impl Fn()->bool) -> Self {
+        #[cfg(not(feature = "psd-preview"))]
+        let _=cancelled;
         let p = Path::new(path);
         let mut out = Self {
             path: path.into(),
@@ -429,6 +441,20 @@ impl FileData {
         } else if meta.is_file() {
             let prefix = read_limited(p, TEXT_LIMIT);
             if let Some(bytes) = &prefix {
+                #[cfg(feature = "psd-preview")]
+                if bytes.starts_with(b"8BPS") {
+                    out.plain = true;
+                    match super::psd::read_cancellable(p,cancelled) {
+                        Ok(image) => {
+                            out.display_dimensions = image.document.as_ref().map(|d|(d.width,d.height));
+                            out.psd = image.document;
+                            if let Some(note) = image.note { out.title.push_str(&format!(" · {note}")); }
+                            out.raster = Some(image.raster);
+                        }
+                        Err(error) => out.lines.push(format!("PSD 无法预览：{error}")),
+                    }
+                    return out;
+                }
                 if image_magic(bytes) {
                     const LIMIT: u64 = 16 * 1024 * 1024;
                     if meta.len() <= LIMIT {
@@ -478,6 +504,8 @@ pub(super) struct Viewer {
     icon: Option<ID2D1Bitmap>,
     source: Option<ImageSource>,
     image: Option<ID2D1Bitmap>,
+    #[cfg(feature = "psd-preview")]
+    psd: Option<super::psd::Detail>,
     /// Loaded PDF document; its current page is shown through the image pipeline.
     pdf: Option<super::pdf::Pdf>,
     /// The pending PDF render produces a fresh page (fit to the window) rather
@@ -491,6 +519,8 @@ pub(super) struct Viewer {
     actual_size: bool,
     copier: Option<image_ops::Copier>,
     image_focus: bool,
+    ai_copy_dpi: u16,
+    copy_dimensions: Option<(u32,u32)>,
     loading: bool,
     dest: Rect,
     pub full: bool,
@@ -617,16 +647,30 @@ unsafe extern "system" fn viewer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 impl Viewer {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "preview-probe"))]
     pub fn has_image(&self) -> bool {
         self.image.is_some()
+    }
+    #[cfg(any(test, feature = "preview-probe"))]
+    pub(super) fn document_dimensions(&self)->(u32,u32) {(self.original.0 as u32,self.original.1 as u32)}
+    #[cfg(all(feature = "preview-probe",feature = "psd-preview"))]
+    pub(super) fn probe_original_viewport(&mut self)->bool {
+        self.toggle_full();
+        let (w,h)=self.dims();self.magnify(w/2.,h/2.,None);let _=self.paint();
+        let deadline=Instant::now()+std::time::Duration::from_secs(10);
+        while self.poll_render() {
+            if Instant::now()>deadline {return false;}
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.psd.as_ref().is_some_and(|p|p.has_detail() && !p.failed())
+            && (self.dest.w*self.dpi-self.original.0).abs()<1.
     }
     pub(super) fn image_caption(&self) -> String {
         let (w, h) = self.display_dimensions.unwrap_or((self.original.0 as u32, self.original.1 as u32));
         let (w, h) = self.orientation.size(w, h);
         format!("{}    {w} × {h}", self.title)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "preview-probe"))]
     pub(super) fn image_dimensions(&self) -> Option<(u32, u32)> {
         self.source.as_ref().map(|source| (source.width, source.height))
     }
@@ -709,7 +753,8 @@ impl Viewer {
         }
         let original = match &pdf {
             Some(doc) => doc.size,
-            None => source.as_ref().map_or((1., 1.), |s| (s.width as f32, s.height as f32)),
+            None => data.display_dimensions.map(|(w,h)|(w as f32,h as f32))
+                .unwrap_or_else(||source.as_ref().map_or((1., 1.), |s| (s.width as f32, s.height as f32))),
         };
         let icon = data.icon_pixels.take().and_then(|image| gfx.bitmap_from_raster(&image).ok());
         let hwnd = unsafe {
@@ -757,6 +802,8 @@ impl Viewer {
             full,
             source,
             image: None,
+            #[cfg(feature = "psd-preview")]
+            psd: data.psd.take().and_then(super::psd::Detail::new),
             pdf,
             fit_render: false,
             bitmap_px: (0, 0),
@@ -767,6 +814,8 @@ impl Viewer {
             actual_size: false,
             copier: None,
             image_focus: false,
+            ai_copy_dpi: super::ai::DEFAULT_DPI,
+            copy_dimensions: None,
             loading: data.loading,
             dest: Rect::new(0., 0., 1., 1.),
             position: pos,
@@ -824,6 +873,13 @@ impl Viewer {
     }
     /// Checks the pending PDF render; returns true while one is still running.
     fn poll_render(&mut self) -> bool {
+        #[cfg(feature = "psd-preview")]
+        if let Some(psd)=&mut self.psd {
+            let changed=psd.poll(&self.gfx);
+            let pending=psd.pending();
+            if changed {let _=self.paint();}
+            return pending;
+        }
         let done = match self.pdf.as_mut() {
             Some(p) => p.poll(),
             None => return false,
@@ -907,8 +963,9 @@ impl Viewer {
         // in the background; the current bitmap is scaled up until it arrives.
         if let Some(p) = self.pdf.as_mut() {
             let (rw, _) = p.rendered();
-            if tw > rw && !p.failed() && !p.is_pending() {
-                let want = (tw.max(rw + rw / 2)).min(super::pdf::max_width(p.size));
+            let (source_width,_)=self.orientation.size(tw,th);
+            if source_width > rw && !p.failed() && !p.is_pending() {
+                let want = (source_width.max(rw + rw / 2)).min(super::pdf::max_width(p.size));
                 if want > rw && p.start_render(want) {
                     self.fit_render = false;
                     unsafe {
@@ -919,6 +976,11 @@ impl Viewer {
         }
         let Some(source) = self.source.as_ref() else { return; };
         let (bw, bh) = self.orientation.size(tw, th);
+        #[cfg(feature = "psd-preview")]
+        let (bw,bh)=if self.psd.is_some() {
+            let k=(super::psd::PREVIEW_EDGE as f32/bw.max(bh) as f32).min(1.);
+            ((bw as f32*k).round().max(1.) as u32,(bh as f32*k).round().max(1.) as u32)
+        } else {(bw,bh)};
         if self.image.is_none() || self.bitmap_px != (bw, bh) {
             let Ok(bitmap) = self.gfx.image_bitmap(source, bw, bh) else { return; };
             self.image = Some(bitmap);
@@ -936,6 +998,10 @@ impl Viewer {
             return false;
         }
         let size = p.size;
+        self.cancel_copy();
+        self.orientation=Orientation::default();
+        self.actual_size=false;
+        self.copy_dimensions=None;
         let (w, h) = self.dims();
         let fit = image_rect(w, h, size.0, size.1);
         let fit_px = (fit.w * self.dpi).round() as u32;
@@ -960,6 +1026,13 @@ impl Viewer {
     /// that exact pixel size, so it is drawn 1:1 with no extra resampling.
     fn pixel_dest(&self) -> Rect {
         let dpi = self.dpi;
+        #[cfg(feature = "psd-preview")]
+        if self.psd.is_some() {
+            // A bounded proxy bitmap is stretched over document coordinates;
+            // its cached texture size must never become the displayed size.
+            return Rect::new((self.dest.x*dpi).round()/dpi,(self.dest.y*dpi).round()/dpi,
+                (self.dest.w*dpi).round()/dpi,(self.dest.h*dpi).round()/dpi);
+        }
         let (w, h) = self.orientation.size(self.bitmap_px.0, self.bitmap_px.1);
         Rect::new(
             (self.dest.x * dpi).round() / dpi,
@@ -1028,7 +1101,17 @@ impl Viewer {
         };
         ((h - 168.) / 22.) as usize
     }
-    fn paint(&self) -> Result<()> {
+    fn paint(&mut self) -> Result<()> {
+        #[cfg(feature = "psd-preview")]
+        let detail_dest=self.pixel_dest();
+        #[cfg(feature = "psd-preview")]
+        if let Some(psd)=&mut self.psd {
+            psd.poll(&self.gfx);
+            let view=Rect::new(0.,0.,self.size.0 as f32/self.dpi,self.size.1 as f32/self.dpi);
+            let (dest,view)=self.orientation.source_view(detail_dest,view);
+            psd.request(dest,view,self.dpi);
+            if psd.pending() {unsafe {SetTimer(Some(self.hwnd),RENDER,12,None);}}
+        }
         let g = &self.gfx;
         let f = &g.fonts;
         let (w, h) = self.dims();
@@ -1045,6 +1128,8 @@ impl Viewer {
             let draw = || g.rotated(dest.cx(), dest.cy(), self.orientation.turns as f32 * 90., || {
                 g.scaled(dest.cx(), dest.cy(), if self.orientation.mirror { -1. } else { 1. }, 1., || {
                     g.draw_bitmap(image, unrotated, 0., 1.);
+                    #[cfg(feature = "psd-preview")]
+                    if let Some(psd)=&self.psd {psd.draw(g,unrotated);}
                 });
             });
             if radius > 0. {
@@ -1057,6 +1142,12 @@ impl Viewer {
             } else {
                 g.fill_rrect(frame, 0., bg);
                 g.clipped(frame, draw);
+            }
+            #[cfg(feature = "psd-preview")]
+            if let Some(psd)=&self.psd {
+                let status=if psd.failed() {"原图细节读取失败，请重新打开"}
+                    else if psd.pending() {"正在读取原图细节…"} else {""};
+                if !status.is_empty() {g.text(status,Rect::new(16.,12.,380.,24.),&f.small,MUTED,Align::Left);}
             }
             if self.image_focus && self.editable_image() {
                 g.stroke_rrect(Rect::new(1., 1., w - 2., h - 2.), radius, GOLD.fade(0.8), 1.5);
@@ -1177,8 +1268,13 @@ impl Viewer {
                 );
             }
         }
-        if self.visible && self.editable_image() {
-            let text = if self.image_focus { "图片操作 · L/R 旋转 · H/V 翻转 · F 缩放 · Tab 返回列表" }
+        let copying=self.copier.as_ref().is_some_and(image_ops::Copier::pending);
+        if (self.visible || copying) && self.editable_image() {
+            let copied_size=self.copy_dimensions.map(|(w,h)|format!("图片已复制 · {w} × {h}"));
+            let text = if copying && self.pdf.is_some() {"正在生成 AI 图片… · 关闭预览可取消"}
+                else if copying {"正在准备原尺寸图片… · 关闭预览可取消"}
+                else if let Some(text)=copied_size.as_deref(){text}
+                else if self.image_focus { "图片操作 · L/R 旋转 · H/V 翻转 · F 缩放 · Tab 返回列表" }
                 else { "浏览文件 · 字母/拼音首字母定位 · 单击图片或 Tab 操作" };
             let width = (g.text_width(text, &f.small) + 24.).min(w - 24.);
             let pill = Rect::new((w - width) / 2., 12., width, 28.);
@@ -1217,26 +1313,43 @@ impl Viewer {
         self.refresh_image();
     }
     pub(super) fn editable_image(&self) -> bool {
-        self.pdf.is_none() && self.image.is_some() && self.encoded.is_some()
+        let source=self.encoded.is_some();
+        #[cfg(feature = "psd-preview")]
+        let source=source||self.psd.is_some();
+        self.image.is_some() && (self.pdf.as_ref().is_some_and(super::pdf::Pdf::is_ai) || (self.pdf.is_none() && source))
     }
     pub(super) fn image_focused(&self) -> bool { self.image_focus }
+    #[cfg(feature = "psd-preview")]
+    pub(super) fn large_psd_copy(&self)->bool {self.psd.is_some() && self.original.0 as u64*self.original.1 as u64*4+124>capture::LIMIT as u64}
+    pub(super) fn cancel_copy(&mut self){if let Some(copier)=&mut self.copier {copier.cancel();}}
     pub(super) fn set_image_focus(&mut self, focused: bool) {
-        let focused = focused && (self.editable_image() || self.loading);
+        let focused = focused && (self.editable_image() || self.loading || self.pdf.as_ref().is_some_and(super::pdf::Pdf::is_ai));
         if self.image_focus == focused { return; }
         self.image_focus = focused;
         if !focused { if let Some(copier) = &mut self.copier { copier.cancel(); } }
         self.wake();
         let _ = self.paint();
     }
+    pub(super) fn set_ai_copy_dpi(&mut self,dpi:u16) {self.ai_copy_dpi=super::ai::valid_dpi(dpi);}
     pub(super) fn copy_original(&mut self) -> bool {
         self.editable_image() && self.queue_copy(Orientation::default())
     }
     fn queue_copy(&mut self, orientation: Orientation) -> bool {
         let Ok(owner) = (unsafe { GetWindow(self.hwnd, GW_OWNER) }) else { return false; };
-        if self.copier.is_none() { self.copier = image_ops::Copier::new(owner, image_ops::WM_READY, image_ops::prepare); }
+        if self.copier.is_none() { self.copier = image_ops::Copier::new_cancellable(owner, image_ops::WM_READY, image_ops::prepare_cancellable); }
         let Some(copier) = &mut self.copier else { return false; };
         let (sequence, foreground) = image_ops::context();
-        copier.submit(image_ops::CopyRequest { bytes: self.encoded.as_ref().unwrap().clone(), orientation, sequence, foreground });
+        self.copy_dimensions=None;
+        let source=if let Some(ai)=self.pdf.as_ref().and_then(|p|p.ai_source(self.ai_copy_dpi)){image_ops::CopySource::Ai(ai)}
+        else if let Some(bytes)=&self.encoded {image_ops::CopySource::Encoded(bytes.clone())}
+        else {
+            #[cfg(feature = "psd-preview")]
+            {let Some(psd)=&self.psd else {return false;};image_ops::CopySource::Psd(psd.document())}
+            #[cfg(not(feature = "psd-preview"))]
+            {return false;}
+        };
+        copier.submit(image_ops::CopyRequest { source, orientation, sequence, foreground });
+        self.wake();let _=self.paint();
         true
     }
     pub(super) fn image_key(&mut self, key: ImageKey) -> bool {
@@ -1244,6 +1357,7 @@ impl Viewer {
         if key == ImageKey::Copy {
             return self.queue_copy(self.orientation);
         }
+        self.copy_dimensions=None;
         self.pan = None;
         self.drag = None;
         if key == ImageKey::Fit {
@@ -1260,8 +1374,9 @@ impl Viewer {
     pub(super) fn finish_copy(&mut self, owner: HWND) -> Option<bool> {
         let reply = self.copier.as_mut()?.poll()?;
         let (sequence, foreground) = image_ops::context();
-        if !reply.current(sequence, foreground) { return None; }
-        Some(reply.image.and_then(|image| image.put(owner)).is_some())
+        if !reply.current(sequence, foreground) {let _=self.paint();return None;}
+        let dimensions=reply.dimensions;
+        let copied=reply.put(owner).is_some();if copied {self.copy_dimensions=dimensions;}self.wake();let _=self.paint();Some(copied)
     }
     pub fn input(&mut self, packed: isize) -> Option<Action> {
         let packed = packed as u64;
@@ -1601,6 +1716,44 @@ mod tests {
         let raw = read(&ai_raw);
         assert!(!raw.pdf && !raw.plain && raw.lines.iter().any(|l| l.contains("PDF 兼容")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "Windows PDF/WIC hidden preview, image focus, async copy and page cancellation; no clipboard writes"]
+    fn ai_preview_operations_keep_page_and_copy_state_consistent() {
+        unsafe {windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_APARTMENTTHREADED).ok().unwrap();}
+        let path=std::env::temp_dir().join(format!("Nock-AI-Viewer-{}.ai",std::process::id()));
+        std::fs::write(&path,sample_pdf()).unwrap();
+        let owner=unsafe {CreateWindowExW(WS_EX_TOOLWINDOW,w!("Static"),w!(""),WS_POPUP,-32000,-32000,10,10,None,None,None,None).unwrap()};
+        let data=FileData::read(path.to_str().unwrap());
+        let bounds=RECT{left:0,top:0,right:960,bottom:640};
+        let mut v=Viewer::from_file(owner,bounds,data,false,(1,1),None).unwrap();
+        v.set_image_focus(true);
+        let pump=|v:&mut Viewer| {
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
+            while v.pdf.as_ref().is_some_and(|p|p.is_pending()) {
+                assert!(std::time::Instant::now()<deadline);
+                std::thread::sleep(std::time::Duration::from_millis(3));v.poll_render();
+            }
+        };
+        pump(&mut v);assert!(v.image_focused() && v.editable_image());
+        v.set_ai_copy_dpi(300);
+        let size=super::ai::dimensions(v.pdf.as_ref().unwrap().size,300).unwrap();
+        assert!(v.image_key(ImageKey::Right));assert_eq!(v.orientation.turns,1);
+        assert!(v.image_key(ImageKey::Fit));assert!(v.actual_size);
+        assert!(v.image_key(ImageKey::Copy));
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
+        let reply=loop {
+            if let Some(reply)=v.copier.as_mut().unwrap().poll(){break reply;}
+            assert!(std::time::Instant::now()<deadline);std::thread::sleep(std::time::Duration::from_millis(3));
+        };
+        assert!(reply.prepared.is_some());assert_eq!(reply.dimensions,Some((size.1,size.0)));drop(reply);
+        assert!(v.image_key(ImageKey::Copy));assert!(v.turn_page(1));
+        assert_eq!(v.orientation,Orientation::default());assert!(!v.actual_size);
+        assert!(!v.copier.as_ref().unwrap().pending());assert!(v.copier.as_mut().unwrap().poll().is_none());
+        pump(&mut v);assert!(v.image_focused() && v.editable_image());
+        assert_eq!(v.pdf.as_ref().unwrap().page,1);
+        drop(v);unsafe {let _=DestroyWindow(owner);}let _=std::fs::remove_file(path);
     }
 
     fn sample_pdf() -> Vec<u8> {

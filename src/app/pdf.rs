@@ -2,13 +2,13 @@
 //! Pages are rendered to bitmap bytes and then reuse the normal image preview pipeline.
 
 use windows::core::{GUID, HSTRING};
-use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+use windows::Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions};
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 use windows_future::{AsyncStatus, IAsyncAction, IAsyncOperation};
 
 /// WIC PNG encoder (`CLSID_WICPngEncoder`), used for very large pages.
-const PNG_ENCODER: GUID = GUID::from_u128(0x27949969_876a_41d7_9447_568f6a35a4dc);
+pub(super) const PNG_ENCODER: GUID = GUID::from_u128(0x27949969_876a_41d7_9447_568f6a35a4dc);
 /// WIC BMP encoder (`CLSID_WICBmpEncoder`); uncompressed pages skip PNG
 /// compression and decode faster in WIC.
 const BMP_ENCODER: GUID = GUID::from_u128(0x69be8bb4_d66d_47c8_865a_ed1589433782);
@@ -20,15 +20,30 @@ const MAX_PIXELS: f64 = 24_000_000.0;
 const MAX_EDGE: f64 = 8192.0;
 const MAX_WIDTH: f64 = 6000.0;
 
+pub(super) struct Page(pub PdfPage);
+impl Drop for Page {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
+
 struct Pending {
     op: IAsyncAction,
     stream: InMemoryRandomAccessStream,
     width: u32,
     height: u32,
+    _page: Page,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = self.op.Cancel();
+    }
 }
 
 pub(crate) struct Pdf {
     doc: PdfDocument,
+    ai: Option<super::ai::Source>,
     pub pages: u32,
     pub page: u32,
     /// Current page size in 96-DPI logical units.
@@ -42,16 +57,43 @@ impl Pdf {
     pub fn open(path: &str) -> Option<Self> {
         // WinRT file APIs only accept backslash-separated paths.
         let path = path.replace('/', "\\");
-        let file = wait(StorageFile::GetFileFromPathAsync(&HSTRING::from(path)).ok()?)?;
-        let doc = wait(PdfDocument::LoadFromFileAsync(&file).ok()?)?;
+        let ai_file = std::path::Path::new(&path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ai"));
+        // Desktop AI paths can be readable by Win32 yet rejected by StorageFile's
+        // broker. Keep a read-only, file-backed stream; never buffer the AI file.
+        let input = if ai_file {
+            Some(unsafe {
+                windows::Win32::System::WinRT::CreateRandomAccessStreamOnFile::<
+                    _,
+                    windows::Storage::Streams::IRandomAccessStream,
+                >(
+                    &HSTRING::from(path.as_str()),
+                    windows::Storage::FileAccessMode::Read.0 as u32,
+                )
+                .ok()?
+            })
+        } else {
+            None
+        };
+        let doc = if let Some(input) = &input {
+            wait(PdfDocument::LoadFromStreamAsync(input).ok()?)?
+        } else {
+            let file =
+                wait(StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_str())).ok()?)?;
+            wait(PdfDocument::LoadFromFileAsync(&file).ok()?)?
+        };
         let pages = doc.PageCount().ok()?;
         if pages == 0 {
             return None;
         }
-        let page = doc.GetPage(0).ok()?;
-        let size = page.Size().ok()?;
+        let page = Page(doc.GetPage(0).ok()?);
+        let size = page.0.Size().ok()?;
+        drop(page);
+        let ai = input.and_then(|input| super::ai::Source::open(&path, doc.clone(), input));
         Some(Self {
             doc,
+            ai,
             pages,
             page: 0,
             size: (size.Width.max(1.), size.Height.max(1.)),
@@ -59,6 +101,12 @@ impl Pdf {
             pending: None,
             failed: false,
         })
+    }
+    pub(super) fn is_ai(&self) -> bool {
+        self.ai.is_some()
+    }
+    pub(super) fn ai_source(&self, dpi: u16) -> Option<super::ai::Source> {
+        self.ai.as_ref().map(|s| s.at_page(self.page, dpi))
     }
     pub fn rendered(&self) -> (u32, u32) {
         self.rendered
@@ -80,7 +128,10 @@ impl Pdf {
         }
         self.page = next as u32;
         self.pending = None;
-        if let Some(size) = self.doc.GetPage(self.page).ok().and_then(|p| p.Size().ok()) {
+        if let Some(size) = self.doc.GetPage(self.page).ok().and_then(|p| {
+            let page = Page(p);
+            page.0.Size().ok()
+        }) {
             self.size = (size.Width.max(1.), size.Height.max(1.));
         }
         true
@@ -95,7 +146,8 @@ impl Pdf {
             self.failed = true;
             return false;
         };
-        let Ok(size) = page.Size() else {
+        let page = Page(page);
+        let Ok(size) = page.0.Size() else {
             self.failed = true;
             return false;
         };
@@ -111,6 +163,18 @@ impl Pdf {
             self.failed = true;
             return false;
         };
+        if self.ai.is_some()
+            && options
+                .SetBackgroundColor(windows::UI::Color {
+                    A: 0,
+                    R: 0,
+                    G: 0,
+                    B: 0,
+                })
+                .is_err()
+        {
+            return false;
+        }
         let encoder = if u64::from(width) * u64::from(height) <= BMP_MAX_PIXELS {
             BMP_ENCODER
         } else {
@@ -120,10 +184,16 @@ impl Pdf {
             .SetDestinationWidth(width)
             .and_then(|_| options.SetDestinationHeight(height))
             .and_then(|_| options.SetBitmapEncoderId(encoder))
-            .and_then(|_| page.RenderWithOptionsToStreamAsync(&stream, &options));
+            .and_then(|_| page.0.RenderWithOptionsToStreamAsync(&stream, &options));
         match started {
             Ok(op) => {
-                self.pending = Some(Pending { op, stream, width, height });
+                self.pending = Some(Pending {
+                    op,
+                    stream,
+                    width,
+                    height,
+                    _page: page,
+                });
                 true
             }
             Err(_) => {
@@ -183,13 +253,20 @@ pub(crate) fn max_width(size: (f32, f32)) -> u32 {
 
 /// First render width: sharp at the fitted size and for moderate zoom, without a huge first render.
 pub(crate) fn initial_width(fit_px: u32, size: (f32, f32)) -> u32 {
-    fit_px.saturating_mul(2).clamp(1200, 2400).min(max_width(size)).max(1)
+    fit_px
+        .saturating_mul(2)
+        .clamp(1200, 2400)
+        .min(max_width(size))
+        .max(1)
 }
 
 fn wait<T: Clone + windows::core::RuntimeType>(op: IAsyncOperation<T>) -> Option<T> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        if std::time::Instant::now() >= deadline { let _ = op.Cancel(); return None; }
+        if std::time::Instant::now() >= deadline {
+            let _ = op.Cancel();
+            return None;
+        }
         match op.Status().ok()? {
             AsyncStatus::Started => std::thread::sleep(std::time::Duration::from_millis(1)),
             _ => return op.GetResults().ok(),

@@ -3,9 +3,9 @@ use viewer::{Action, Viewer, FileData};
 pub(super) const WM_READY: u32 = WM_APP + 48;
 pub(super) enum Source { File(String), Picture { bytes: Vec<u8>, dimensions: (u32, u32) } }
 pub(super) type Loader = crate::background::Latest<Source, FileData>;
-fn load(source: Source) -> FileData {
+fn load(source: Source, cancellation: crate::background::Cancellation) -> FileData {
     match source {
-        Source::File(path) => FileData::read(&path),
+        Source::File(path) => FileData::read_cancellable(&path,||cancellation.cancelled()),
         Source::Picture { bytes, dimensions } => {
             let mut data = FileData { title: "剪贴板图片".into(), image: Some(bytes), display_dimensions: Some(dimensions), ..Default::default() };
             data.prepare(); data
@@ -167,7 +167,7 @@ impl App {
         }
     }
     fn queue_preview(&mut self, source: Source) {
-        if self.preview_loader.is_none() { self.preview_loader = Loader::new(self.hwnd, WM_READY, load); }
+        if self.preview_loader.is_none() { self.preview_loader = Loader::new_cancellable(self.hwnd, WM_READY, load); }
         if let Some(loader) = &mut self.preview_loader { loader.submit(source); }
     }
     pub(crate) fn on_preview_ready(&mut self) {
@@ -453,6 +453,7 @@ impl App {
     }
     pub(super) fn preview_image_key(&mut self, key: image_ops::Key) {
         if let Some(view) = self.preview.as_mut() {
+            view.set_ai_copy_dpi(self.cfg.ai_copy_dpi);
             let supported = view.editable_image();
             if supported && view.image_focused() && !view.image_key(key) && key == image_ops::Key::Copy {
                 self.pill_alert("图片复制失败，请重试", 2);
@@ -460,9 +461,13 @@ impl App {
         }
     }
     pub(crate) fn on_preview_copy_ready(&mut self) {
-        if self.modal_open || self.is_entering() { return; }
+        if self.modal_open || self.is_entering() {if let Some(view)=&mut self.preview{view.cancel_copy();}return;}
+        #[cfg(feature = "psd-preview")]
+        let large_psd=self.preview.as_ref().is_some_and(|v|v.large_psd_copy());
         let result = self.preview.as_mut().and_then(|v| v.finish_copy(self.hwnd));
         if let Some(success) = result {
+            #[cfg(feature = "psd-preview")]
+            if success && large_psd {self.mark_internal_picture_copy();}
             self.pill_alert(if success { "图片已复制" } else { "图片复制失败，请重试" }, 2);
         }
     }

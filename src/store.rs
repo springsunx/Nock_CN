@@ -142,6 +142,8 @@ pub struct Config {
     pub hold_preview: bool,
     #[cfg(windows)]
     pub preview_fullscreen: bool,
+    #[cfg(windows)]
+    pub ai_copy_dpi: u16,
     /// Show a preview pane to the right of the global search card.
     #[cfg(windows)]
     pub search_preview: bool,
@@ -300,6 +302,8 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         preview_fullscreen: true,
         #[cfg(windows)]
+        ai_copy_dpi: 150,
+        #[cfg(windows)]
         search_preview: false,
         #[cfg(windows)]
         search_fullscreen: false,
@@ -378,6 +382,8 @@ pub fn load_config() -> Config {
                 "start_menu" => cfg.start_menu = on,
                 "fs_hide" => cfg.fs_hide = on,
                 "auto_hide" => cfg.auto_hide = on,
+                #[cfg(windows)]
+                "ai_copy_dpi" => cfg.ai_copy_dpi = ai_copy_dpi(v.trim().parse().unwrap_or(150)),
                 #[cfg(windows)]
                 "panel_preview" => cfg.panel_preview = on,
                 #[cfg(windows)]
@@ -567,6 +573,8 @@ pub fn save_config(c: &Config) {
     let text = text + &format!("countdown_sound={}\ncountdown_hold_secs={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),countdown_hold_secs(c.countdown_hold_secs),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
     #[cfg(windows)]
     let text=text+&format!("notice_volume={}\nnotice_brightness={}\nnotice_microphone={}\nnotice_caps_lock={}\nnotice_duration_ms={}\n",b(c.notices.volume),b(c.notices.brightness),b(c.notices.microphone),b(c.notices.caps_lock),c.notices.duration_ms);
+    #[cfg(windows)]
+    let text=text+&format!("# AI 复制图片 DPI（72 至 600，默认 150）\nai_copy_dpi={}\n",ai_copy_dpi(c.ai_copy_dpi));
     files::save(&data_dir().join("config.ini"), text);
 }
 
@@ -897,3 +905,6 @@ mod control_order_tests {
         assert_eq!(CONTROL_CARDS.iter().filter(|card| card.definition().is_some()).count(), 12);
     }
 }
+
+#[cfg(windows)]
+pub fn ai_copy_dpi(value:u16)->u16 {if (72..=600).contains(&value){value}else{150}}

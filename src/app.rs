@@ -34,7 +34,13 @@ pub(crate) mod viewer;
 mod shell_preview;
 mod preview_input;
 mod image_ops;
+mod bitmap_export;
+mod ai;
 mod preview_nav;
+#[cfg(feature = "psd-preview")]
+pub(crate) mod psd;
+#[cfg(feature = "preview-probe")]
+pub(crate) mod preview_probe;
 pub(crate) const WM_VIEW_INPUT: u32 = viewer::WM_VIEW_INPUT;
 pub(crate) const WM_SHELL_KEY: u32 = shell_preview::KEY;
 pub(crate) const WM_SHELL_READY: u32 = shell_preview::READY;

@@ -1608,7 +1608,7 @@ impl App {
         if let Some(l) = self.launcher.as_mut() {
             l.preview = Some(preview);
             if l.preview_worker.is_none() {
-                l.preview_worker = crate::background::Latest::new(hwnd, WM_PREVIEW_DATA, |path: String| crate::app::viewer::FileData::read(&path));
+                l.preview_worker = crate::background::Latest::new_cancellable(hwnd, WM_PREVIEW_DATA, |path: String,cancellation| crate::app::viewer::FileData::read_cancellable(&path,||cancellation.cancelled()));
             }
             if let Some(worker) = &mut l.preview_worker { worker.submit(path); }
             unsafe {
@@ -3433,6 +3433,10 @@ impl App {
             let _ = g.present(hwnd, x, y + slide, pw, ph);
             caret
         };
+        #[cfg(feature = "psd-preview")]
+        if l.preview.as_ref().is_some_and(|p|p.psd_pending()) {
+            unsafe {SetTimer(Some(hwnd),T_PDF,15,None);}
+        }
         self.ime.sync(hwnd, caret, scale);
     }
 

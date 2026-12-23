@@ -380,7 +380,7 @@ impl Session {
                             break;
                         };
                         if last.as_ref() != Some(&current) {
-                            let data = FileData::read(&current.0);
+                            let data = FileData::read_cancellable(&current.0,||stop.load(Ordering::Acquire));
                             if stop.load(Ordering::Acquire) || focused_view() != Some(HWND(id as _)) { break; }
                             // Loading a large/offline file can outlast a selection change.
                             if selection(&folder, 0).as_ref() != Some(&current) { continue; }

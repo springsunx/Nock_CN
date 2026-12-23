@@ -160,7 +160,7 @@ impl Switch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene, NoticeDuration, CountdownHold }
+enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene, NoticeDuration, CountdownHold, AiDpi }
 
 const MEDIA_PAUSE: &[(u16, &str)] = &[
     (0, "关闭"), (5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒"),
@@ -183,6 +183,7 @@ const SCENES: &[(u16, &str)] = &[
 impl Choice {
     fn entries(self) -> &'static [(u16, &'static str)] {
         match self {
+            Self::AiDpi => &[(72,"72 DPI"),(96,"96 DPI"),(150,"150 DPI（默认）"),(200,"200 DPI"),(300,"300 DPI"),(600,"600 DPI")],
             Self::CountdownHold => &[(5,"5 秒"),(10,"10 秒"),(15,"15 秒（默认）"),(30,"30 秒"),(60,"60 秒")],
             Self::NoticeDuration => &[(1000,"1 秒"),(1800,"1.8 秒（默认）"),(2500,"2.5 秒"),(4000,"4 秒")],
             Self::Monitor => &[],
@@ -198,6 +199,7 @@ impl Choice {
 
     fn value(self, cfg: &store::Config, options: &Options) -> u16 {
         match self {
+            Self::AiDpi => cfg.ai_copy_dpi,
             Self::CountdownHold => cfg.countdown_hold_secs,
             Self::NoticeDuration => cfg.notices.duration_ms,
             Self::Monitor => if cfg.monitor > 1 && cfg.monitor <= options.monitors { cfg.monitor as u16 } else { 0 },
@@ -212,6 +214,7 @@ impl Choice {
     }
 
     fn label(self, value: u16) -> String {
+        if self == Self::AiDpi {return format!("{value} DPI");}
         if self == Self::Monitor {
             if value == 0 { "主显示器".into() } else { format!("显示器 {value}") }
         } else {
@@ -222,6 +225,7 @@ impl Choice {
 
     fn apply(self, app: &mut App, value: u16) {
         match self {
+            Self::AiDpi => {app.cfg.ai_copy_dpi=store::ai_copy_dpi(value);store::save_config(&app.cfg);}
             Self::CountdownHold => {app.cfg.countdown_hold_secs=store::countdown_hold_secs(value);store::save_config(&app.cfg);}
             Self::NoticeDuration => {app.cfg.notices.duration_ms=value.clamp(800,5000);store::save_config(&app.cfg);}
             Self::Monitor => app.set_monitor(value as u8),
@@ -306,6 +310,9 @@ impl Category {
                     detail("桌面与资源管理器", "仅在文件列表中生效。使用其他预览工具时可关闭", Switch::ShellPreview),
                     detail("长按空格松开后关闭", "短按保留预览，长按 0.75 秒后松开即关闭", Switch::HoldPreview),
                     detail("默认全屏预览", "适用于所有文件类型，按 F11 切换全屏", Switch::PreviewFullscreen),
+                ] },
+                Group { title: "AI 图片操作", rows: &[
+                    Row {label:"复制图片 DPI", detail:"最长边 6000 像素，最多 1200 万像素", action:Action::Pick(Choice::AiDpi)},
                 ] },
             ] },
             Self::Focus => const { &[
@@ -1089,6 +1096,33 @@ mod tests {
     use super::*;
     use crate::app::{Act, EXP_H, EXP_W};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    #[ignore = "Windows drawing surface and isolated NOCK_TEST_APPDATA"]
+    fn ai_copy_dpi_option_is_visible_and_persists_validated_values() {
+        let profile=std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(),Some(&profile));
+        unsafe {CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();}
+        let mut app=App::new(HWND::default(),1.).unwrap();
+        app.options=Some(Options::new(sys::pick_monitor(0)).unwrap());
+        let options=app.options.as_mut().unwrap();
+        options.category=Category::Preview;
+        options.paint(&app.cfg,app.accent).unwrap();
+        assert!(options.hits.iter().any(|hit|hit.action==Action::Pick(Choice::AiDpi)));
+        assert_eq!(app.cfg.ai_copy_dpi,150);
+        for &(dpi,_) in Choice::AiDpi.entries() {
+            Choice::AiDpi.apply(&mut app,dpi);
+            assert_eq!(store::load_config().ai_copy_dpi,dpi);
+            assert!(Choice::AiDpi.label(dpi).contains(&dpi.to_string()));
+        }
+        let path=store::data_dir().join("config.ini");
+        for (raw,expected) in [("",150),("0",150),("-1",150),("601",150),("bad",150),(" 240 ",240)] {
+            std::fs::write(&path,format!("ai_copy_dpi={raw}\n")).unwrap();
+            assert_eq!(store::load_config().ai_copy_dpi,expected);
+        }
+        std::fs::write(&path,"panel_preview=1\n").unwrap();
+        assert_eq!(store::load_config().ai_copy_dpi,150);
+    }
 
     #[test]
     #[ignore = "requires a Windows drawing surface and an isolated NOCK_TEST_APPDATA"]

@@ -43,6 +43,8 @@ fn hi(lp: LPARAM) -> i32 {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "preview-probe")]
+    if let Some(result) = app::preview_probe::entry() { return result; }
     if let Some(result) = alarm_visual::cursor_guard_entry() {
         return result;
     }
