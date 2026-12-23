@@ -238,6 +238,10 @@ impl App {
         self.clear_shelf_selection();
         self.shelf_changed();
     }
+    pub(crate) fn app_menu_available(&self, hwnd: HWND) -> bool {
+        hwnd == self.hwnd && !self.modal_open
+    }
+
     pub(crate) fn context_menu(&mut self, x: i32, y: i32) -> bool {
         if self.launcher_open() {
             self.close_launcher();

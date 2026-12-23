@@ -321,6 +321,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if msg == WM_CONTEXTMENU && show_editor_context_menu(hwnd, lp) {
         return LRESULT(0);
     }
+    // Item menus consume WM_RBUTTONUP first; editor menus take precedence above.
+    // Reuse the tray commands only for the main window's remaining context menu.
+    if msg == WM_CONTEXTMENU
+        && app().is_some_and(|a| a.app_menu_available(hwnd))
+    {
+        open_app_menu(hwnd);
+        return LRESULT(0);
+    }
     let Some(a) = app() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
@@ -518,6 +526,10 @@ fn on_tray(hwnd: HWND, lp: LPARAM) {
         }
         return;
     }
+    open_app_menu(hwnd);
+}
+
+fn open_app_menu(hwnd: HWND) {
     if tray_menu_open() {
         return;
     }
