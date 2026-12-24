@@ -159,9 +159,6 @@ impl App {
             if let Some(p) = self.pop.as_ref().filter(|p| p.panel_tip) {
                 let _ = SetWindowPos(p.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
             }
-            if let Some(h) = self.launcher.as_ref().and_then(|l| l.fullscreen_hwnd()) {
-                let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-            }
         }
     }
 

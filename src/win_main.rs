@@ -164,7 +164,7 @@ fn main() -> Result<()> {
             None,
         )?;
         let launcher_hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class,
             w!(""),
             WS_POPUP,

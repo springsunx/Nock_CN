@@ -1494,9 +1494,9 @@ impl App {
             T_EDGE => {
                 self.kill_timer(T_EDGE);
                 if self.fs_peekable && !self.peek && self.cursor_in_edge_zone() {
-                    if self.launcher_open() {
-                        self.close_launcher();
-                    }
+                    // The search card is an ordinary window now: peeking the
+                    // notch at the top edge must not close it (the notch and
+                    // bar overlay the card instead).
                     self.peek = true;
                     if crate::tray_menu_open() {
                         // The native menu holds mouse input. Release it before
@@ -4518,8 +4518,10 @@ impl App {
 
     /// The pointer touched the top edge while a full-screen app is running.
     pub fn on_edge(&mut self) {
-        // dragging a window up to the top edge must not peek the notch back
-        if self.smart_hit && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+        // dragging a window up to the top edge must not peek the notch back;
+        // our own file drag from the search card is meant to reach the notch
+        let own_drag = self.launcher.as_ref().is_some_and(|l| l.dragging());
+        if self.smart_hit && !own_drag && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
             return;
         }
         if self.fs_peekable && !self.peek {
@@ -4561,6 +4563,12 @@ impl App {
     }
 
     pub fn on_foreground(&mut self) {
+        // A row's popup menu belongs to the search card: foreground events it
+        // causes must not re-check full-screen hiding or auto-hide visibility
+        // (which would flash the top bar while the menu is open).
+        if self.launcher.as_ref().is_some_and(|l| l.menu_open()) {
+            return;
+        }
         self.preview_focus_changed();
         if self.modal_open || text_input::menu_open() || crate::tray_menu_open() { return; }
         // Safety net for a missed WM_KILLFOCUS (e.g. focus handed to a popup
@@ -4578,17 +4586,19 @@ impl App {
 
     fn update_foreground_visibility(&mut self, fgw: HWND) {
         let own_restore = self.take_launcher_restore(fgw);
-        let ours = fgw == self.hwnd || self.pop.as_ref().map(|p| p.hwnd) == Some(fgw) || self.launcher.as_ref().map(|l| l.hwnd) == Some(fgw);
+        let notch_ours = fgw == self.hwnd || self.pop.as_ref().map(|p| p.hwnd) == Some(fgw);
+        let launcher_ours = self.launcher.as_ref().map(|l| l.hwnd) == Some(fgw);
+        let ours = notch_ours || launcher_ours;
         self.smart_hit = self.overlaps_notch(fgw);
         let editing = self.entering.is_some() || self.pw.is_some();
         // Keep an auto-hide reveal above the existing work area even when the
         // shelf or a text field temporarily takes focus to handle keyboard input.
         let auto_hide_reveal = self.cfg.auto_hide && self.peek;
-        let kind = if self.tucked || ((ours || editing) && !auto_hide_reveal) {
+        let kind = if self.tucked || ((notch_ours || editing) && !auto_hide_reveal) {
             0
         } else if self.cfg.auto_hide || self.smart_hit {
             1 // hidden, but the top edge peeks it back (same as a full-screen app)
-        } else if !self.cfg.fs_hide {
+        } else if launcher_ours || !self.cfg.fs_hide {
             0
         } else {
             sys::fullscreen_kind(&[self.hwnd, self.bar.as_ref().map(|b| b.hwnd).unwrap_or_default(), self.pop.as_ref().map(|p| p.hwnd).unwrap_or_default()], &self.mon)

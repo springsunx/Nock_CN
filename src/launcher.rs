@@ -1070,6 +1070,9 @@ pub struct Launcher {
     /// (physical pixels).
     work: RECT,
     monitor: RECT,
+    /// Full-screen card rectangle (physical pixels): a maximized normal-window
+    /// area; the notch and top bar either sit above it or overlay it.
+    full_rect: RECT,
     /// Full-screen card state, and whether the preview pane is reserved.
     fullscreen: bool,
     preview_pane: bool,
@@ -1079,10 +1082,14 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    /// Window handle when the card is open full screen and must stay above the
-    /// notch and top bar.
-    pub fn fullscreen_hwnd(&self) -> Option<HWND> {
-        (self.open && self.fullscreen).then_some(self.hwnd)
+    /// Whether a result row's popup menu is currently open.
+    pub fn menu_open(&self) -> bool {
+        self.menu_open
+    }
+
+    /// Whether a result is being dragged out of the card.
+    pub fn dragging(&self) -> bool {
+        self.dragging
     }
 
     /// Reload pinned apps from disk, dropping cached app icons so edits made on
@@ -1157,6 +1164,7 @@ impl Launcher {
             preview: None,
             work: RECT::default(),
             monitor: RECT::default(),
+            full_rect: RECT::default(),
             fullscreen: false,
             preview_pane: false,
             fixed_height: false,
@@ -1194,11 +1202,21 @@ impl Launcher {
     }
 
     fn screen_w(&self) -> f32 {
-        ((self.monitor.right - self.monitor.left).max(1) as f32 / self.scale).max(1.0)
+        let r = if self.fullscreen && self.full_rect.right > self.full_rect.left {
+            self.full_rect.right - self.full_rect.left
+        } else {
+            self.monitor.right - self.monitor.left
+        };
+        (r.max(1) as f32 / self.scale).max(1.0)
     }
 
     fn screen_h(&self) -> f32 {
-        ((self.monitor.bottom - self.monitor.top).max(1) as f32 / self.scale).max(1.0)
+        let r = if self.fullscreen && self.full_rect.bottom > self.full_rect.top {
+            self.full_rect.bottom - self.full_rect.top
+        } else {
+            self.monitor.bottom - self.monitor.top
+        };
+        (r.max(1) as f32 / self.scale).max(1.0)
     }
 
     /// Left column width in logical pixels: fixed W normally; in full screen it
@@ -1423,9 +1441,11 @@ impl App {
         };
         let fullscreen = self.cfg.search_fullscreen;
         let preview_pane = self.cfg.search_preview;
+        let full_rect = self.launcher_full_rect(work, full, scale);
         let prev = unsafe { GetForegroundWindow() };
         let Some(l) = self.launcher.as_mut() else { return };
         l.monitor = full;
+        l.full_rect = full_rect;
         l.fullscreen = fullscreen;
         l.preview_pane = preview_pane;
         if !l.ensure_gfx(scale) {
@@ -1488,9 +1508,9 @@ impl App {
         l.last = None;
         if fullscreen {
             l.slide = 0.0;
-            l.width_px = (full.right - full.left).max(1);
-            l.x = full.left;
-            l.y = full.top;
+            l.width_px = (full_rect.right - full_rect.left).max(1);
+            l.x = full_rect.left;
+            l.y = full_rect.top;
         } else {
             l.slide = SLIDE * scale;
             l.width_px = (W * scale).round() as i32;
@@ -1506,17 +1526,6 @@ impl App {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetForegroundWindow(hwnd);
-            if fullscreen {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
             SetTimer(Some(hwnd), T_ANIM, 15, None);
         }
         self.render_launcher();
@@ -1622,6 +1631,32 @@ impl App {
         self.render_launcher();
     }
 
+    /// Full-screen card bounds, like a maximized ordinary window: the work
+    /// area (respecting the taskbar). The top bar's strip is reserved when it
+    /// is always shown; with auto-hide or no top bar the card starts at the
+    /// monitor top and the topmost notch/bar overlay it.
+    fn launcher_full_rect(&self, work: RECT, mon: RECT, scale: f32) -> RECT {
+        let valid = work.right > work.left && work.bottom > work.top;
+        let (l, _, r, b) = if valid {
+            (work.left, work.top, work.right, work.bottom)
+        } else {
+            (mon.left, mon.top, mon.right, mon.bottom)
+        };
+        // Like a maximized normal window: the top bar reserves its strip when
+        // it is always shown; with auto-hide the bar and notch are hidden until
+        // the pointer reaches the top edge, so the card may use the full area
+        // and they overlay it when they pop out.
+        let top = if self.cfg.auto_hide {
+            mon.top
+        } else if self.cfg.top_bar {
+            mon.top + (crate::bar::BAR_H * scale).round() as i32
+        } else {
+            work.top.max(mon.top)
+        };
+        let top = top.min(b - 1);
+        RECT { left: l, top, right: r, bottom: b }
+    }
+
     fn toggle_launcher_preview(&mut self) {
         self.cfg.search_preview = !self.cfg.search_preview;
         store::save_config(&self.cfg);
@@ -1645,11 +1680,14 @@ impl App {
         store::save_config(&self.cfg);
         let fullscreen = self.cfg.search_fullscreen;
         let scale = self.scale;
-        let Some(l) = self.launcher.as_mut() else { return };
-        if !l.open {
+        let Some((work, mon, open)) = self.launcher.as_ref().map(|l| (l.work, l.monitor, l.open)) else { return };
+        if !open {
             return;
         }
+        let full_rect = self.launcher_full_rect(work, mon, scale);
+        let Some(l) = self.launcher.as_mut() else { return };
         l.fullscreen = fullscreen;
+        l.full_rect = full_rect;
         l.preview = None;
         l.tip = None;
         unsafe {
@@ -1658,10 +1696,9 @@ impl App {
             let _ = KillTimer(Some(l.hwnd), T_TIP);
         }
         if fullscreen {
-            let mon = l.monitor;
-            l.width_px = (mon.right - mon.left).max(1);
-            l.x = mon.left;
-            l.y = mon.top;
+            l.width_px = (full_rect.right - full_rect.left).max(1);
+            l.x = full_rect.left;
+            l.y = full_rect.top;
             l.slide = 0.0;
         } else {
             let work = l.work;
@@ -1679,18 +1716,6 @@ impl App {
         l.target_h = target;
         l.height = target;
         l.last = None;
-        let hwnd = l.hwnd;
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
         self.sync_launcher_preview(true);
         self.start_launcher_anim();
         self.render_launcher();
@@ -2618,17 +2643,17 @@ impl App {
             }
             // Dragging over the notch counts as a normal file drop, so a search
             // result can be dropped onto the notch/panel to add it to the Shelf
-            // (or the Apps page for .exe files).
-            let dropped = crate::shelf::drag_out_effect(hwnd, &[path]);
+            // (or the Apps page for .exe files). The full-screen card leaves
+            // the notch strip uncovered, so the card stays visible meanwhile.
+            let _ = crate::shelf::drag_out_effect(hwnd, &[path]);
             if let Some(l) = self.launcher.as_mut() {
                 l.dragging = false;
             }
+            // Like any other app window, the search card stays open after a
+            // file is dragged out; only the drop target (Shelf / Apps / other
+            // apps) reacts to it.
             if self.launcher.as_ref().is_some_and(|l| l.open) {
-                if dropped.is_some() {
-                    self.close_launcher();
-                } else {
-                    self.render_launcher();
-                }
+                self.render_launcher();
             }
             return;
         }
@@ -3157,7 +3182,7 @@ impl App {
         let total_w = pane_rect.map_or(col_w, |r| r.x + r.w);
         let total_px = (total_w * scale).round() as i32;
         let target_x = if fullscreen {
-            l.monitor.left
+            l.full_rect.left
         } else if l.work.right > l.work.left {
             l.work.left + (l.work.right - l.work.left - total_px) / 2
         } else {
