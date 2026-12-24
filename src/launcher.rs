@@ -13,7 +13,7 @@ use std::time::Instant;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 #[cfg(test)]
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -74,6 +74,8 @@ const HEADER_BTN: f32 = 32.0;
 const HEADER_GAP: f32 = 6.0;
 const HEADER_RIGHT: f32 = 16.0;
 const TIP_H: f32 = 24.0;
+/// Blank strip at the top of the card used to drag the whole search unit.
+const DRAG_STRIP: f32 = 12.0;
 
 const SEARCH_HINT: &str = "搜索文件、应用或命令  ·  输入 > 运行";
 const RUN_HINT: &str = "键入程序、文件夹、文档或网站";
@@ -999,6 +1001,14 @@ fn launch_request(owner: HWND, request: &LaunchRequest) -> bool {
 
 type RunWorker = crate::background::Latest<(String, Vec<store::AppEntry>), (Vec<String>, Vec<(String, run::Src)>)>;
 
+struct CardDrag {
+    /// Logical offset from the card's top-left to the pointer at press time.
+    grab: (f32, f32),
+    /// Cursor position at press time (screen physical pixels).
+    start: (i32, i32),
+    moved: bool,
+}
+
 pub struct Launcher {
     pub hwnd: HWND,
     gfx: Option<Gfx>,
@@ -1066,10 +1076,17 @@ pub struct Launcher {
     menu_open: bool,
     /// Preview pane shown to the right of the card while enabled.
     preview: Option<Preview>,
-    /// Work area and full monitor rectangle of the monitor the card opened on
+    /// Work area and full monitor rectangle of the monitor the card is on
     /// (physical pixels).
     work: RECT,
     monitor: RECT,
+    /// Stable device id of `monitor`; empty in tests that fake geometry.
+    monitor_id: String,
+    /// Windowed position after the user dragged the card; `None` re-centres
+    /// on the cursor display each time the card opens.
+    free: Option<(i32, i32)>,
+    /// In-progress drag of the whole card (card + preview pane).
+    card_drag: Option<CardDrag>,
     /// Full-screen card rectangle (physical pixels): a maximized normal-window
     /// area; the notch and top bar either sit above it or overlay it.
     full_rect: RECT,
@@ -1164,6 +1181,9 @@ impl Launcher {
             preview: None,
             work: RECT::default(),
             monitor: RECT::default(),
+            monitor_id: String::new(),
+            free: None,
+            card_drag: None,
             full_rect: RECT::default(),
             fullscreen: false,
             preview_pane: false,
@@ -1306,26 +1326,6 @@ impl Launcher {
         })
     }
 
-    /// Drop the drawing surface and icon cache (display/DPI changed).
-    pub fn reset(&mut self) {
-        self.open = false;
-        self.alpha = 0.0;
-        self.alpha_to = 0.0;
-        self.restored_fg = None;
-        self.gfx = None;
-        self.icons.clear();
-        self.icon_pending.clear();
-        self.preview = None;
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_DEBOUNCE);
-            let _ = KillTimer(Some(self.hwnd), T_ANIM);
-            let _ = KillTimer(Some(self.hwnd), T_NOTICE);
-            let _ = KillTimer(Some(self.hwnd), T_PREVIEW);
-            let _ = KillTimer(Some(self.hwnd), T_PDF);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
-        launcher_activatable(self.hwnd, false);
-    }
 }
 
 fn row_at(l: &Launcher, y: f32) -> Option<usize> {
@@ -1426,25 +1426,24 @@ impl App {
     }
 
     fn show_launcher(&mut self, run: bool) {
-        let scale = self.scale;
-        let mon = self.mon;
+        // The search unit opens on the display under the pointer at trigger
+        // time; it is independent from the notch display.
+        let target = self.launcher_target_monitor();
+        let scale = target.scale;
+        let full = target.rect;
+        let work = target.work_or_rect();
         let fixed_height = self.cfg.search_preview;
-        let center = POINT { x: (mon.left + mon.right) / 2, y: (mon.top + mon.bottom) / 2 };
-        let (work, full) = unsafe {
-            let hm = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(hm, &mut mi).as_bool() && mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top {
-                (mi.rcWork, mi.rcMonitor)
-            } else {
-                (mon, mon)
-            }
-        };
         let fullscreen = self.cfg.search_fullscreen;
         let preview_pane = self.cfg.search_preview;
-        let full_rect = self.launcher_full_rect(work, full, scale);
+        let on_notch = full == self.mon;
+        let full_rect = self.launcher_full_rect(work, full, scale, on_notch);
         let prev = unsafe { GetForegroundWindow() };
         let Some(l) = self.launcher.as_mut() else { return };
         l.monitor = full;
+        l.monitor_id = target.id;
+        l.work = work;
+        l.free = None;
+        l.card_drag = None;
         l.full_rect = full_rect;
         l.fullscreen = fullscreen;
         l.preview_pane = preview_pane;
@@ -1532,6 +1531,73 @@ impl App {
         if !run && self.launcher.as_ref().is_some_and(|l| !l.input.units.is_empty()) {
             self.refresh_launcher();
         }
+    }
+
+    /// Re-resolve the search unit's display after a display change or DPI
+    /// change. Moving the notch does not close or move a search unit that is
+    /// already open on another display.
+    pub(crate) fn reflow_launcher(&mut self) {
+        let Some((open, id, rect)) = self.launcher.as_ref().map(|l| (l.open, l.monitor_id.clone(), l.monitor)) else { return };
+        if !open {
+            return;
+        }
+        let target = sys::monitor_list().into_iter().find(|m| !id.is_empty() && m.id == id)
+            .or_else(|| sys::monitor_of_rect(&rect))
+            .or_else(sys::primary_monitor);
+        let Some(t) = target else { return };
+        let scale = t.scale;
+        let work = t.work_or_rect();
+        let on_notch = t.rect == self.mon;
+        let full_rect = Self::full_rect(self.cfg.auto_hide, self.cfg.top_bar, work, t.rect, scale, on_notch);
+        let (changed, ok) = {
+            let Some(l) = self.launcher.as_mut() else { return };
+            let changed = l.monitor != t.rect || l.monitor_id != t.id || (l.scale - scale).abs() > 0.01;
+            let rect_changed = l.full_rect != full_rect;
+            if !changed && !rect_changed {
+                return;
+            }
+            l.monitor = t.rect;
+            l.monitor_id = t.id;
+            l.work = work;
+            l.full_rect = full_rect;
+            let mut ok = true;
+            if changed {
+                l.free = None;
+                l.preview = None;
+                if l.ensure_gfx(scale) {
+                    l.width_px = (W * scale).round() as i32;
+                    l.target_h = l.target_height();
+                    l.height = l.target_h;
+                } else {
+                    ok = false;
+                }
+            }
+            if ok {
+                if l.fullscreen {
+                    l.width_px = (full_rect.right - full_rect.left).max(1);
+                    l.target_h = l.target_height();
+                    l.height = l.target_h;
+                    l.x = full_rect.left;
+                    l.y = full_rect.top;
+                    l.x_f = l.x as f32;
+                    l.x_to = l.x;
+                } else if changed || l.free.is_none() {
+                    l.x = work.left + (work.right - work.left - l.width_px) / 2;
+                    l.y = work.top + (work.bottom - work.top) / 5;
+                    l.x_f = l.x as f32;
+                    l.x_to = l.x;
+                }
+            }
+            (changed, ok)
+        };
+        if !ok {
+            self.close_launcher();
+            return;
+        }
+        if changed {
+            self.sync_launcher_preview(true);
+        }
+        self.render_launcher();
     }
 
     /// File path currently eligible for the search preview pane.
@@ -1635,26 +1701,55 @@ impl App {
     /// area (respecting the taskbar). The top bar's strip is reserved when it
     /// is always shown; with auto-hide or no top bar the card starts at the
     /// monitor top and the topmost notch/bar overlay it.
-    fn launcher_full_rect(&self, work: RECT, mon: RECT, scale: f32) -> RECT {
+    fn launcher_full_rect(&self, work: RECT, mon: RECT, scale: f32, on_notch: bool) -> RECT {
+        Self::full_rect(self.cfg.auto_hide, self.cfg.top_bar, work, mon, scale, on_notch)
+    }
+
+    fn full_rect(auto_hide: bool, top_bar: bool, work: RECT, mon: RECT, scale: f32, on_notch: bool) -> RECT {
         let valid = work.right > work.left && work.bottom > work.top;
-        let (l, _, r, b) = if valid {
+        let (l, wt, r, b) = if valid {
             (work.left, work.top, work.right, work.bottom)
         } else {
             (mon.left, mon.top, mon.right, mon.bottom)
         };
+        if !on_notch {
+            // On another display there is no notch or top bar to reserve:
+            // behave like an ordinary maximised window over the work area.
+            let top = wt.max(mon.top).min(b - 1);
+            return RECT { left: l, top, right: r, bottom: b };
+        }
         // Like a maximized normal window: the top bar reserves its strip when
         // it is always shown; with auto-hide the bar and notch are hidden until
         // the pointer reaches the top edge, so the card may use the full area
         // and they overlay it when they pop out.
-        let top = if self.cfg.auto_hide {
+        let top = if auto_hide {
             mon.top
-        } else if self.cfg.top_bar {
+        } else if top_bar {
             mon.top + (crate::bar::BAR_H * scale).round() as i32
         } else {
-            work.top.max(mon.top)
+            wt.max(mon.top)
         };
         let top = top.min(b - 1);
         RECT { left: l, top, right: r, bottom: b }
+    }
+
+    /// Display under the pointer right now, falling back to the notch display.
+    fn launcher_target_monitor(&self) -> sys::Monitor {
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_ok() {
+            if let Some(m) = sys::monitor_at_point(p.x, p.y) {
+                return m;
+            }
+        }
+        sys::monitor_of_rect(&self.mon)
+            .or_else(sys::primary_monitor)
+            .unwrap_or_else(|| sys::Monitor {
+                id: self.cfg.monitor_id.clone(),
+                rect: self.mon,
+                work: self.mon,
+                scale: self.scale,
+                primary: true,
+            })
     }
 
     fn toggle_launcher_preview(&mut self) {
@@ -1679,12 +1774,11 @@ impl App {
         self.cfg.search_fullscreen = !self.cfg.search_fullscreen;
         store::save_config(&self.cfg);
         let fullscreen = self.cfg.search_fullscreen;
-        let scale = self.scale;
-        let Some((work, mon, open)) = self.launcher.as_ref().map(|l| (l.work, l.monitor, l.open)) else { return };
+        let Some((work, mon, scale, open, free)) = self.launcher.as_ref().map(|l| (l.work, l.monitor, l.scale, l.open, l.free)) else { return };
         if !open {
             return;
         }
-        let full_rect = self.launcher_full_rect(work, mon, scale);
+        let full_rect = self.launcher_full_rect(work, mon, scale, mon == self.mon);
         let Some(l) = self.launcher.as_mut() else { return };
         l.fullscreen = fullscreen;
         l.full_rect = full_rect;
@@ -1703,8 +1797,13 @@ impl App {
         } else {
             let work = l.work;
             l.width_px = (W * scale).round() as i32;
-            l.x = work.left + (work.right - work.left - l.width_px) / 2;
-            l.y = work.top + (work.bottom - work.top) / 5;
+            if let Some((fx, fy)) = free {
+                l.x = fx;
+                l.y = fy;
+            } else {
+                l.x = work.left + (work.right - work.left - l.width_px) / 2;
+                l.y = work.top + (work.bottom - work.top) / 5;
+            }
             l.slide = 0.0;
         }
         l.x_f = l.x as f32;
@@ -1782,6 +1881,7 @@ impl App {
         l.hover_btn = None;
         l.tip = None;
         l.result_scroll_grab = None;
+        l.card_drag = None;
         l.last = None;
         l.preview = None;
         launcher_activatable(hwnd, false);
@@ -2571,9 +2671,25 @@ impl App {
         if !l.open {
             return;
         }
+        if l.card_drag.is_some() {
+            self.launcher_card_drag_move(hwnd);
+            return;
+        }
         let scale = l.scale;
         let col_w = l.col_w();
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
+        unsafe {
+            let cursor = if Self::launcher_input_hover(l, x, y) {
+                IDC_IBEAM
+            } else if Self::launcher_drag_hover(l, x, y) {
+                IDC_SIZEALL
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(c) = LoadCursorW(None, cursor) {
+                SetCursor(Some(c));
+            }
+        }
         if self
             .launcher
             .as_ref()
@@ -2698,6 +2814,153 @@ impl App {
         }
     }
 
+    /// The blank strip above the header (and the preview pane's top strip):
+    /// pressing here starts a drag immediately without focusing the input.
+    fn launcher_drag_strip(l: &Launcher, x: f32, y: f32) -> bool {
+        if l.fullscreen || x < 0.0 || !(0.0..DRAG_STRIP).contains(&y) {
+            return false;
+        }
+        let pane_w = if l.preview.is_some() { l.pane_metrics().map_or(0.0, |(w, _)| w) } else { 0.0 };
+        x <= l.col_w() + pane_w
+    }
+
+    /// Whether a logical client point in the card column (left of the preview
+    /// pane) can be grabbed to move the whole search unit. The keyword input,
+    /// header buttons and an existing result/history list stay interactive.
+    fn launcher_drag_zone(l: &Launcher, x: f32, y: f32) -> bool {
+        if l.fullscreen || x < 0.0 || x > l.col_w() || y < 0.0 {
+            return false;
+        }
+        if y < DRAG_STRIP {
+            return true;
+        }
+        if y < INPUT_H {
+            return button_at(x, y, l.run, l.col_w()).is_none()
+                && !input_area(l.run, l.col_w()).contains(x, y);
+        }
+        if l.history_hot.is_some() {
+            return false;
+        }
+        if !l.results.is_empty() {
+            let top = INPUT_H + PAD;
+            let rows = l.rows_visible().min(l.results.len().saturating_sub(l.top));
+            let bottom = top + rows as f32 * ROW_H;
+            if y >= top && y < bottom {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Cursor feedback: top strip, header outside input/buttons, blank body
+    /// and the preview pane's top strip can be dragged.
+    fn launcher_drag_hover(l: &Launcher, x: f32, y: f32) -> bool {
+        Self::launcher_drag_strip(l, x, y) || Self::launcher_drag_zone(l, x, y)
+    }
+
+    /// Whether the pointer is over the keyword text box (I-beam cursor).
+    fn launcher_input_hover(l: &Launcher, x: f32, y: f32) -> bool {
+        !l.fullscreen
+            && (0.0..INPUT_H).contains(&y)
+            && input_area(l.run, l.col_w()).contains(x, y)
+            && button_at(x, y, l.run, l.col_w()).is_none()
+    }
+
+    fn launcher_card_drag_start(&mut self, hwnd: HWND) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let scale = l.scale;
+        let grab = ((pt.x - l.x) as f32 / scale, (pt.y - l.y) as f32 / scale);
+        l.card_drag = Some(CardDrag { grab, start: (pt.x, pt.y), moved: false });
+        l.row_clicks.cancel();
+        l.press_row = None;
+        l.press_pos = None;
+        l.press_btn = None;
+        l.history_delete_press = None;
+        l.result_scroll_grab = None;
+        l.tip = None;
+        l.hover_btn = None;
+        unsafe {
+            let _ = SetCapture(hwnd);
+            let _ = KillTimer(Some(hwnd), T_TIP);
+        }
+    }
+
+    fn launcher_card_drag_move(&mut self, _hwnd: HWND) {
+        let Some(l) = self.launcher.as_ref() else { return };
+        let Some(d) = &l.card_drag else { return };
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let (grab, start, was_moved, old_scale) = (d.grab, d.start, d.moved, l.scale);
+        let moved = was_moved || (pt.x - start.0).abs() > (3.0 * old_scale) as i32 || (pt.y - start.1).abs() > (3.0 * old_scale) as i32;
+        if !moved {
+            return;
+        }
+        let Some(target) = sys::monitor_at_point(pt.x, pt.y) else { return };
+        let scale = target.scale;
+        let work = target.work_or_rect();
+        let on_notch = target.rect == self.mon;
+        let full_rect = Self::full_rect(self.cfg.auto_hide, self.cfg.top_bar, work, target.rect, scale, on_notch);
+        let Some(l) = self.launcher.as_mut() else { return };
+        let changed = l.monitor != target.rect || l.monitor_id != target.id || (l.scale - scale).abs() > 0.01;
+        if let Some(d) = l.card_drag.as_mut() {
+            d.moved = true;
+        }
+        if changed {
+            l.monitor = target.rect;
+            l.monitor_id = target.id.clone();
+            l.work = work;
+            l.full_rect = full_rect;
+            if !l.ensure_gfx(scale) {
+                return;
+            }
+            l.width_px = (W * scale).round() as i32;
+            l.target_h = l.target_height();
+            l.height = l.target_h;
+        }
+        let x = pt.x - (grab.0 * scale).round() as i32;
+        let y = pt.y - (grab.1 * scale).round() as i32;
+        l.x = x;
+        l.x_f = x as f32;
+        l.x_to = x;
+        l.y = y;
+        l.free = Some((x, y));
+        if changed {
+            self.sync_launcher_preview(true);
+        }
+        self.render_launcher();
+    }
+
+    fn launcher_card_drag_end(&mut self) {
+        let Some(l) = self.launcher.as_mut() else { return };
+        let Some(d) = l.card_drag.take() else { return };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if d.moved {
+            let pane_w = if l.preview.is_some() { l.pane_metrics().map_or(0.0, |(w, _)| w) } else { 0.0 };
+            let total_px = ((l.col_w() + pane_w) * l.scale).round() as i32;
+            let work = l.work;
+            let max_x = (work.right - total_px).max(work.left);
+            let max_y = (work.bottom - l.target_h.round() as i32).max(work.top);
+            if let Some((fx, fy)) = l.free {
+                let nx = fx.clamp(work.left, max_x);
+                let ny = fy.clamp(work.top, max_y);
+                l.x = nx;
+                l.x_f = nx as f32;
+                l.x_to = nx;
+                l.y = ny;
+                l.free = Some((nx, ny));
+            }
+        }
+        self.render_launcher();
+    }
+
     fn launcher_lbutton_down(&mut self, hwnd: HWND, lp: LPARAM, double: bool) {
         let Some((scale, open)) = self.launcher.as_ref().map(|l| (l.scale, l.open)) else { return };
         if !open {
@@ -2709,6 +2972,13 @@ impl App {
         let col_w = self.launcher.as_ref().map_or(W, |l| l.col_w());
         let (x, y) = (crate::lo(lp) as f32 / scale, crate::hi(lp) as f32 / scale);
         if x > col_w {
+            // The pane's top strip is always a drag handle; otherwise let the
+            // preview own zoomed-picture panning / text scrollbar drags, and
+            // fall back to moving the whole unit from blank preview space.
+            if self.launcher.as_ref().is_some_and(|l| Self::launcher_drag_strip(l, x, y)) {
+                self.launcher_card_drag_start(hwnd);
+                return;
+            }
             let Some((pane_w, pane_h)) = self.launcher.as_ref().and_then(|l| l.pane_metrics()) else {
                 return;
             };
@@ -2723,7 +2993,13 @@ impl App {
                     let _ = SetCapture(hwnd);
                 }
                 self.render_launcher();
+            } else if self.launcher.as_ref().is_some_and(|l| !l.fullscreen) {
+                self.launcher_card_drag_start(hwnd);
             }
+            return;
+        }
+        if self.launcher.as_ref().is_some_and(|l| Self::launcher_drag_strip(l, x, y)) {
+            self.launcher_card_drag_start(hwnd);
             return;
         }
         let Some(l) = self.launcher.as_ref() else { return };
@@ -2734,7 +3010,7 @@ impl App {
         if row.is_none() || history_open || btn.is_some() || x < 0.0 {
             if let Some(l) = self.launcher.as_mut() { l.row_clicks.cancel(); }
         }
-        if (0.0..INPUT_H).contains(&y) && btn.is_none() {
+        if self.launcher.as_ref().is_some_and(|l| Self::launcher_input_hover(l, x, y)) && btn.is_none() {
             let (text, cursor, area) = {
                 let Some(l) = self.launcher.as_ref() else { return };
                 (String::from_utf16_lossy(&l.input.units), l.input.cursor, input_area(l.run, col_w))
@@ -2760,6 +3036,12 @@ impl App {
             l.target_h = h;
             self.start_launcher_anim();
             self.render_launcher();
+            return;
+        }
+        // Everything outside the keyword box, buttons and existing list rows
+        // is a window drag handle (click without moving still does nothing).
+        if self.launcher.as_ref().is_some_and(|l| Self::launcher_drag_zone(l, x, y)) {
+            self.launcher_card_drag_start(hwnd);
             return;
         }
         let Some(l) = self.launcher.as_mut() else { return };
@@ -2845,6 +3127,10 @@ impl App {
     fn launcher_lbutton_up(&mut self, _hwnd: HWND, lp: LPARAM) {
         let Some((open, scale)) = self.launcher.as_ref().map(|l| (l.open, l.scale)) else { return };
         if !open {
+            return;
+        }
+        if self.launcher.as_ref().is_some_and(|l| l.card_drag.is_some()) {
+            self.launcher_card_drag_end();
             return;
         }
         if self
@@ -3183,6 +3469,9 @@ impl App {
         let total_px = (total_w * scale).round() as i32;
         let target_x = if fullscreen {
             l.full_rect.left
+        } else if let Some((fx, _)) = l.free {
+            let max = (l.work.right - total_px).max(l.work.left);
+            fx.clamp(l.work.left, max)
         } else if l.work.right > l.work.left {
             l.work.left + (l.work.right - l.work.left - total_px) / 2
         } else {
@@ -3578,6 +3867,7 @@ impl App {
                     l.press_btn = None;
                     l.history_delete_press = None;
                     l.result_scroll_grab = None;
+                    l.card_drag = None;
                     if let Some(preview) = l.preview.as_mut() { preview.pointer_up(); }
                 }
                 if msg == WM_CANCELMODE { unsafe { let _ = ReleaseCapture(); } }
@@ -4214,5 +4504,54 @@ mod tests {
         );
         assert_eq!(bottom, max_top);
         assert!(result_scrollbar(580.0, 72.0, 7, 7, 0).is_none());
+    }
+
+    #[test]
+    fn full_screen_rect_uses_notch_rules_only_on_the_notch_display() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RECT { left: 0, top: 30, right: 1920, bottom: 1032 };
+        // Notch display: the four top-bar/auto-hide combinations still apply.
+        assert_eq!(App::full_rect(true, true, work, mon, 1.0, true).top, 0);
+        assert_eq!(App::full_rect(true, false, work, mon, 1.0, true).top, 0);
+        assert_eq!(App::full_rect(false, true, work, mon, 1.0, true).top, 30);
+        assert_eq!(App::full_rect(false, false, work, mon, 1.0, true).top, 30);
+        assert_eq!(App::full_rect(false, true, work, mon, 1.5, true).top, 45);
+        // Another display: no notch/top bar strip, ordinary maximised window.
+        let mon2 = RECT { left: 1920, top: 0, right: 3456, bottom: 960 };
+        let work2 = RECT { left: 1920, top: 0, right: 3456, bottom: 912 };
+        for (auto_hide, top_bar) in [(true, true), (false, true), (true, false), (false, false)] {
+            assert_eq!(App::full_rect(auto_hide, top_bar, work2, mon2, 1.5, false), work2);
+        }
+    }
+
+    #[test]
+    fn card_drag_zone_excludes_input_buttons_and_result_rows() {
+        let mut l = Launcher::new(HWND::default());
+        l.scale = 1.0;
+        l.width_px = (W * l.scale) as i32;
+        let input = input_area(false, W);
+        // Keyword box is I-beam and never a drag handle.
+        assert!(App::launcher_input_hover(&l, input.cx(), input.cy()));
+        assert!(!App::launcher_drag_hover(&l, input.cx(), input.cy()));
+        assert!(!App::launcher_drag_zone(&l, input.cx(), input.cy()));
+        // Header outside the input (top strip, icon area, gaps) is draggable.
+        assert!(App::launcher_drag_hover(&l, 30.0, 32.0));
+        assert!(App::launcher_drag_hover(&l, 100.0, 4.0));
+        assert!(!App::launcher_drag_strip(&l, 30.0, 32.0));
+        // Header buttons are not drag handles.
+        let b = button_rect(Button::Fullscreen, false, W);
+        assert!(!App::launcher_drag_hover(&l, b.cx(), b.cy()));
+        // Empty card body is draggable.
+        assert!(App::launcher_drag_zone(&l, 100.0, 120.0));
+        // With a result list, rows stay interactive but the footer/blank area drags.
+        l.results = vec!["C:////Windows////win.ini".into()];
+        l.top = 0;
+        let row_y = INPUT_H + PAD + ROW_H * 0.5;
+        assert!(!App::launcher_drag_hover(&l, 100.0, row_y));
+        assert!(App::launcher_drag_hover(&l, 100.0, INPUT_H + PAD + ROW_H + 10.0));
+        // Fullscreen never drags.
+        l.fullscreen = true;
+        assert!(!App::launcher_drag_hover(&l, 100.0, 4.0));
+        assert!(!App::launcher_drag_zone(&l, 100.0, 120.0));
     }
 }

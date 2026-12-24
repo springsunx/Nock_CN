@@ -54,6 +54,12 @@ impl Detail {
     pub fn pending(&self) -> bool {
         self.worker.pending()
     }
+    /// Drop GPU-side bitmaps tied to the old Gfx after a surface/DPI rebuild.
+    pub fn invalidate(&mut self) {
+        self.ready = None;
+        self.wanted = None;
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn failed(&self) -> bool {
         self.failed
     }

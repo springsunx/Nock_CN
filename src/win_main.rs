@@ -102,7 +102,15 @@ fn main() -> Result<()> {
             None,
         )?;
 
-        let boxed = Box::new(App::new(hwnd, sys::scale_of(sys::pick_monitor(store::load_config().monitor)))?);
+        let mut initial_cfg = store::load_config();
+        if initial_cfg.monitor_id.is_empty() {
+            if let Some(m) = sys::monitor_for_config("", initial_cfg.monitor) {
+                initial_cfg.monitor_id = m.id.clone();
+                store::save_config(&initial_cfg);
+            }
+        }
+        let initial_scale = sys::monitor_for_config(&initial_cfg.monitor_id, initial_cfg.monitor).map_or(1.0, |m| m.scale);
+        let boxed = Box::new(App::new(hwnd, initial_scale)?);
         APP.store(Box::into_raw(boxed), Ordering::SeqCst);
         shelf::register(hwnd);
 
@@ -400,7 +408,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DISPLAYCHANGE => {
             a.alarm_display_changed();
-            a.on_display_change(sys::scale_of(sys::pick_monitor(a.cfg.monitor)));
+            let scale = sys::monitor_for_config(&a.cfg.monitor_id, a.cfg.monitor).map_or(1.0, |m| m.scale);
+            a.on_display_change(scale);
             options::display_changed(a);
         }
         WM_DESTROY => {

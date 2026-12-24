@@ -67,6 +67,15 @@ fn monitor_size(m: RECT) -> (i32, i32) {
     (m.right - m.left, m.bottom - m.top)
 }
 
+/// Effective viewer scale on a monitor: its DPI, limited so the minimum
+/// compact window still fits on very small displays.
+fn viewer_dpi(mon: RECT) -> f32 {
+    let (w, h) = monitor_size(mon);
+    if w <= 0 || h <= 0 { return 1.0; }
+    let hm = unsafe { MonitorFromRect(&mon, MONITOR_DEFAULTTONEAREST) };
+    sys::scale_of(hm).min(w as f32 / 420.).min(h as f32 / 260.)
+}
+
 /// Border edges under a logical point: bit 1 left, 2 right, 4 top, 8 bottom.
 fn edge_zone(w: f32, h: f32, x: f32, y: f32) -> u8 {
     let mut e = 0;
@@ -104,6 +113,7 @@ fn clamp_compact(
 }
 
 /// Compact rect `(x, y, w, h)` after dragging a window by `(dx, dy)`.
+#[cfg(test)]
 fn move_rect(mon: RECT, start: (i32, i32, i32, i32), dx: i32, dy: i32) -> (i32, i32, i32, i32) {
     let (x, y, w, h) = start;
     (
@@ -496,12 +506,15 @@ pub(super) struct Viewer {
     pub hwnd: HWND,
     gfx: Gfx,
     pub monitor: RECT,
+    monitor_id: String,
     pub path: String,
     title: String,
     info: String,
     pub lines: Vec<String>,
     line: usize,
     icon: Option<ID2D1Bitmap>,
+    /// Raster pixels kept so the icon bitmap can be recreated after a Gfx rebuild.
+    icon_pixels: Option<crate::gfx::Raster>,
     source: Option<ImageSource>,
     image: Option<ID2D1Bitmap>,
     #[cfg(feature = "psd-preview")]
@@ -527,6 +540,9 @@ pub(super) struct Viewer {
     pub position: (usize, usize),
     size: (i32, i32),
     dpi: f32,
+    /// Allocated Gfx surface size (compact window or full monitor).
+    surface: (i32, i32),
+    surface_dpi: f32,
     origin: (i32, i32),
     /// User-chosen compact window size and screen position (physical pixels);
     /// full screen temporarily overrides them and restores them on exit.
@@ -709,18 +725,23 @@ impl Viewer {
         if w <= 0 || h <= 0 {
             return None;
         }
-        let mon = unsafe { MonitorFromRect(&monitor, MONITOR_DEFAULTTONEAREST) };
-        let dpi = sys::scale_of(mon).min(w as f32 / 420.).min(h as f32 / 260.);
+        let dpi = viewer_dpi(monitor);
         let (dw, dh) = (w.min((800. * dpi) as i32), h.min((564. * dpi) as i32));
+        // A remembered placement from another display does not apply here;
+        // open centred on the display of the file window instead.
+        let rect = rect.filter(|&(x, y, rw, rh)| {
+            x >= monitor.left && y >= monitor.top && rw > 0 && rh > 0
+                && x + rw <= monitor.right && y + rh <= monitor.bottom
+        });
         let (size, place) = match rect {
             Some((x, y, rw, rh)) => ((rw, rh), (x, y)),
             None => ((dw, dh), (monitor.left + (w - dw) / 2, monitor.top + (h - dh) / 2)),
         };
         let (compact, place) = clamp_compact(monitor, dpi, size, place);
-        // The backing surface covers the whole monitor so any preview (text too)
-        // can toggle full screen without reallocating.
-        let (bw, bh) = (w, h);
-        let gfx = Gfx::new(bw, bh, dpi).ok()?;
+        // Compact previews allocate only their own window-sized surface; full
+        // screen allocates the current display's size when it is entered.
+        let (sw, sh) = if full { (w, h) } else { compact };
+        let gfx = Gfx::new(sw, sh, dpi).ok()?;
         // PDF pages are rendered asynchronously through Windows.Data.Pdf and then
         // use the same zoom/pan/full-screen image pipeline as ordinary pictures.
         let pdf = data.document.take();
@@ -756,7 +777,8 @@ impl Viewer {
             None => data.display_dimensions.map(|(w,h)|(w as f32,h as f32))
                 .unwrap_or_else(||source.as_ref().map_or((1., 1.), |s| (s.width as f32, s.height as f32))),
         };
-        let icon = data.icon_pixels.take().and_then(|image| gfx.bitmap_from_raster(&image).ok());
+        let icon_pixels = data.icon_pixels.take();
+        let icon = icon_pixels.as_ref().and_then(|image| gfx.bitmap_from_raster(image).ok());
         let hwnd = unsafe {
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
                 .ok()?
@@ -778,10 +800,10 @@ impl Viewer {
                 class,
                 w!(""),
                 WS_POPUP,
-                monitor.left,
-                monitor.top,
-                bw,
-                bh,
+                if full { monitor.left } else { place.0 },
+                if full { monitor.top } else { place.1 },
+                sw,
+                sh,
                 Some(owner),
                 None,
                 Some(instance),
@@ -793,12 +815,14 @@ impl Viewer {
             hwnd,
             gfx,
             monitor,
+            monitor_id: sys::monitor_of_rect(&monitor).map(|m| m.id).unwrap_or_default(),
             path: data.path,
             title: data.title,
             info: data.info,
             lines: data.lines,
             line: 0,
             icon,
+            icon_pixels,
             full,
             source,
             image: None,
@@ -819,9 +843,11 @@ impl Viewer {
             loading: data.loading,
             dest: Rect::new(0., 0., 1., 1.),
             position: pos,
-            size: compact,
+            size: if full { (w, h) } else { compact },
             dpi,
-            origin: place,
+            surface: (sw, sh),
+            surface_dpi: dpi,
+            origin: if full { (monitor.left, monitor.top) } else { place },
             compact,
             place,
             hover: None,
@@ -934,6 +960,9 @@ impl Viewer {
             self.size = self.compact;
             self.origin = self.place;
         }
+        if self.surface != self.size || (self.surface_dpi - self.dpi).abs() > 0.01 {
+            self.rebuild_gfx();
+        }
         let (w, h) = self.dims();
         let (iw, ih) = self.orientation.size(self.original.0, self.original.1);
         self.dest = if self.actual_size {
@@ -942,6 +971,48 @@ impl Viewer {
         if self.source.is_some() {
             self.refresh_image();
         }
+    }
+    /// Recreate the drawing surface at the current window/monitor size and DPI.
+    fn rebuild_gfx(&mut self) {
+        let (w, h) = self.size;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let Ok(g) = Gfx::new(w, h, self.dpi) else { return };
+        self.gfx = g;
+        self.surface = self.size;
+        self.surface_dpi = self.dpi;
+        self.image = None;
+        self.bitmap_px = (0, 0);
+        self.icon = self.icon_pixels.as_ref().and_then(|r| self.gfx.bitmap_from_raster(r).ok());
+        #[cfg(feature = "psd-preview")]
+        if let Some(psd) = &mut self.psd {
+            psd.invalidate();
+        }
+    }
+    /// Re-resolve the display after a display/DPI change. Moving the notch does
+    /// not touch an open preview; an unplugged display moves it to the nearest one.
+    pub(super) fn reflow(&mut self) {
+        let target = sys::monitor_list().into_iter().find(|m| !self.monitor_id.is_empty() && m.id == self.monitor_id)
+            .or_else(|| sys::monitor_of_rect(&self.monitor));
+        let Some(m) = target else { return };
+        let dpi = viewer_dpi(m.rect);
+        if m.rect == self.monitor && (dpi - self.dpi).abs() <= 0.01 {
+            return;
+        }
+        self.monitor = m.rect;
+        self.monitor_id = m.id;
+        self.dpi = dpi;
+        if self.full {
+            self.layout();
+        } else {
+            let (compact, place) = clamp_compact(m.rect, dpi, self.compact, self.place);
+            self.compact = compact;
+            self.place = place;
+            self.layout();
+        }
+        self.wake();
+        let _ = self.paint();
     }
     /// Compact placement `(x, y, w, h)` in physical screen pixels.
     pub fn compact_rect(&self) -> (i32, i32, i32, i32) {
@@ -1378,6 +1449,36 @@ impl Viewer {
         let dimensions=reply.dimensions;
         let copied=reply.put(owner).is_some();if copied {self.copy_dimensions=dimensions;}self.wake();let _=self.paint();Some(copied)
     }
+    /// Move an in-progress compact drag onto another display, keeping the
+    /// pointer at the same relative spot and scaling for the new DPI.
+    fn switch_drag_monitor(&mut self, m: &sys::Monitor, sx: i32, sy: i32, raw_x: i32, raw_y: i32) {
+        let old_dpi = self.dpi;
+        let new_dpi = viewer_dpi(m.rect);
+        let ratio = new_dpi / old_dpi;
+        let rel_x = (sx - raw_x) as f32 / old_dpi;
+        let rel_y = (sy - raw_y) as f32 / old_dpi;
+        let (cw, ch) = if (ratio - 1.0).abs() > 0.001 {
+            (((self.compact.0 as f32) * ratio).round() as i32, ((self.compact.1 as f32) * ratio).round() as i32)
+        } else {
+            self.compact
+        };
+        let (compact, _) = clamp_compact(m.rect, new_dpi, (cw, ch), (0, 0));
+        let nx = sx - (rel_x * new_dpi).round() as i32;
+        let ny = sy - (rel_y * new_dpi).round() as i32;
+        self.monitor = m.rect;
+        self.monitor_id = m.id.clone();
+        self.dpi = new_dpi;
+        self.compact = compact;
+        self.place = (nx, ny);
+        if let Some(d) = self.drag.as_mut() {
+            d.start = (sx, sy);
+            d.rect = (nx, ny, compact.0, compact.1);
+        }
+        self.layout();
+        self.wake();
+        let _ = self.paint();
+    }
+
     pub fn input(&mut self, packed: isize) -> Option<Action> {
         let packed = packed as u64;
         let msg = packed as u16 as u32;
@@ -1424,16 +1525,35 @@ impl Viewer {
                         // the origin moves under the cursor.
                         let (sx, sy) = (self.origin.0 + px, self.origin.1 + py);
                         let (dx, dy) = (sx - d.start.0, sy - d.start.1);
-                        let rect = if d.edges == 0 {
-                            move_rect(self.monitor, d.rect, dx, dy)
+                        if d.edges == 0 {
+                            // Window moves are not clamped to the starting
+                            // display; once the pointer crosses into another
+                            // display the viewer adopts its monitor and DPI.
+                            let raw_x = d.rect.0 + dx;
+                            let raw_y = d.rect.1 + dy;
+                            let outside = sx < self.monitor.left || sx >= self.monitor.right
+                                || sy < self.monitor.top || sy >= self.monitor.bottom;
+                            if outside {
+                                if let Some(m) = sys::monitor_at_point(sx, sy) {
+                                    if m.rect != self.monitor {
+                                        self.switch_drag_monitor(&m, sx, sy, raw_x, raw_y);
+                                        return None;
+                                    }
+                                }
+                            }
+                            if (raw_x, raw_y) != self.place {
+                                self.place = (raw_x, raw_y);
+                                self.layout();
+                                let _ = self.paint();
+                            }
                         } else {
-                            resize_rect(self.monitor, self.dpi, d.rect, d.edges, dx, dy)
-                        };
-                        if rect != (self.place.0, self.place.1, self.compact.0, self.compact.1) {
-                            self.place = (rect.0, rect.1);
-                            self.compact = (rect.2, rect.3);
-                            self.layout();
-                            let _ = self.paint();
+                            let rect = resize_rect(self.monitor, self.dpi, d.rect, d.edges, dx, dy);
+                            if rect != (self.place.0, self.place.1, self.compact.0, self.compact.1) {
+                                self.place = (rect.0, rect.1);
+                                self.compact = (rect.2, rect.3);
+                                self.layout();
+                                let _ = self.paint();
+                            }
                         }
                         return None;
                     }
@@ -1492,7 +1612,27 @@ impl Viewer {
             }
             WM_LBUTTONUP => {
                 self.pan = None;
-                self.drag = None;
+                if let Some(d) = self.drag.take() {
+                    if d.edges == 0 && !self.full {
+                        let (sx, sy) = (self.origin.0 + px, self.origin.1 + py);
+                        let outside = sx < self.monitor.left || sx >= self.monitor.right
+                            || sy < self.monitor.top || sy >= self.monitor.bottom;
+                        if outside {
+                            if let Some(m) = sys::monitor_at_point(sx, sy) {
+                                if m.rect != self.monitor {
+                                    self.switch_drag_monitor(&m, sx, sy, self.place.0, self.place.1);
+                                }
+                            }
+                        }
+                        let (compact, place) = clamp_compact(self.monitor, self.dpi, self.compact, self.place);
+                        if (compact, place) != (self.compact, self.place) {
+                            self.compact = compact;
+                            self.place = place;
+                            self.layout();
+                            let _ = self.paint();
+                        }
+                    }
+                }
                 if let Some(a) = self.pressed.take().filter(|a| Some(*a) == self.hover) {
                     match a {
                         Action::Zoom(d) => self.magnify(w / 2., h / 2., Some(1.2f32.powi(d))),
@@ -1651,6 +1791,46 @@ mod tests {
             drop(compact);
             DestroyWindow(owner).unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "Uses a hidden Windows owner and two physical monitors to verify cross-monitor dragging"]
+    fn compact_preview_moves_to_another_monitor() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        let list = sys::monitor_list();
+        if list.len() < 2 { return; }
+        let (a, b) = (&list[0], &list[1]);
+        let owner = unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), w!(""), WS_POPUP, 0, 0, 10, 10,
+                None, None, None, None).unwrap()
+        };
+        let mut v = Viewer::file(owner, a.rect, "assets/icon256.png", false, (1, 1), None).unwrap();
+        let start = v.compact_rect();
+        let pack = |msg: u32, x: i32, y: i32| -> isize {
+            (msg as u64 | ((x as u16 as u64) << 32) | ((y as u16 as u64) << 48)) as isize
+        };
+        let (px, py) = (start.2 / 2, start.3 / 2);
+        unsafe { SetCapture(v.hwnd); }
+        v.input(pack(WM_LBUTTONDOWN, px, py));
+        let tx = b.rect.left + (b.rect.right - b.rect.left) / 2;
+        let ty = b.rect.top + (b.rect.bottom - b.rect.top) / 2;
+        let cpx = tx - start.0;
+        let cpy = ty - start.1;
+        assert!(cpx < 32767 && cpy < 32767);
+        v.input(pack(WM_MOUSEMOVE, cpx, cpy));
+        assert_eq!(v.monitor, b.rect, "viewer adopts the target display");
+        let moved = v.compact_rect();
+        assert!(moved.0 >= b.rect.left && moved.0 + moved.2 <= b.rect.right);
+        assert!(moved.1 >= b.rect.top && moved.1 + moved.3 <= b.rect.bottom);
+        assert_eq!(v.surface, v.size, "compact surface matches the window, not the monitor");
+        let (rpx, rpy) = (tx - moved.0, ty - moved.1);
+        v.input(pack(WM_LBUTTONUP, rpx, rpy));
+        unsafe { let _ = ReleaseCapture(); }
+        let end = v.compact_rect();
+        assert!(end.0 >= b.rect.left && end.0 + end.2 <= b.rect.right);
+        drop(v);
+        unsafe { let _ = DestroyWindow(owner); }
     }
 
     #[test]

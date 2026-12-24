@@ -140,26 +140,35 @@ impl App {
         }
     }
     pub(crate) fn shell_ready(&mut self) {
-        let Some(session) = &self.shell_session else {
+        let Some(session) = self.shell_session.as_mut() else {
             return;
         };
         let Ok(update) = session.updates.try_recv() else {
             return;
         };
-        let Some((data, index, total)) = update.filter(|_| session.current()) else {
+        let Some((data, index, total, monitor)) = update.filter(|_| session.current()) else {
             self.close_preview();
             return;
         };
-        let full = self.prefer_full();
+        session.monitor = monitor;
         let focused = self.preview.as_ref().is_some_and(Viewer::image_focused);
-        self.preview = Viewer::from_file(
-            self.hwnd,
-            session.monitor,
-            data,
-            full,
-            (index, total),
-            self.preview_rect,
-        );
+        if let Some(current) = &self.preview {
+            // The preview is already open: keep its display and position, only
+            // replace the content when the selection changes.
+            let (mon, full, rect) = (current.monitor, current.full, Some(current.compact_rect()));
+            self.preview = Viewer::from_file(self.hwnd, mon, data, full, (index, total), rect);
+        } else {
+            // A fresh preview opens on the display of the selected file.
+            let full = self.prefer_full();
+            self.preview = Viewer::from_file(
+                self.hwnd,
+                monitor,
+                data,
+                full,
+                (index, total),
+                self.preview_rect,
+            );
+        }
         if let Some(v) = &mut self.preview { v.set_image_focus(focused); }
         self.sync_preview_keys();
         if self.preview.is_none() {
@@ -176,6 +185,13 @@ impl App {
         let focused = current.image_focused();
         self.preview = Viewer::from_file(self.hwnd, current.monitor, data, current.full, current.position, Some(current.compact_rect()));
         if let Some(v) = &mut self.preview { v.set_image_focus(focused); }
+    }
+    /// Keep the standalone preview on its own display; only move/clamp it if
+    /// that display disappeared or changed DPI.
+    pub(super) fn reflow_preview(&mut self) {
+        if let Some(v) = &mut self.preview {
+            v.reflow();
+        }
     }
     pub(super) fn preview_focus_changed(&mut self) {
         if self.shell_session.as_ref().is_some_and(|s| !s.current()) {
@@ -195,7 +211,13 @@ impl App {
             return;
         };
         let path = path.clone();
-        let Some(mut v) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(&path), self.prefer_full(), (at + 1, self.shelf_visible_count()), self.preview_rect) else { return };
+        // An already open preview keeps its own display and placement while
+        // stepping through files; only a fresh preview opens on the notch display.
+        let (mon, rect) = match &self.preview {
+            Some(current) => (current.monitor, Some(current.compact_rect())),
+            None => (self.mon, self.preview_rect),
+        };
+        let Some(mut v) = Viewer::from_file(self.hwnd, mon, FileData::loading(&path), self.prefer_full(), (at + 1, self.shelf_visible_count()), rect) else { return };
         v.set_image_focus(focused);
         self.queue_preview(Source::File(path));
         self.cancel_panel_tip();
@@ -232,7 +254,11 @@ impl App {
             }
         };
         let path = target.path.as_deref().unwrap_or("");
-        let Some(mut view) = Viewer::from_file(self.hwnd, self.mon, FileData::loading(path), self.prefer_full(), (index + 1, targets.len()), self.preview_rect) else { return };
+        let (mon, rect) = match &self.preview {
+            Some(current) => (current.monitor, Some(current.compact_rect())),
+            None => (self.mon, self.preview_rect),
+        };
+        let Some(mut view) = Viewer::from_file(self.hwnd, mon, FileData::loading(path), self.prefer_full(), (index + 1, targets.len()), rect) else { return };
         view.set_image_focus(focused);
         self.queue_preview(source);
         self.preview_clip = Some(target.key.clone());

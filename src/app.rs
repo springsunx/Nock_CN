@@ -983,22 +983,14 @@ impl App {
     }
 
     pub fn update_monitor(&mut self) {
-        unsafe {
-            let mon = sys::pick_monitor(self.cfg.monitor);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                self.mon = mi.rcMonitor;
-                // for "I can't see it" reports: which monitor Nock drew on, and how many there are
-                let count = GetSystemMetrics(SM_CMONITORS);
-                sys::log_visibility(&format!(
-                    "monitor {},{},{},{} (of {count} monitor(s)), scale {:.2}",
-                    mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom, self.scale
-                ));
-            }
-        }
+        let Some(m) = sys::monitor_for_config(&self.cfg.monitor_id, self.cfg.monitor) else { return };
+        self.mon = m.rect;
+        // for "I can't see it" reports: which monitor Nock drew on, and how many there are
+        let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
+        sys::log_visibility(&format!(
+            "monitor {} {},{},{},{} (of {count} monitor(s)), scale {:.2}",
+            m.id, m.rect.left, m.rect.top, m.rect.right, m.rect.bottom, self.scale
+        ));
     }
 
     /// Rebuild all GPU-side resources (new DPI).
@@ -1768,11 +1760,23 @@ impl App {
         crate::store::save_config(&self.cfg);
     }
 
-    /// Tray: move the notch and bar to another display (0 = primary).
+    /// Move the notch and bar to another display (0 = primary, 1.. = index in
+    /// `sys::monitor_list()`). The stable device id is saved alongside the
+    /// legacy index so unplugging and reordering displays does not move it.
     pub fn set_monitor(&mut self, idx: u8) {
+        let list = sys::monitor_list();
+        let target = if idx == 0 {
+            list.iter().find(|m| m.primary).or_else(|| list.first()).cloned()
+        } else {
+            list.get(idx as usize - 1).cloned()
+        };
         self.cfg.monitor = idx;
+        if let Some(m) = &target {
+            self.cfg.monitor_id = m.id.clone();
+        }
         store::save_config(&self.cfg);
-        self.on_display_change(sys::scale_of(sys::pick_monitor(idx)));
+        let scale = target.map_or(1.0, |m| m.scale);
+        self.on_display_change(scale);
     }
 
     pub fn toggle_tucked(&mut self) {
@@ -4671,7 +4675,6 @@ impl App {
     }
 
     pub fn on_display_change(&mut self, new_scale: f32) {
-        self.close_preview();
         self.update_monitor();
         if (new_scale - self.scale).abs() > 0.01 {
             self.rebuild_gfx(new_scale);
@@ -4680,12 +4683,15 @@ impl App {
         self.rebuild_pop();
         self.rebuild_buddy();
         self.rebuild_stage();
-        if let Some(l) = self.launcher.as_mut() {
-            l.reset();
-        }
+        // The search unit and the standalone preview own their displays; only
+        // reflow them if their display disappeared or changed DPI.
+        self.reflow_launcher();
+        self.reflow_preview();
         self.update_reserve();
         self.render();
         self.render_bar();
+        // Refresh fullscreen/edge-watch state for the new notch display.
+        self.on_foreground();
     }
 
     // ------------------------------------------------------------ controls --

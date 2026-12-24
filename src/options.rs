@@ -202,7 +202,20 @@ impl Choice {
             Self::AiDpi => cfg.ai_copy_dpi,
             Self::CountdownHold => cfg.countdown_hold_secs,
             Self::NoticeDuration => cfg.notices.duration_ms,
-            Self::Monitor => if cfg.monitor > 1 && cfg.monitor <= options.monitors { cfg.monitor as u16 } else { 0 },
+            Self::Monitor => {
+                // The options picker still uses the 0 = primary, 2.. = other
+                // display numbering; resolve the saved stable id to that index.
+                if !cfg.monitor_id.is_empty() {
+                    match sys::monitor_list().iter().position(|m| m.id == cfg.monitor_id) {
+                        Some(pos) => if pos == 0 { 0 } else { pos as u16 + 1 },
+                        None => 0,
+                    }
+                } else if cfg.monitor > 1 && cfg.monitor <= options.monitors {
+                    cfg.monitor as u16
+                } else {
+                    0
+                }
+            },
             Self::MediaPause => cfg.media_pause_seconds,
             Self::ClockStyle => cfg.clock_style as u16,
             Self::Glance => cfg.idle_glance as u16,

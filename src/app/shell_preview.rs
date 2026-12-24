@@ -266,7 +266,34 @@ unsafe fn selection(folder: &IFolderView2, step: i32) -> Option<(String, usize, 
     Some((path?, index as usize + 1, count as usize))
 }
 
-pub(super) type Selection = (FileData, usize, usize);
+pub(super) type Selection = (FileData, usize, usize, RECT);
+
+/// Display of the selected desktop icon, from its position in the desktop
+/// view. Falls back to None when the Shell does not expose a position.
+unsafe fn selected_monitor(folder: &IFolderView2, view: HWND, index: i32) -> Option<sys::Monitor> {
+    let pidl = folder.Item(index).ok()?;
+    if pidl.is_null() {
+        return None;
+    }
+    let pos = folder.GetItemPosition(pidl);
+    CoTaskMemFree(Some(pidl as *const _));
+    let mut pt = pos.ok()?;
+    let mut mode = FOLDERVIEWMODE(0);
+    let mut icon = 48i32;
+    let _ = folder.GetViewModeAndIconSize(&mut mode, &mut icon);
+    pt.x += icon / 2;
+    pt.y += icon / 2;
+    let _ = ClientToScreen(view, &mut pt);
+    sys::monitor_at_point(pt.x, pt.y)
+}
+
+fn cursor_monitor_rect() -> Option<RECT> {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        return sys::monitor_at_point(pt.x, pt.y).map(|m| m.rect);
+    }
+    None
+}
 unsafe fn item_name(folder: &IFolderView2, index: i32) -> Option<String> {
     let item: IShellItem = folder.GetItem(index).ok()?;
     let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -328,25 +355,14 @@ impl Session {
         if view.0 as isize != id {
             return None;
         }
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        unsafe {
-            let mut pt = POINT::default();
-            let mon = if matches!(
-                sys::class_of(GetForegroundWindow()).as_str(),
-                "Progman" | "WorkerW"
-            ) && GetCursorPos(&mut pt).is_ok()
-            {
-                MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
-            } else {
-                MonitorFromWindow(view, MONITOR_DEFAULTTONEAREST)
-            };
-            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-                return None;
-            }
-        }
+        let desktop = matches!(
+            sys::class_of(unsafe { GetAncestor(view, GA_ROOT) }).as_str(),
+            "Progman" | "WorkerW"
+        );
+        let fallback = sys::monitor_of_window(view)
+            .or_else(sys::primary_monitor)
+            .map(|m| m.rect)?;
+        let view_raw = view.0 as isize;
         let dest = owner.0 as isize;
         let (command, commands) = mpsc::channel();
         // Bound memory while the UI is decoding the previous selection.
@@ -380,11 +396,22 @@ impl Session {
                             break;
                         };
                         if last.as_ref() != Some(&current) {
+                            // The preview opens on the display of the file's
+                            // icon/window; for the desktop this is the selected
+                            // icon's position, not the pointer's display.
+                            let monitor = if desktop {
+                                selected_monitor(&folder, HWND(view_raw as *mut _), current.1 as i32 - 1)
+                                    .map(|m| m.rect)
+                                    .or_else(cursor_monitor_rect)
+                                    .unwrap_or(fallback)
+                            } else {
+                                fallback
+                            };
                             let data = FileData::read_cancellable(&current.0,||stop.load(Ordering::Acquire));
                             if stop.load(Ordering::Acquire) || focused_view() != Some(HWND(id as _)) { break; }
                             // Loading a large/offline file can outlast a selection change.
                             if selection(&folder, 0).as_ref() != Some(&current) { continue; }
-                            if !notify(Some((data, current.1, current.2))) {
+                            if !notify(Some((data, current.1, current.2, monitor))) {
                                 break;
                             }
                             last = Some(current);
@@ -411,7 +438,7 @@ impl Session {
         set_preview_keys(0, None);
         Some(Self {
             view: id,
-            monitor: mi.rcMonitor,
+            monitor: fallback,
             updates,
             command,
             cancelled,

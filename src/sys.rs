@@ -1169,9 +1169,101 @@ fn friendly(stem: &str) -> String {
 
 // ------------------------------------------------------------ reserved strip
 
-/// Reserve (or release) a strip of `height_px` at the top of the monitor so
-/// maximised windows stop below the notch. Pass `height_px = 0` to release.
-/// All displays, primary first, then left to right.
+/// One physical display, in physical pixels. `id` is the Windows device name
+/// (`\\.\DISPLAY1`), which stays stable when displays are reordered or
+/// unplugged; geometry is refreshed on every enumeration.
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    pub id: String,
+    pub rect: RECT,
+    pub work: RECT,
+    pub scale: f32,
+    pub primary: bool,
+}
+
+impl Monitor {
+    /// Work area, or the full monitor if Windows reported an empty work area.
+    pub fn work_or_rect(&self) -> RECT {
+        if self.work.right > self.work.left && self.work.bottom > self.work.top { self.work } else { self.rect }
+    }
+}
+
+fn read_monitor(hm: HMONITOR) -> Option<Monitor> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(hm, (&mut info as *mut MONITORINFOEXW).cast()) }.as_bool() {
+        return None;
+    }
+    let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+    let id = String::from_utf16_lossy(&info.szDevice[..end]);
+    Some(Monitor {
+        id,
+        rect: info.monitorInfo.rcMonitor,
+        work: info.monitorInfo.rcWork,
+        scale: scale_of(hm),
+        primary: info.monitorInfo.dwFlags & 1 != 0,
+    })
+}
+
+/// All displays, primary first, then left to right / top to bottom.
+pub fn monitor_list() -> Vec<Monitor> {
+    unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        unsafe { (*(lp.0 as *mut Vec<HMONITOR>)).push(m) };
+        TRUE
+    }
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut handles as *mut _ as isize));
+    }
+    let mut list: Vec<Monitor> = handles.into_iter().filter_map(read_monitor).collect();
+    list.sort_by_key(|m| (!m.primary, m.rect.left, m.rect.top));
+    list
+}
+
+fn primary_from(list: &[Monitor]) -> Option<Monitor> {
+    list.iter().find(|m| m.primary).or_else(|| list.first()).cloned()
+}
+
+/// The primary display, falling back to the first display Windows reports.
+pub fn primary_monitor() -> Option<Monitor> {
+    let list = monitor_list();
+    if let Some(m) = primary_from(&list) { return Some(m); }
+    let hm = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    read_monitor(hm)
+}
+
+/// Resolve the configured notch display. A saved stable id wins; the legacy
+/// index is used only when no id was saved yet. If the saved display is
+/// unplugged we fall back to primary but keep the saved id, so it comes back
+/// when the display returns.
+pub fn monitor_for_config(id: &str, legacy: u8) -> Option<Monitor> {
+    let list = monitor_list();
+    if !id.is_empty() {
+        if let Some(m) = list.iter().find(|m| m.id == id) { return Some(m.clone()); }
+        return primary_from(&list);
+    }
+    if legacy > 0 {
+        if let Some(m) = list.get(legacy as usize - 1) { return Some(m.clone()); }
+    }
+    primary_from(&list)
+}
+
+pub fn monitor_at_point(x: i32, y: i32) -> Option<Monitor> {
+    let hm = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    read_monitor(hm).or_else(primary_monitor)
+}
+
+pub fn monitor_of_window(hwnd: HWND) -> Option<Monitor> {
+    let hm = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    read_monitor(hm).or_else(primary_monitor)
+}
+
+pub fn monitor_of_rect(rect: &RECT) -> Option<Monitor> {
+    let hm = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+    read_monitor(hm).or_else(primary_monitor)
+}
+
+/// Legacy helper kept for callers that only need a handle.
 pub fn monitors() -> Vec<HMONITOR> {
     unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
         unsafe { (*(lp.0 as *mut Vec<HMONITOR>)).push(m) };
@@ -1216,6 +1308,7 @@ pub fn reserve_top(hwnd: HWND, mon: &RECT, height_px: i32) {
     const ABE_TOP: u32 = 1;
     thread_local! {
         static REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static LAST: std::cell::Cell<(i32, i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
     }
     unsafe {
         let mut abd = APPBARDATA {
@@ -1224,25 +1317,41 @@ pub fn reserve_top(hwnd: HWND, mon: &RECT, height_px: i32) {
             ..Default::default()
         };
         let reg = REGISTERED.with(|r| r.get());
-        if height_px <= 0 {
-            if reg {
+        let remove = || {
+            if REGISTERED.with(|r| r.replace(false)) {
+                let mut abd = APPBARDATA {
+                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                    hWnd: hwnd,
+                    ..Default::default()
+                };
                 SHAppBarMessage(ABM_REMOVE, &mut abd);
-                REGISTERED.with(|r| r.set(false));
             }
+        };
+        if height_px <= 0 {
+            remove();
+            LAST.with(|l| l.set((0, 0, 0, 0)));
             return;
         }
-        if !reg {
-            SHAppBarMessage(ABM_NEW, &mut abd);
-            REGISTERED.with(|r| r.set(true));
-        }
-        abd.uEdge = ABE_TOP;
-        abd.rc = RECT {
+        let rc = RECT {
             left: mon.left,
             top: mon.top,
             right: mon.right,
             bottom: mon.top + height_px,
         };
+        // Moving the notch to another display must release the old appbar
+        // registration first so the old display's work area is restored.
+        let key = (rc.left, rc.top, rc.right, rc.bottom);
+        if reg && LAST.with(|l| l.get()) != key {
+            remove();
+        }
+        if !REGISTERED.with(|r| r.get()) {
+            SHAppBarMessage(ABM_NEW, &mut abd);
+            REGISTERED.with(|r| r.set(true));
+        }
+        abd.uEdge = ABE_TOP;
+        abd.rc = rc;
         SHAppBarMessage(ABM_SETPOS, &mut abd);
+        LAST.with(|l| l.set(key));
     }
 }
 
