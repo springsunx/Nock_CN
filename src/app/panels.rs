@@ -5,7 +5,48 @@ use windows::Win32::UI::Shell::{SHObjectProperties, SHOP_FILEPATH};
 impl App {
     pub fn grid_items(&self) -> impl Iterator<Item = (usize, &AppEntry)> {
         let matches = crate::shelf::name_matcher(&self.grid_filter);
-        self.apps.iter().enumerate().filter(move |(_, e)| self.grid_filter.is_empty() || matches(&e.name))
+        // Typing searches all apps regardless of the active tag; otherwise the
+        // selected tag filters the grid.
+        let tag = if self.grid_filter.is_empty() {
+            self.app_tag.and_then(|i| self.app_tags.get(i)).map(String::as_str)
+        } else {
+            None
+        };
+        self.apps.iter().enumerate().filter(move |(_, e)| {
+            tag.is_none_or(|tag| e.tags.iter().any(|t| t == tag))
+                && (self.grid_filter.is_empty() || matches(&e.name))
+        })
+    }
+    pub fn active_app_tag(&self) -> Option<&str> {
+        self.app_tag.and_then(|i| self.app_tags.get(i)).map(String::as_str)
+    }
+    /// New apps added while a tag tab is selected inherit that tag.
+    pub fn default_app_tags(&self) -> Vec<String> {
+        self.active_app_tag().map(|tag| vec![tag.to_owned()]).unwrap_or_default()
+    }
+    /// Global index of the pinned app tile being dragged, once the drag has started.
+    pub fn dragging_app(&self) -> Option<usize> {
+        match self.drag {
+            Some(Drag::Reorder { source: Act::Launch(i), moved: true, .. }) => Some(i),
+            _ => None,
+        }
+    }
+    /// Tag index (0-based) currently being dragged, once the drag has started.
+    pub fn dragging_app_tag(&self) -> Option<usize> {
+        match self.drag {
+            Some(Drag::Reorder { source: Act::AppTagTab(tab), moved: true, .. }) if tab > 0 => Some(tab - 1),
+            _ => None,
+        }
+    }
+    pub fn app_tag_cursor_x(&self) -> f32 {
+        self.cursor_x
+    }
+    pub(super) fn sync_active_tag_cfg(&mut self) {
+        let active = self.active_app_tag().unwrap_or("").to_owned();
+        if self.cfg.app_tag_tab != active {
+            self.cfg.app_tag_tab = active;
+            store::save_config(&self.cfg);
+        }
     }
     pub(super) fn edit_launcher(&mut self, index: Option<usize>) {
         if self.entry_search {
@@ -13,8 +54,16 @@ impl App {
         }
         self.modal_open = true;
         let existing = index.and_then(|i| self.apps.get(i)).cloned();
-        let edited = extras::edit_app(self.hwnd, existing.as_ref());
+        let default_tags = self.default_app_tags();
+        let available_tags = self.app_tags.clone();
+        let edited = extras::edit_app_with_tags(self.hwnd, existing.as_ref(), &default_tags, &available_tags);
         if let Some(e) = edited {
+            // Tags typed in the dialog become real tabs if they are new.
+            for tag in &e.tags {
+                if !self.app_tags.iter().any(|known| known == tag) {
+                    self.app_tags.push(tag.clone());
+                }
+            }
             if let Some(i) = index {
                 let mut apps = self.apps.clone();
                 if let Some(item) = apps.get_mut(i) {
@@ -28,6 +77,80 @@ impl App {
         self.modal_open = false;
         self.mouse_down = false;
         self.render();
+    }
+    fn tag_name_dialog(&mut self, title: &'static str, initial: &str, ignore: Option<usize>) -> Option<String> {
+        let existing = self.app_tags.clone();
+        self.modal_open = true;
+        let value = forms::edit(
+            self.hwnd,
+            title,
+            '\u{E8EC}',
+            vec![forms::text("标签名称", initial)],
+            "标签名不能包含 |、[、]；最多 12 个字。",
+            move |v| {
+                let name = v[0].trim();
+                if let Some(error) = store::tag_name_error(name) {
+                    return Some(error);
+                }
+                if existing.iter().enumerate().any(|(i, tag)| Some(i) != ignore && tag == name) {
+                    return Some("标签已存在");
+                }
+                None
+            },
+        );
+        self.modal_open = false;
+        self.mouse_down = false;
+        value.map(|mut v| v.remove(0).trim().to_owned())
+    }
+    fn rename_tag_dialog(&mut self, index: usize) {
+        let Some(old) = self.app_tags.get(index).cloned() else { return };
+        let Some(name) = self.tag_name_dialog("重命名标签", &old, Some(index)) else { return };
+        if name == old {
+            return;
+        }
+        let mut tags = self.app_tags.clone();
+        tags[index] = name.clone();
+        let mut apps = self.apps.clone();
+        for app in &mut apps {
+            if let Some(tag) = app.tags.iter_mut().find(|tag| **tag == old) {
+                *tag = name.clone();
+            }
+        }
+        if self.update_tags(tags, apps) {
+            self.app_grid_row = 0;
+            self.load_app_icons();
+        }
+        self.render();
+    }
+    fn delete_tag(&mut self, index: usize) {
+        let Some(old) = self.app_tags.get(index).cloned() else { return };
+        let mut tags = self.app_tags.clone();
+        tags.remove(index);
+        let mut apps = self.apps.clone();
+        for app in &mut apps {
+            app.tags.retain(|tag| *tag != old);
+        }
+        self.app_tag = match self.app_tag {
+            Some(active) if active == index => None,
+            Some(active) if active > index => Some(active - 1),
+            other => other,
+        };
+        if self.update_tags(tags, apps) {
+            self.app_grid_row = 0;
+            self.load_app_icons();
+        }
+        self.render();
+    }
+    /// Persist an app list plus its tag order; on failure keep the old state.
+    pub(super) fn update_tags(&mut self, tags: Vec<String>, apps: Vec<AppEntry>) -> bool {
+        let old_tags = std::mem::replace(&mut self.app_tags, tags);
+        if self.update_apps(apps) {
+            self.sync_active_tag_cfg();
+            true
+        } else {
+            self.app_tags = old_tags;
+            false
+        }
     }
     pub(super) fn edit_task(&mut self, index: Option<usize>) {
         self.begin_todo(index, index.is_none());
@@ -79,6 +202,9 @@ impl App {
         matches!(self.drag, Some(Drag::Reorder { moved: true, .. })) && self.hot == Some(act)
     }
     pub(super) fn scroll_reorder(&mut self) {
+        if !matches!(self.drag, Some(Drag::Reorder { source: Act::Launch(_) | Act::TodoEdit(_), .. })) {
+            return;
+        }
         let top = match self.page {
             Page::Shelf => 120.,
             Page::Todo => 92.,
@@ -121,6 +247,29 @@ impl App {
                 let mut apps = self.apps.clone();
                 move_entry(&mut apps, i, j);
                 self.update_apps(apps);
+            }
+            (Act::Launch(i), Some(Act::AppTagTab(tab))) if tab > 0 && i < self.apps.len() => {
+                let Some(tag) = self.app_tags.get(tab - 1).cloned() else { return };
+                if !self.apps[i].tags.contains(&tag) {
+                    let mut apps = self.apps.clone();
+                    apps[i].tags.push(tag);
+                    self.update_apps(apps);
+                }
+            }
+            (Act::AppTagTab(from), Some(Act::AppTagTab(to))) if from > 0 && from - 1 < self.app_tags.len() => {
+                let last = self.app_tags.len() - 1;
+                let from_index = from - 1;
+                let to_index = if to == 0 { 0 } else { (to - 1).min(last) };
+                if from_index != to_index {
+                    let active = self.active_app_tag().map(str::to_owned);
+                    let mut tags = self.app_tags.clone();
+                    move_entry(&mut tags, from_index, to_index);
+                    if let Some(name) = active {
+                        self.app_tag = tags.iter().position(|t| *t == name);
+                    }
+                    let apps = store::order_apps_for_tags(&self.apps, &tags);
+                    self.update_tags(tags, apps);
+                }
             }
             (
                 Act::TodoEdit(i),
@@ -265,6 +414,20 @@ impl App {
                 match cmd {
                     1 => self.edit_launcher(Some(i)),
                     2 => self.do_act(Act::AppUnpin(i), 0.),
+                    _ => {}
+                }
+            }
+            Some(Act::AppTagTab(tab)) if tab > 0 => {
+                let index = tab - 1;
+                if index >= self.app_tags.len() {
+                    return false;
+                }
+                self.modal_open = true;
+                let cmd = forms::menu(h, &[(1, "重命名标签…"), (2, "删除标签")]);
+                self.modal_open = false;
+                match cmd {
+                    1 => self.rename_tag_dialog(index),
+                    2 => self.delete_tag(index),
                     _ => {}
                 }
             }

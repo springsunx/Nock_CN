@@ -4,7 +4,7 @@
 
 use crate::app::*;
 use crate::gfx::*;
-use crate::store::{clip_kind_of, preview, ClipKind};
+use crate::store::{clip_kind_of, preview, AppEntry, ClipKind};
 use crate::sys;
 mod control_center;
 
@@ -1295,6 +1295,128 @@ fn spinner(g: &Gfx, cx: f32, cy: f32, r: f32, t: f32, col: Color, ca: f32) {
     }
 }
 
+const APP_TAG_Y: f32 = 8.0;
+const APP_TAG_H: f32 = 30.0;
+const APP_GRID_Y: f32 = 44.0;
+const APP_TAG_GAP: f32 = 4.0;
+
+/// Widths of the tag tabs in logical pixels: 全部, then each tag.
+fn app_tag_widths(a: &App) -> Vec<f32> {
+    let f = &a.gfx.fonts;
+    std::iter::once("全部")
+        .chain(a.app_tags.iter().map(String::as_str))
+        .map(|label| (a.gfx.text_width(label, &f.small) + 22.0).max(44.0))
+        .collect()
+}
+
+fn app_tag_area() -> Rect {
+    Rect::new(PANEL_X, APP_TAG_Y, PANEL_W, APP_TAG_H)
+}
+
+/// Largest horizontal scroll offset of the app tag bar (0 when everything fits).
+pub(crate) fn app_tag_scroll_max(a: &App) -> f32 {
+    let widths = app_tag_widths(a);
+    let total: f32 = widths.iter().sum::<f32>() + APP_TAG_GAP * widths.len().saturating_sub(1) as f32;
+    (total - app_tag_area().w).max(0.0)
+}
+
+/// Screen-space (panel) y-range of the app tag bar, used for wheel scrolling.
+pub(crate) fn app_tag_bar_y(y: f32) -> bool {
+    (CONTENT_Y + APP_TAG_Y..CONTENT_Y + APP_TAG_Y + APP_TAG_H).contains(&y)
+}
+
+/// Final tag index (0-based) where a dragged tag would be inserted for `cursor_x`.
+pub(crate) fn app_tag_drop_index(a: &App, cursor_x: f32) -> usize {
+    let Some(from) = a.dragging_app_tag() else { return 0 };
+    let widths = app_tag_widths(a);
+    let area = app_tag_area();
+    let total: f32 = widths.iter().sum::<f32>() + APP_TAG_GAP * widths.len().saturating_sub(1) as f32;
+    let offset = a.app_tag_scroll.clamp(0.0, (total - area.w).max(0.0));
+    let mut x = area.x - offset + widths[0] + APP_TAG_GAP;
+    let mut centers: Vec<f32> = Vec::new();
+    for idx in 0..a.app_tags.len() {
+        if idx == from {
+            continue;
+        }
+        let w = widths[idx + 1];
+        centers.push(x + w * 0.5);
+        x += w + APP_TAG_GAP;
+    }
+    centers.iter().position(|center| cursor_x < *center).unwrap_or(centers.len())
+}
+
+fn page_apps_tags(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let area = app_tag_area();
+    let widths = app_tag_widths(a);
+    let total: f32 = widths.iter().sum::<f32>() + APP_TAG_GAP * widths.len().saturating_sub(1) as f32;
+    let max_scroll = (total - area.w).max(0.0);
+    let offset = a.app_tag_scroll.clamp(0.0, max_scroll);
+    // Each entry: rect, tab index (None = drop placeholder), label
+    let mut tabs: Vec<(Rect, Option<usize>, String)> = Vec::new();
+    if let Some(from) = a.dragging_app_tag() {
+        let drop = app_tag_drop_index(a, a.app_tag_cursor_x());
+        let mut x = area.x - offset;
+        tabs.push((Rect::new(x, APP_TAG_Y, widths[0], APP_TAG_H), Some(0), "全部".into()));
+        x += widths[0] + APP_TAG_GAP;
+        let mut slot = 0;
+        for idx in 0..a.app_tags.len() {
+            if idx == from {
+                continue;
+            }
+            if slot == drop {
+                tabs.push((Rect::new(x, APP_TAG_Y, widths[from + 1], APP_TAG_H), None, a.app_tags[from].clone()));
+                x += widths[from + 1] + APP_TAG_GAP;
+            }
+            tabs.push((Rect::new(x, APP_TAG_Y, widths[idx + 1], APP_TAG_H), Some(idx + 1), a.app_tags[idx].clone()));
+            x += widths[idx + 1] + APP_TAG_GAP;
+            slot += 1;
+        }
+        if slot == drop {
+            tabs.push((Rect::new(x, APP_TAG_Y, widths[from + 1], APP_TAG_H), None, a.app_tags[from].clone()));
+        }
+    } else {
+        let mut x = area.x - offset;
+        for (i, width) in widths.iter().enumerate() {
+            let label = if i == 0 { "全部".to_owned() } else { a.app_tags[i - 1].clone() };
+            tabs.push((Rect::new(x, APP_TAG_Y, *width, APP_TAG_H), Some(i), label));
+            x += *width + APP_TAG_GAP;
+        }
+    }
+    g.clipped(area, || {
+        for (r, tab, label) in tabs {
+            if r.x + r.w <= area.x || r.x >= area.x + area.w {
+                continue;
+            }
+            let Some(i) = tab else {
+                // Drop placeholder for a tag being dragged.
+                g.fill_rrect(r, 10.0, a.accent.fade(0.16 * ca));
+                g.stroke_rrect(r, 10.0, a.accent.fade(0.85 * ca), 1.2);
+                g.text(&label, r, &f.small, T1.fade(ca), Align::Center);
+                continue;
+            };
+            let act = Act::AppTagTab(i);
+            let selected = if i == 0 { a.app_tag.is_none() } else { a.app_tag == Some(i - 1) };
+            if a.reorder_target(act) {
+                g.stroke_rrect(r, 10.0, a.accent.fade(ca), 1.5);
+            }
+            let visible_x = r.x.max(area.x);
+            let visible_right = (r.x + r.w).min(area.x + area.w);
+            if visible_right > visible_x {
+                hits.push(Hit { r: Rect::new(visible_x, r.y, visible_right - visible_x, r.h), act });
+            }
+            if selected {
+                g.fill_rrect(r, 10.0, a.accent.fade(0.22 * ca));
+                g.fill_rrect(Rect::new(r.x + 8.0, r.y + r.h - 4.0, r.w - 16.0, 2.0), 1.0, a.accent.fade(ca));
+            } else if hot(a, act) {
+                g.fill_rrect(r, 10.0, HOVER.fade(ca));
+            }
+            g.text(&label, r, &f.small, (if selected { T1 } else { T2 }).fade(ca), Align::Center);
+        }
+    });
+}
+
 fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
@@ -1313,18 +1435,84 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         page_app_picker(a, ca, hits);
         return;
     }
+    page_apps_tags(a, ca, hits);
     let small = a.cfg.app_small_icons;
     let (columns, rows) = a.app_grid_shape();
-    let (tw, th, row_gap, icon_size) = if small { (64.0, 57.0, 9.0, 24.0) } else { (86.0, 80.0, 9.0, 34.0) };
+    let (tw, th, row_gap, icon_size) = if small { (64.0, 47.0, 5.0, 22.0) } else { (86.0, 70.0, 6.0, 32.0) };
     let gap = (PANEL_W - columns as f32 * tw) / (columns as f32 - 1.0);
     let cell = |i: usize| {
         let (c, r) = (i % columns, i / columns);
-        Rect::new(PANEL_X + c as f32 * (tw + gap), PANEL_HEAD.y + r as f32 * (th + row_gap), tw, th)
+        Rect::new(PANEL_X + c as f32 * (tw + gap), APP_GRID_Y + r as f32 * (th + row_gap), tw, th)
     };
     let start = a.app_grid_start();
-    let entries = a.grid_items().skip(start).take(columns * rows);
-    for (slot, (i,e)) in entries.enumerate() {
+    let all: Vec<(usize, &AppEntry)> = a.grid_items().collect();
+    // While dragging a pinned tile, hide it from its old slot and show a ghost
+    // placeholder at the target position; other tiles shift to make room.
+    let source = a.dragging_app();
+    let target = match a.hot {
+        Some(Act::Launch(j) | Act::AppUnpin(j)) => Some(j),
+        _ => None,
+    };
+    let mut placeholder: Option<(usize, usize)> = None; // (source global, target global)
+    let mut preview: Vec<Option<(usize, &AppEntry)>> = Vec::with_capacity(all.len());
+    if let (Some(src), Some(dst)) = (source, target) {
+        let src_pos = all.iter().position(|(i, _)| *i == src);
+        let dst_pos = all.iter().position(|(i, _)| *i == dst);
+        if src != dst && src_pos.is_some() && dst_pos.is_some() {
+            let dst_pos = dst_pos.unwrap();
+            let mut pos = 0usize;
+            for (idx, entry) in &all {
+                if *idx == src {
+                    continue;
+                }
+                if pos == dst_pos {
+                    preview.push(None);
+                    pos += 1;
+                }
+                preview.push(Some((*idx, *entry)));
+                pos += 1;
+            }
+            if pos == dst_pos {
+                preview.push(None);
+            }
+            placeholder = Some((src, dst));
+        }
+    }
+    if placeholder.is_none() {
+        preview = all.iter().map(|(i, e)| Some((*i, *e))).collect();
+    }
+    let entries = preview.into_iter().skip(start).take(columns * rows);
+    for (slot, item) in entries.enumerate() {
         let rect = cell(slot);
+        let Some((i, e)) = item else {
+            if let Some((src, dst)) = placeholder {
+                let Some(src_app) = a.apps.get(src) else { continue };
+                let rad = if small { 10.0 } else { 13.0 };
+                g.fill_rrect(rect, rad, a.accent.fade(0.14 * ca));
+                g.stroke_rrect(rect, rad, a.accent.fade(0.85 * ca), 1.5);
+                hits.push(Hit { r: rect, act: Act::Launch(dst) });
+                let icon_y = rect.y + if small { 4.0 } else { 8.0 };
+                let ic = Rect::new(rect.cx() - icon_size * 0.5, icon_y, icon_size, icon_size);
+                let src_slot = all.iter().position(|(idx, _)| *idx == src);
+                let bmp = src_slot
+                    .and_then(|pos| pos.checked_sub(start))
+                    .and_then(|pos| a.app_icons.get(pos))
+                    .and_then(|b| b.as_ref());
+                if let Some(bmp) = bmp {
+                    g.draw_bitmap(bmp, ic, 0.0, 0.6 * ca);
+                } else {
+                    let hue = name_color(&src_app.name);
+                    g.fill_circle(ic.cx(), ic.cy(), icon_size * 0.5, hue.fade(0.4 * ca));
+                    let letter: String = src_app.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+                    g.text(&letter, ic, if small { &f.small } else { &f.title },
+                        Color(0.0, 0.0, 0.0, 0.5 * ca), Align::Center);
+                }
+                let name_y = ic.y + ic.h + if small { 1.0 } else { 4.0 };
+                g.text(&src_app.name, Rect::new(rect.x + 4.0, name_y, rect.w - 8.0, rect.y + rect.h - name_y - 3.0),
+                    &f.tiny, T1.fade(0.85 * ca), Align::Center);
+            }
+            continue;
+        };
         let act = Act::Launch(i);
         hits.push(Hit { r: rect, act });
         let remove_size = if small { 16.0 } else { 19.0 };
@@ -1334,7 +1522,7 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         let over = hot(a, act) || hot(a, xact);
         let k = hot_k(a, act).max(hot_k(a, xact));
         g.fill_rrect(rect, if small { 10.0 } else { 13.0 }, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
-        let icon_y = rect.y + if small { 5.0 } else { 10.0 };
+        let icon_y = rect.y + if small { 4.0 } else { 8.0 };
         let ic = Rect::new(rect.cx() - icon_size * 0.5, icon_y, icon_size, icon_size);
         if a.reorder_target(act) { g.stroke_rrect(rect,10.0,a.accent.fade(ca),1.5); }
         if crate::hotkey::Hotkey::is_target(&e.target) && a.app_icons.get(slot).is_none_or(Option::is_none) {
@@ -1352,8 +1540,8 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
                 }
             }
         }
-        let name_y = ic.y + ic.h + if small { 1.0 } else { 6.0 };
-        g.text(&e.name, Rect::new(rect.x + 4.0, name_y, rect.w - 8.0, rect.y + rect.h - name_y - 4.0),
+        let name_y = ic.y + ic.h + if small { 1.0 } else { 4.0 };
+        g.text(&e.name, Rect::new(rect.x + 4.0, name_y, rect.w - 8.0, rect.y + rect.h - name_y - 3.0),
             &f.tiny, T2.fade(ca), Align::Center);
         if over {
             // unpin
@@ -1363,10 +1551,17 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
     if a.grid_items().next().is_none() {
         let error = crate::store::apps_error();
-        g.text(error.as_deref().unwrap_or(if a.grid_filter.is_empty() {"暂无固定应用"}else{"没有匹配的应用"}), Rect::new(PANEL_X, 132.0, PANEL_W, if error.is_some() {68.0}else{34.0}),
+        let empty = if !a.grid_filter.is_empty() {
+            "没有匹配的应用"
+        } else if a.app_tag.is_some() {
+            "该标签下暂无应用"
+        } else {
+            "暂无固定应用"
+        };
+        g.text(error.as_deref().unwrap_or(empty), Rect::new(PANEL_X, 132.0, PANEL_W, if error.is_some() {68.0}else{34.0}),
             &f.body, T2.fade(ca), Align::Center);
     }
-    let track = Rect::new(583.0, PANEL_HEAD.y, 11.0, PANEL_BODY_END - PANEL_HEAD.y);
+    let track = Rect::new(583.0, APP_GRID_Y, 11.0, PANEL_BODY_END - APP_GRID_Y);
     if let Some(thumb) = a.apps_thumb(track) {
         draw_scrollbar(a, ca, hits, Act::AppGridScroll, track, thumb);
     }

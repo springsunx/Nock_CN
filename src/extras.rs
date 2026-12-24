@@ -172,8 +172,12 @@ fn browsers() -> Vec<String> {
     }
     out
 }
+#[cfg(test)]
 pub fn edit_app(hwnd: HWND, old: Option<&AppEntry>) -> Option<AppEntry> {
-    let blank = AppEntry { name: String::new(), target: String::new(), args: String::new(), icon: String::new() };
+    edit_app_with_tags(hwnd, old, &[], &[])
+}
+pub fn edit_app_with_tags(hwnd: HWND, old: Option<&AppEntry>, default_tags: &[String], available_tags: &[String]) -> Option<AppEntry> {
+    let blank = AppEntry { name: String::new(), target: String::new(), args: String::new(), icon: String::new(), tags: Vec::new() };
     let e = old.unwrap_or(&blank);
     let via_browser = is_web(e.args.trim_matches('"')) && e.target.to_lowercase().ends_with(".exe");
     let web = old.is_none() || via_browser || (is_web(&e.target) && e.args.is_empty());
@@ -188,12 +192,14 @@ pub fn edit_app(hwnd: HWND, old: Option<&AppEntry>) -> Option<AppEntry> {
     };
     let mut fields = fields;
     fields.push(forms::text("自定义图标", &e.icon).icon_file());
+    let initial_tags: Vec<String> = if old.is_some() { e.tags.clone() } else { default_tags.to_vec() };
+    fields.push(forms::Field::tags("标签", &initial_tags, available_tags));
     let v = forms::edit(
         hwnd,
         if old.is_none() { "添加网址" } else { "编辑应用" },
         if web { '\u{E71B}' } else { '\u{ECAA}' },
         fields,
-        "支持 ICO、PNG、EXE 和 ICL。相对路径从 Nock.exe 所在目录开始。",
+        "图标支持 ICO、PNG、EXE 和 ICL，相对路径从 Nock.exe 所在目录开始。标签支持拼音查找，输入新名称按 Enter 创建。",
         |v| {
             if v[0].is_empty()
                 || v[0].starts_with('#')
@@ -217,7 +223,8 @@ pub fn edit_app(hwnd: HWND, old: Option<&AppEntry>) -> Option<AppEntry> {
             {
                 return Some("请输入有效的快捷键，例如 hotkey:Ctrl+Alt+K");
             }
-            crate::icons::Location::validate(&v[3]).err()
+            crate::icons::Location::validate(&v[3]).err()?;
+            crate::store::parse_tags(&v[4]).err()
         },
     )?;
     let (target, args) = if web && v[2] != "系统默认" {
@@ -226,7 +233,8 @@ pub fn edit_app(hwnd: HWND, old: Option<&AppEntry>) -> Option<AppEntry> {
         (v[1].trim_matches('"').into(), if web { String::new() } else { v[2].clone() })
     };
     let icon = crate::icons::Location::parse(&v[3]).map_or_else(String::new, |loc| loc.stored());
-    Some(AppEntry { name: v[0].clone(), target, args, icon })
+    let tags = crate::store::parse_tags(&v[4]).ok()?;
+    Some(AppEntry { name: v[0].clone(), target, args, icon, tags })
 }
 pub fn extension(path: &str) -> String {
     Path::new(path).extension().unwrap_or_default().to_string_lossy().to_lowercase()

@@ -294,7 +294,7 @@ mod tests {
             target: "hotkey:Ctrl+K".into(),
             args: String::new(),
             icon: png.to_string_lossy().into_owned(),
-        };
+        tags: Vec::new(), };
         let mut app = App::new(HWND::default(), 1.).unwrap();
         app.apps = vec![entry.clone()];
         app.load_app_icons();

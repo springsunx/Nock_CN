@@ -5,7 +5,7 @@ use windows::{
 };
 
 mod style;
-use windows::Win32::{Graphics::Gdi::InvalidateRect, UI::Input::KeyboardAndMouse::EnableWindow};
+use windows::Win32::{Graphics::Gdi::InvalidateRect, UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus}};
 #[derive(Clone, Copy)]
 enum Accessory {
     File,
@@ -18,9 +18,19 @@ pub struct Field {
     choices: Vec<String>,
     accessory: Option<Accessory>,
     enabled_for: Option<(usize, usize)>,
+    /// Multi-select tag editor: chips + "添加标签..." input with pinyin suggestions.
+    tags: bool,
+    tag_selected: Vec<String>,
+    tag_options: Vec<String>,
+}
+pub(super) struct TagState {
+    pub(super) field: usize,
+    pub(super) selected: Vec<String>,
+    pub(super) open: bool,
+    pub(super) highlight: usize,
 }
 pub fn text(label: &'static str, value: &str) -> Field {
-    Field { toggle: false, label, value: value.into(), choices: vec![], accessory: None, enabled_for: None }
+    Field { toggle: false, label, value: value.into(), choices: vec![], accessory: None, enabled_for: None, tags: false, tag_selected: vec![], tag_options: vec![] }
 }
 impl Field {
     pub fn file(mut self) -> Self {
@@ -39,6 +49,20 @@ impl Field {
         self.choices = values;
         self
     }
+    /// A multi-select tag field with existing options; new names can be typed.
+    pub fn tags(label: &'static str, selected: &[String], options: &[String]) -> Self {
+        Field {
+            toggle: false,
+            label,
+            value: selected.join("|"),
+            choices: vec![],
+            accessory: None,
+            enabled_for: None,
+            tags: true,
+            tag_selected: selected.to_vec(),
+            tag_options: options.to_vec(),
+        }
+    }
 }
 pub fn toggle(label: &'static str, on: bool) -> Field {
     let mut f = text(label, if on { "开启" } else { "关闭" });
@@ -47,7 +71,7 @@ pub fn toggle(label: &'static str, on: bool) -> Field {
 }
 impl Field {
     fn editable(&self) -> bool {
-        !self.toggle && (self.accessory.is_some() || self.choices.is_empty())
+        !self.toggle && (self.tags || self.accessory.is_some() || self.choices.is_empty())
     }
 }
 enum Panel {
@@ -62,6 +86,7 @@ struct Form<'a> {
     view: Option<style::View>,
     panel: Option<Panel>,
     fields: Vec<Field>,
+    tag_states: std::cell::RefCell<Vec<TagState>>,
     validate: &'a dyn Fn(&[String]) -> Option<&'static str>,
     result: Option<Vec<String>>,
 }
@@ -111,8 +136,16 @@ fn dialog(
     validate: &dyn Fn(&[String]) -> Option<&'static str>,
     panel: Option<Panel>,
 ) -> Option<Vec<String>> {
-    let mut form =
-        Form { panel, title, icon, hint, error: Default::default(), view: None, fields, validate, result: None };
+    let tag_states = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.tags)
+        .map(|(i, f)| TagState { field: i, selected: f.tag_selected.clone(), open: false, highlight: 0 })
+        .collect();
+    let mut form = Form {
+        panel, title, icon, hint, error: Default::default(), view: None, fields,
+        tag_states: std::cell::RefCell::new(tag_states), validate, result: None,
+    };
     let style = WS_POPUP.0 | WS_CLIPCHILDREN.0 | (DS_SETFONT | DS_CENTER) as u32;
     let mut t = Template(vec![style as u16, (style >> 16) as u16, 0, 0, 0, 0, 0, 280, 160, 0, 0]);
     t.string(title);
@@ -230,7 +263,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
         }
         let form = &*p;
         for (i, f) in form.fields.iter().enumerate() {
-            if f.editable() {
+            if f.tags {
+                if let Ok(ctrl) = GetDlgItem(Some(h), 100 + i as i32) {
+                    let cue: Vec<u16> = "添加标签...".encode_utf16().chain([0]).collect();
+                    SendMessageW(ctrl, 0x1501, Some(WPARAM(0)), Some(LPARAM(cue.as_ptr() as isize)));
+                }
+            } else if f.editable() {
                 let _ = SetDlgItemTextW(h, 100 + i as i32, &HSTRING::from(&f.value));
             }
         }
@@ -310,6 +348,32 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
     let id = (w.0 & 0xffff) as i32;
     let code = (w.0 >> 16) as u32;
     if code != 0 {
+        if (100..200).contains(&id) {
+            let fi = (id - 100) as usize;
+            if form.fields.get(fi).is_some_and(|f| f.tags) {
+                if let Some(state) = form.tag_states.borrow_mut().iter_mut().find(|s| s.field == fi) {
+                    match code {
+                        EN_CHANGE | EN_SETFOCUS => {
+                            state.open = true;
+                            state.highlight = 0;
+                        }
+                        EN_KILLFOCUS => state.open = false,
+                        _ => {}
+                    }
+                }
+                if matches!(code, EN_CHANGE | EN_SETFOCUS | EN_KILLFOCUS) {
+                    style::tag_sync(h, fi);
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
+                return 0;
+            }
+        }
+        if code == EN_SETFOCUS {
+            for state in form.tag_states.borrow_mut().iter_mut() {
+                state.open = false;
+            }
+            let _ = InvalidateRect(Some(h), None, false);
+        }
         if matches!(code, EN_CHANGE | EN_KILLFOCUS)
             && (100..200).contains(&id)
             && matches!(form.fields.get((id - 100) as usize).and_then(|f| f.accessory), Some(Accessory::Icon))
@@ -326,15 +390,41 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
         }
         return 0;
     }
+    let focused_tag = || {
+        let focus = GetFocus();
+        form.fields.iter().enumerate().find_map(|(i, f)| {
+            (f.tags && GetDlgItem(Some(h), 100 + i as i32).ok() == Some(focus)).then_some(i)
+        })
+    };
     match id {
         1 => {
+            // Enter while the tag input is focused adds the tag instead of
+            // triggering the default 保存 button. (Clicking 保存 moves focus to
+            // the button, so it still saves and commits any pending tag text.)
+            if let Some(field) = focused_tag() {
+                if style::tag_return(h, form, field) {
+                    return 1;
+                }
+            }
+            for (i, f) in form.fields.iter().enumerate() {
+                if f.tags {
+                    let _ = style::tag_return(h, form, i);
+                }
+            }
             let values: Vec<_> = match &form.panel {
                 Some(Panel::Time(picker)) => vec![picker.text()],
                 Some(Panel::Icons(grid)) => {
                     let Some(selected) = grid.selection() else { return 1 };
                     vec![selected]
                 }
-                None => (0..form.fields.len()).map(|i| value(h, 100 + i as i32)).collect(),
+                None => (0..form.fields.len()).map(|i| {
+                    if form.fields[i].tags {
+                        form.tag_states.borrow().iter().find(|s| s.field == i)
+                            .map(|s| s.selected.join("|")).unwrap_or_default()
+                    } else {
+                        value(h, 100 + i as i32)
+                    }
+                }).collect(),
             };
             if let Some(error) = (form.validate)(&values) {
                 #[cfg(test)]
@@ -350,6 +440,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
             let _ = EndDialog(h, 1);
         }
         2 | 3 => {
+            if id == 2 {
+                if let Some(field) = focused_tag() {
+                    if style::tag_escape(h, form, field) {
+                        return 1;
+                    }
+                }
+            }
             let _ = EndDialog(h, 0);
         }
         100..=199 => choose(h, form, id),
@@ -461,7 +558,7 @@ fn native_fields_round_trip() {
         target: r"C:\Windows\notepad.exe".into(),
         args: String::new(),
         icon: String::new(),
-    };
+    tags: Vec::new(), };
     assert_eq!(crate::extras::edit_app(h, Some(&app)).unwrap().target, app.target);
     {
         let gfx = crate::gfx::Gfx::new(64, 64, 1.).unwrap();
@@ -513,7 +610,7 @@ fn icon_library_round_trip() {
         target: r"C:\Windows\notepad.exe".into(),
         args: String::new(),
         icon: path.to_string_lossy().into_owned(),
-    };
+    tags: Vec::new(), };
     let result = crate::extras::edit_app(HWND::default(), Some(&entry)).unwrap();
     assert_eq!(result.icon, format!("{raw},25"));
     let mut shortcut = result.clone();

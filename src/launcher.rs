@@ -4004,7 +4004,7 @@ mod tests {
         let icon = root.join("custom.png");
         std::fs::copy("assets/icon256.png", &icon).unwrap();
         let launcher = app.launcher.as_mut().unwrap();
-        launcher.apps = vec![store::AppEntry { name: "固定程序".into(), target: "hotkey:Ctrl+K".into(), args: String::new(), icon: icon.to_string_lossy().into_owned() }];
+        launcher.apps = vec![store::AppEntry { name: "固定程序".into(), target: "hotkey:Ctrl+K".into(), args: String::new(), icon: icon.to_string_lossy().into_owned(), tags: Vec::new() }];
         launcher.results = vec!["固定程序".into()];
         launcher.run_src = vec![run::Src::App(0)];
         launcher.gfx = Some(Gfx::new(580, 500, 1.).unwrap());
@@ -4275,7 +4275,7 @@ mod tests {
 
     #[test]
     fn removed_app_name_can_be_forgotten_from_run_history() {
-        let app = store::AppEntry { name: "文件管理".into(), target: "TOTALCMD64.EXE".into(), args: String::new(), icon: String::new() };
+        let app = store::AppEntry { name: "文件管理".into(), target: "TOTALCMD64.EXE".into(), args: String::new(), icon: String::new(), tags: Vec::new() };
         let mut h = vec!["文件管理".to_string(), "cmd /k ver".to_string()];
         // While pinned, the history line stands for the app; once forgotten it is gone.
         assert_eq!(run::suggest("", &h, &[], &[app])[0], ("文件管理".into(), run::Src::App(0)));
@@ -4376,7 +4376,7 @@ mod tests {
 
     #[test]
     fn run_lists_and_resolves_pinned_apps() {
-        let app = |name: &str, target: &str| store::AppEntry { name: name.into(), target: target.into(), args: String::new(), icon: String::new() };
+        let app = |name: &str, target: &str| store::AppEntry { name: name.into(), target: target.into(), args: String::new(), icon: String::new(), tags: Vec::new() };
         let apps = vec![
             app("记事本", "notepad.exe"),
             app("浏览器", "https://www.google.com"),
@@ -4414,6 +4414,7 @@ mod tests {
                 target: format!("app{i}.exe"),
                 args: String::new(),
                 icon: String::new(),
+                tags: Vec::new(),
             })
             .collect();
         let rows = run::suggest("", &[], &[], &apps);
@@ -4453,7 +4454,7 @@ mod tests {
         );
         let quick_row = quick::row("= 4", "计算器  ·  ↵ 复制", "\u{E8EF}", "copy:4");
         assert_eq!(labels(&quick_row), ("= 4".into(), "计算器  ·  ↵ 复制".into()));
-        let app = store::AppEntry { name: "记事本".into(), target: "notepad.exe".into(), args: String::new(), icon: String::new() };
+        let app = store::AppEntry { name: "记事本".into(), target: "notepad.exe".into(), args: String::new(), icon: String::new(), tags: Vec::new() };
         assert_eq!(run_labels("记事本", Some(run::Src::App(0)), &[app.clone()]), ("记事本".into(), "应用  ·  notepad.exe".into()));
         assert_eq!(run_labels("记事本", Some(run::Src::App(1)), &[app]), ("记事本".into(), "应用".into()));
         assert_eq!(run_labels("cmd", Some(run::Src::Known(0)), &[]), ("cmd".into(), "命令提示符".into()));

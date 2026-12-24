@@ -291,7 +291,7 @@ mod tests {
         assert!(Location::validate(exe).unwrap_err().contains("路径过长"));
         assert!(custom_bitmap(&gfx,exe).is_none());
         let target=std::env::current_exe().unwrap().to_string_lossy().into_owned();
-        let key=crate::icon_work::Key::app(&crate::store::AppEntry {name:"长路径图标".into(),target,args:String::new(),icon:exe.into()});
+        let key=crate::icon_work::Key::app(&crate::store::AppEntry {name:"长路径图标".into(),target,args:String::new(),icon:exe.into(),tags:Vec::new()});
         let tile=crate::icon_work::load(vec![key]).pop().unwrap();
         assert!(tile.warning.unwrap().contains("路径过长"));
         assert!(tile.image.is_some(),"a failed custom icon must fall back to the application's icon");

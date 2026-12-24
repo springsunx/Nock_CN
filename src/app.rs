@@ -307,6 +307,8 @@ pub enum Act {
     AppAdd,
     AppPick(usize),
     AppUnpin(usize),
+    /// Apps tab: select all (0) or the n-th tag
+    AppTagTab(usize),
     AppDone,
     AppSearch,
     AppGridScroll,
@@ -607,6 +609,12 @@ pub struct App {
 
     // launcher
     pub apps: Vec<AppEntry>,
+    /// Tag names in tab order (also kept in apps.txt as `[tag]` sections).
+    pub app_tags: Vec<String>,
+    /// Selected tag tab: None = 全部, Some(index) = app_tags[index].
+    pub app_tag: Option<usize>,
+    /// Horizontal scroll of the app tag bar, in logical pixels.
+    pub app_tag_scroll: f32,
     pub app_icons: Vec<Option<ID2D1Bitmap>>,
     icon_jobs: icon_jobs::Jobs,
 
@@ -752,6 +760,8 @@ impl App {
         let max_h = ((TALL_EXP_H + MARGIN) * scale).ceil() as i32 + 2;
         let gfx = Gfx::new(max_w, max_h, scale)?;
         let cfg = store::load_config();
+        let (apps, app_tags) = store::load_apps_with_tags();
+        let app_tag = if cfg.app_tag_tab.is_empty() { None } else { app_tags.iter().position(|t| *t == cfg.app_tag_tab) };
         let collapsed_height=if cfg.top_bar {crate::bar::BAR_H}else{COL_H};
         let page = cfg.tab_order.iter().copied().find(|p| p.visible(cfg.hidden_tabs)).unwrap_or(Page::Media);
         let mut a = App {
@@ -849,7 +859,10 @@ impl App {
             clip_scroll: 0,
             cal_off: 0,
             ignore_clip: None,
-            apps: store::load_apps(),
+            apps,
+            app_tags,
+            app_tag,
+            app_tag_scroll: 0.0,
             app_icons: Vec::new(),
             icon_jobs: Default::default(),
             timer_total_s: 25 * 60,
@@ -2318,7 +2331,9 @@ impl App {
         if let Some(act) = action {
             if matches!(act,Act::ClipItem(_) | Act::PicturePreview(_)) {
                 self.press_clip(act,x,y);
-            } else if matches!(act,Act::Launch(_) | Act::TodoEdit(_)) {
+            } else if matches!(act, Act::Launch(_) | Act::TodoEdit(_))
+                || matches!(act, Act::AppTagTab(tab) if tab > 0)
+            {
                 if self.entry_search { self.finish_entry(true,false); }
                 self.drag=Some(Drag::Reorder{source:act,x,y,moved:false});
                 unsafe { SetCapture(self.hwnd); }
@@ -2427,6 +2442,13 @@ impl App {
             return;
         }
         self.apply_drag(x, y);
+        // Compute the tag insertion slot before `drag` is taken out.
+        let tag_drop = match self.drag {
+            Some(Drag::Reorder { source: Act::AppTagTab(_), moved: true, .. }) => {
+                Some(crate::ui::app_tag_drop_index(self, x))
+            }
+            _ => None,
+        };
         let Some(d) = self.drag.take() else { return };
         let restore_focus = std::mem::take(&mut self.drag_temporary_focus);
         match d {
@@ -2443,6 +2465,8 @@ impl App {
                 self.kill_timer(T_CONTROL_SORT);
                 let target=if matches!(source, Act::TodoEdit(_)) && moved {
                     self.todo_sort.take().and_then(|sort| sort.target.map(Act::TodoEdit))
+                } else if let Some(slot) = tag_drop {
+                    Some(Act::AppTagTab(slot + 1))
                 } else { self.hit_at(x,y) };
                 unsafe { let _=ReleaseCapture(); }
                 if moved {self.reorder(source,target);}
@@ -2590,7 +2614,16 @@ impl App {
                 self.render();
             }
         } else if self.page == Page::Apps && self.hotkey_editor.is_none() && !self.apps_drop_hover {
-            if delta != 0 {
+            if crate::ui::app_tag_bar_y(y) {
+                if delta != 0 {
+                    let max = crate::ui::app_tag_scroll_max(self);
+                    let next = (self.app_tag_scroll - delta.signum() as f32 * 40.0).clamp(0.0, max);
+                    if next != self.app_tag_scroll {
+                        self.app_tag_scroll = next;
+                        self.render();
+                    }
+                }
+            } else if delta != 0 {
                 let rows = (delta.unsigned_abs() as usize / 120).max(1);
                 let row = if delta < 0 { self.app_grid_row.saturating_add(rows) }
                     else { self.app_grid_row.saturating_sub(rows) };
@@ -2999,7 +3032,21 @@ impl App {
                 let item = self.app_view().get(i).map(|(n, id)| (n.clone(), id.clone()));
                 if let Some((name, id)) = item {
                     let target = format!("shell:AppsFolder\\{id}");
-                    self.pin_apps([AppEntry { icon: String::new(), name, target, args: String::new() }]);
+                    let tags = self.default_app_tags();
+                    self.pin_apps([AppEntry { icon: String::new(), name, target, args: String::new(), tags }]);
+                }
+            }
+            Act::AppTagTab(tab) => {
+                let next = if tab == 0 { None } else if tab - 1 < self.app_tags.len() { Some(tab - 1) } else { None };
+                if self.entry_search {
+                    self.finish_entry(false, false);
+                }
+                if self.app_tag != next || !self.grid_filter.is_empty() {
+                    self.app_tag = next;
+                    self.grid_filter.clear();
+                    self.app_grid_row = 0;
+                    self.load_app_icons();
+                    self.sync_active_tag_cfg();
                 }
             }
             Act::AppUnpin(i) => {
@@ -3676,18 +3723,26 @@ impl App {
     }
 
     fn update_apps(&mut self, apps: Vec<AppEntry>) -> bool {
-        if let Err(error) = store::save_apps(&apps) {
+        if let Err(error) = store::save_apps_with_tags(&apps, &self.app_tags) {
             self.buddy_say(&format!("无法保存固定应用：{error}"), 5000);
             return false;
         }
+        let old_apps = std::mem::replace(&mut self.apps, apps);
         // A removed (or renamed) pinned app must not linger in the Run history.
-        for old in &self.apps {
-            if !apps.iter().any(|a| a.name.eq_ignore_ascii_case(&old.name)) {
+        for old in &old_apps {
+            if !self.apps.iter().any(|a| a.name.eq_ignore_ascii_case(&old.name)) {
                 crate::launcher::forget_run_history(&old.name);
             }
         }
-        let added = apps.len() > self.apps.len();
-        self.apps = apps;
+        let added = self.apps.len() > old_apps.len();
+        // Saving fully merges `[tag]` sections; reload so in-memory order and
+        // tag order always match what is on disk.
+        let (loaded, tags) = store::load_apps_with_tags();
+        self.apps = loaded;
+        self.app_tags = tags;
+        if self.app_tag.is_some_and(|i| i >= self.app_tags.len()) {
+            self.app_tag = None;
+        }
         if added {self.grid_filter.clear();}
         let max = self.max_app_grid_row();
         self.app_grid_row = if added { max } else { self.app_grid_row.min(max) };
@@ -3776,6 +3831,7 @@ impl App {
     }
 
     fn save_hotkey(&mut self) -> bool {
+        let default_tags = self.default_app_tags();
         let Some(form) = &self.hotkey_editor else { return false };
         let chord = String::from_utf16_lossy(&form.fields[0]);
         let name = String::from_utf16_lossy(&form.fields[1]).replace('|', " ");
@@ -3786,7 +3842,7 @@ impl App {
                     "这个快捷键已经固定"
                 } else {
                     let name = if name.trim().is_empty() { hotkey.label() } else { name.trim().to_owned() };
-                    if self.pin_apps([AppEntry { icon: String::new(), name, target: hotkey.target(), args: String::new() }]) {
+                    if self.pin_apps([AppEntry { icon: String::new(), name, target: hotkey.target(), args: String::new(), tags: default_tags }]) {
                         return true;
                     }
                     "无法保存快捷键"
@@ -4148,13 +4204,14 @@ impl App {
 
     pub fn on_file_drop(&mut self, target: Page, paths: Vec<String>) -> bool {
         let added = if target == Page::Apps {
-            let entries = paths.into_iter().filter_map(|target| {
+            let tags = self.default_app_tags();
+            let entries = paths.into_iter().filter_map(move |target| {
                 let path = std::path::Path::new(&target);
                 if !crate::shelf::is_app_path(&target) || !path.is_file() {
                     return None;
                 }
                 let name = path.file_stem()?.to_str()?.to_owned();
-                Some(AppEntry { icon: String::new(), name, target, args: String::new() })
+                Some(AppEntry { icon: String::new(), name, target, args: String::new(), tags: tags.clone() })
             });
             let added = self.pin_apps(entries);
             if added && self.picking {
@@ -4469,7 +4526,12 @@ impl App {
     }
 
     pub fn reload_apps(&mut self) {
-        self.apps = store::load_apps();
+        let (apps, tags) = store::load_apps_with_tags();
+        self.apps = apps;
+        self.app_tags = tags;
+        if self.app_tag.is_some_and(|i| i >= self.app_tags.len()) {
+            self.app_tag = None;
+        }
         if let Some(error) = store::apps_error() { self.buddy_say(&error,5000); }
         self.app_grid_row = self.app_grid_row.min(self.max_app_grid_row());
         self.load_app_icons();
@@ -4953,7 +5015,7 @@ mod preview {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
         let mut a = App::new(HWND::default(), 1.0).unwrap();
         let entries = (0..36).map(|i| AppEntry { icon: String::new(),
-            name: format!("应用 {i}"), target: format!("test-app-{i}.exe"), args: String::new(),
+            name: format!("应用 {i}"), target: format!("test-app-{i}.exe"), args: String::new(), tags: Vec::new(),
         });
         assert!(a.pin_apps(entries));
         assert_eq!(store::load_apps().len(), a.apps.len());
@@ -6401,8 +6463,8 @@ mod preview {
         };
         a.page=Page::Apps;
         let image=std::env::current_dir().unwrap().join("assets/icon256.png").to_string_lossy().to_string();
-        let entry=AppEntry{name:"在线监控".into(),target:"browser.exe".into(),args:"http://192.0.2.1:8080/".into(),icon:image.clone()};
-        let key=AppEntry{name:"快捷键".into(),target:"hotkey:Ctrl+Alt+K".into(),args:String::new(),icon:String::new()};
+        let entry=AppEntry{name:"在线监控".into(),target:"browser.exe".into(),args:"http://192.0.2.1:8080/".into(),icon:image.clone(),tags:Vec::new()};
+        let key=AppEntry{name:"快捷键".into(),target:"hotkey:Ctrl+Alt+K".into(),args:String::new(),icon:String::new(),tags:Vec::new()};
         assert!(a.update_apps(vec![key,entry]));
         drag(&mut a,Act::Launch(0),Act::Launch(1));
         assert!(a.pending_hotkey.is_none()&&a.expanded);
@@ -6537,7 +6599,7 @@ mod preview {
         app.stats = Some((23, 61));
         app.todos = (0..24).map(|i| Todo { text: format!("测试待办 {i}"), done: i % 3 == 0, schedule: Default::default() }).collect();
         app.clips = (0..24).map(|i| format!("测试剪贴板内容 {i}")).collect();
-        app.apps = (0..24).map(|i| AppEntry { name: format!("工具 {i}"), target: "hotkey:Ctrl+K".into(), args: String::new(), icon: String::new() }).collect();
+        app.apps = (0..24).map(|i| AppEntry { name: format!("工具 {i}"), target: "hotkey:Ctrl+K".into(), args: String::new(), icon: String::new(), tags: Vec::new() }).collect();
         fn measure(app: &mut App, name: &str, w: f32, h: f32) {
             let mut times = Vec::with_capacity(128);
             for frame in 0..144 {
@@ -7069,7 +7131,7 @@ mod preview {
             name: "Win+V".into(),
             target: "hotkey:Win+V".into(),
             args: String::new(),
-        });
+        tags: Vec::new(), });
         page_shot(&a, "apps_with_hotkey");
         a.apps.pop();
         // Todo: typing and completing a task
