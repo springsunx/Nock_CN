@@ -369,6 +369,8 @@ pub enum Act {
     ControlSettings,
     ControlCard(ControlCard),
     ControlGrip(ControlCard),
+    /// Top-right corner of the Recycle Bin card: open the Recycle Bin window.
+    RecycleOpen,
     ControlReset,
     MicrophoneMute,
     AudioSettings,
@@ -2213,6 +2215,8 @@ impl App {
             Some(Act::MicrophoneMute) => Some("切换默认输入与默认通话输入的静音状态"),
             Some(Act::OutputPick(_)) => Some("选择音频设备"),
             Some(Act::ControlCard(ControlCard::AudioOutput)) => Some("在当前面板选择耳机或扬声器，不改变通话设备"),
+            Some(Act::ControlCard(ControlCard::Recycle)) => Some("点击清空回收站，需确认"),
+            Some(Act::RecycleOpen) => Some("打开回收站"),
             Some(Act::ControlCard(card)) if card.opens_window() => Some("打开 Windows 窗口或系统对话框"),
             Some(Act::ShelfPin(i)) => self.shelf.get(i).map(|path| {
                 if self.shelf_pins.contains(path) { "取消固定" } else { "固定到顶部" }
@@ -3032,6 +3036,7 @@ impl App {
             Act::ControlCard(ControlCard::Screenshot) => self.do_act(Act::Quick(2), x),
             Act::ControlCard(ControlCard::Installed) => sys::open("ms-settings:appsfeatures", ""),
             Act::ControlCard(ControlCard::Recycle) => self.recycle(),
+            Act::RecycleOpen => sys::open("shell:RecycleBinFolder", ""),
             Act::ControlCard(ControlCard::Desktop) => self.run_desktop_layout(false),
             Act::ControlCard(ControlCard::Topmost) => self.toggle_control_topmost(),
             Act::ControlCard(ControlCard::ShowDesktop) => self.show_control_desktop(),
@@ -6054,6 +6059,8 @@ mod preview {
         app.recycle_available = Some(false);
         app.render();
         assert!(app.rect_of(Act::ControlCard(ControlCard::Recycle)).is_none());
+        let open = app.rect_of(Act::RecycleOpen).expect("corner icon opens the Recycle Bin");
+        assert_eq!(app.hit_at(open.cx(), open.cy()), Some(Act::RecycleOpen));
         let click = |app: &mut App, act| {
             let r = app.rect_of(act).unwrap();
             app.on_lbutton_down(r.cx() as i32, r.cy() as i32);

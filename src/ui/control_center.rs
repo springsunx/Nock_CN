@@ -148,8 +148,17 @@ fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
     let d = card.definition().unwrap();
     let act = Act::ControlCard(card);
     let usable = enabled(a, card);
+    let recycle_open = card == ControlCard::Recycle;
     if usable && card != ControlCard::Screenshot {
         hits.push(Hit { r, act });
+    }
+    if recycle_open {
+        // The corner icon opens the Recycle Bin; clicking the card clears it.
+        // Keep this hit even when the bin is empty or busy.
+        hits.push(Hit {
+            r: Rect::new(r.x + r.w - 26., r.y + 1., 24., 24.),
+            act: Act::RecycleOpen,
+        });
     }
     let g = &a.gfx;
     g.fill_rrect(
@@ -235,7 +244,19 @@ fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
         T2.fade(ca),
         Align::Left,
     );
-    if external {
+    if recycle_open {
+        let hovered = hot(a, Act::RecycleOpen);
+        let icon_rect = Rect::new(r.x + r.w - 23., r.y + 4., 18., 18.);
+        if hovered {
+            g.fill_rrect(icon_rect, 6., HOVER.fade(ca));
+        }
+        g.icon(
+            '\u{E8A7}',
+            icon_rect,
+            &g.fonts.icon14,
+            (if hovered { T1 } else { T3 }).fade(ca),
+        );
+    } else if external {
         g.icon(
             '\u{E8A7}',
             Rect::new(r.x + r.w - 21., r.y + 6., 15., 15.),
