@@ -5,23 +5,40 @@ use windows::Win32::UI::Shell::{SHObjectProperties, SHOP_FILEPATH};
 impl App {
     pub fn grid_items(&self) -> impl Iterator<Item = (usize, &AppEntry)> {
         let matches = crate::shelf::name_matcher(&self.grid_filter);
-        // Typing searches all apps regardless of the active tag; otherwise the
-        // selected tag filters the grid.
-        let tag = if self.grid_filter.is_empty() {
-            self.app_tag.and_then(|i| self.app_tags.get(i)).map(String::as_str)
-        } else {
+        // Typing searches all apps regardless of the active tab; the grouped
+        // overview also covers all apps; otherwise 无标签 shows untagged apps
+        // and a tag shows apps carrying that tag.
+        let search = !self.grid_filter.is_empty();
+        let all = search || self.app_all;
+        let tag = if all {
             None
+        } else {
+            self.app_tag.and_then(|i| self.app_tags.get(i)).map(String::as_str)
         };
+        let untagged = !all && self.app_tag.is_none();
         self.apps.iter().enumerate().filter(move |(_, e)| {
-            tag.is_none_or(|tag| e.tags.iter().any(|t| t == tag))
-                && (self.grid_filter.is_empty() || matches(&e.name))
+            let in_tab = if all {
+                true
+            } else if untagged {
+                e.tags.is_empty()
+            } else {
+                tag.is_some_and(|tag| e.tags.iter().any(|t| t == tag))
+            };
+            in_tab && (!search || matches(&e.name))
         })
+    }
+    /// The grouped 全部 overview is showing (no active search filter).
+    pub fn app_grouped(&self) -> bool {
+        self.app_all && self.grid_filter.is_empty()
     }
     pub fn active_app_tag(&self) -> Option<&str> {
         self.app_tag.and_then(|i| self.app_tags.get(i)).map(String::as_str)
     }
     /// New apps added while a tag tab is selected inherit that tag.
     pub fn default_app_tags(&self) -> Vec<String> {
+        if self.app_all {
+            return Vec::new();
+        }
         self.active_app_tag().map(|tag| vec![tag.to_owned()]).unwrap_or_default()
     }
     /// Global index of the pinned app tile being dragged, once the drag has started.
@@ -42,7 +59,11 @@ impl App {
         self.cursor_x
     }
     pub(super) fn sync_active_tag_cfg(&mut self) {
-        let active = self.active_app_tag().unwrap_or("").to_owned();
+        let active = if self.app_all {
+            crate::app::APP_TAB_ALL.to_owned()
+        } else {
+            self.active_app_tag().unwrap_or("").to_owned()
+        };
         if self.cfg.app_tag_tab != active {
             self.cfg.app_tag_tab = active;
             store::save_config(&self.cfg);
@@ -247,6 +268,14 @@ impl App {
                 let mut apps = self.apps.clone();
                 move_entry(&mut apps, i, j);
                 self.update_apps(apps);
+            }
+            (Act::Launch(i), Some(Act::AppTagTab(0))) if i < self.apps.len() => {
+                // Dropping on 无标签 removes all tags from the app.
+                if !self.apps[i].tags.is_empty() {
+                    let mut apps = self.apps.clone();
+                    apps[i].tags.clear();
+                    self.update_apps(apps);
+                }
             }
             (Act::Launch(i), Some(Act::AppTagTab(tab))) if tab > 0 && i < self.apps.len() => {
                 let Some(tag) = self.app_tags.get(tab - 1).cloned() else { return };

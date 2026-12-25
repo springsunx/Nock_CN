@@ -214,6 +214,8 @@ fn parse(text: &str) -> (Vec<AppEntry>, Vec<String>, Option<String>) {
         }
     }
     let entries = canonical_entries(entries, &tags);
+    // Tags without any app are cleaned automatically.
+    tags.retain(|tag| entries.iter().any(|entry| entry.tags.iter().any(|t| t == tag)));
     let error = problems.first().map(|first| {
         if problems.len() == 1 {
             format!("apps.txt {first}")
@@ -286,12 +288,9 @@ fn serialize_with_tags(apps: &[AppEntry], tags: &[String]) -> io::Result<String>
         }
     }
     let used: Vec<&str> = entries.iter().flat_map(|e| e.tags.iter().map(String::as_str)).collect();
-    let empty: Vec<usize> = order
-        .iter()
-        .enumerate()
-        .filter(|(_, tag)| !used.iter().any(|u| *u == tag.as_str()))
-        .map(|(i, _)| i)
-        .collect();
+    // Tags without any app are not persisted.
+    order.retain(|tag| used.iter().any(|u| *u == tag.as_str()));
+    let empty: Vec<usize> = Vec::new();
     let mut output = HEADER.to_owned();
     let mut emitted_empty = vec![false; order.len()];
     let mut wrote_section = false;
@@ -547,7 +546,7 @@ mod tests {
         );
         let (entries, tags, error) = parse(source);
         assert!(error.is_none(), "{error:?}");
-        assert_eq!(tags, vec!["办公", "AI", "工具"]);
+        assert_eq!(tags, vec!["办公", "AI"]);
         assert_eq!(
             entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["Word", "Excel", "ChatGPT", "记事本", "无标签"]
@@ -561,7 +560,7 @@ mod tests {
         assert_eq!(
             saved,
             format!(
-                "{HEADER}[办公]\nWord|winword.exe||\nExcel|excel.exe||\n\n[AI]\nChatGPT|chatgpt.exe||\n\n[办公|AI]\n记事本|notepad.exe||\n\n[]\n无标签|app.exe||\n\n[工具]\n"
+                "{HEADER}[办公]\nWord|winword.exe||\nExcel|excel.exe||\n\n[AI]\nChatGPT|chatgpt.exe||\n\n[办公|AI]\n记事本|notepad.exe||\n\n[]\n无标签|app.exe||\n"
             )
         );
         let (again, tags_again, error) = parse(&saved);
@@ -572,12 +571,15 @@ mod tests {
     }
 
     #[test]
-    fn empty_tag_position_and_invalid_tag_names() {
+    fn empty_tags_are_cleaned_and_invalid_tag_names_rejected() {
         let (entries, tags, error) = parse("[工具]\n[办公]\nWord|winword.exe||\n");
         assert!(error.is_none());
-        assert_eq!(tags, vec!["工具", "办公"]);
+        assert_eq!(tags, vec!["办公"]);
         let saved = serialize_with_tags(&entries, &tags).unwrap();
-        assert!(saved.contains("[工具]\n\n[办公]\nWord|winword.exe||\n"), "{saved}");
+        assert!(!saved.contains("[工具]"), "{saved}");
+        assert!(saved.contains("[办公]\nWord|winword.exe||\n"), "{saved}");
+        let saved = serialize_with_tags(&entries, &["工具".into(), "办公".into()]).unwrap();
+        assert!(!saved.contains("[工具]"), "{saved}");
         let (_entries, _tags, error) = parse("[坏]名]\nWord|winword.exe||\n");
         assert!(error.unwrap().contains("第 1 行"));
         assert_eq!(parse_tags("办公|AI|办公").unwrap(), vec!["办公", "AI"]);

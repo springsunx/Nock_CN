@@ -1300,24 +1300,29 @@ const APP_TAG_H: f32 = 30.0;
 const APP_GRID_Y: f32 = 44.0;
 const APP_TAG_GAP: f32 = 4.0;
 
-/// Widths of the tag tabs in logical pixels: 全部, then each tag.
+/// Widths of the tag tabs in logical pixels: 无标签, then each tag.
 fn app_tag_widths(a: &App) -> Vec<f32> {
     let f = &a.gfx.fonts;
-    std::iter::once("全部")
+    std::iter::once("无标签")
         .chain(a.app_tags.iter().map(String::as_str))
         .map(|label| (a.gfx.text_width(label, &f.small) + 22.0).max(44.0))
         .collect()
 }
 
-fn app_tag_area() -> Rect {
-    Rect::new(PANEL_X, APP_TAG_Y, PANEL_W, APP_TAG_H)
+fn app_all_tab_width(a: &App) -> f32 {
+    (a.gfx.text_width("全部", &a.gfx.fonts.small) + 22.0).max(48.0)
+}
+
+fn app_tag_area(a: &App) -> Rect {
+    let all = app_all_tab_width(a);
+    Rect::new(PANEL_X, APP_TAG_Y, (PANEL_W - all - APP_TAG_GAP).max(80.0), APP_TAG_H)
 }
 
 /// Largest horizontal scroll offset of the app tag bar (0 when everything fits).
 pub(crate) fn app_tag_scroll_max(a: &App) -> f32 {
     let widths = app_tag_widths(a);
     let total: f32 = widths.iter().sum::<f32>() + APP_TAG_GAP * widths.len().saturating_sub(1) as f32;
-    (total - app_tag_area().w).max(0.0)
+    (total - app_tag_area(a).w).max(0.0)
 }
 
 /// Screen-space (panel) y-range of the app tag bar, used for wheel scrolling.
@@ -1329,7 +1334,7 @@ pub(crate) fn app_tag_bar_y(y: f32) -> bool {
 pub(crate) fn app_tag_drop_index(a: &App, cursor_x: f32) -> usize {
     let Some(from) = a.dragging_app_tag() else { return 0 };
     let widths = app_tag_widths(a);
-    let area = app_tag_area();
+    let area = app_tag_area(a);
     let total: f32 = widths.iter().sum::<f32>() + APP_TAG_GAP * widths.len().saturating_sub(1) as f32;
     let offset = a.app_tag_scroll.clamp(0.0, (total - area.w).max(0.0));
     let mut x = area.x - offset + widths[0] + APP_TAG_GAP;
@@ -1348,7 +1353,7 @@ pub(crate) fn app_tag_drop_index(a: &App, cursor_x: f32) -> usize {
 fn page_apps_tags(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
-    let area = app_tag_area();
+    let area = app_tag_area(a);
     let widths = app_tag_widths(a);
     let total: f32 = widths.iter().sum::<f32>() + APP_TAG_GAP * widths.len().saturating_sub(1) as f32;
     let max_scroll = (total - area.w).max(0.0);
@@ -1358,7 +1363,7 @@ fn page_apps_tags(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     if let Some(from) = a.dragging_app_tag() {
         let drop = app_tag_drop_index(a, a.app_tag_cursor_x());
         let mut x = area.x - offset;
-        tabs.push((Rect::new(x, APP_TAG_Y, widths[0], APP_TAG_H), Some(0), "全部".into()));
+        tabs.push((Rect::new(x, APP_TAG_Y, widths[0], APP_TAG_H), Some(0), "无标签".into()));
         x += widths[0] + APP_TAG_GAP;
         let mut slot = 0;
         for idx in 0..a.app_tags.len() {
@@ -1379,7 +1384,7 @@ fn page_apps_tags(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     } else {
         let mut x = area.x - offset;
         for (i, width) in widths.iter().enumerate() {
-            let label = if i == 0 { "全部".to_owned() } else { a.app_tags[i - 1].clone() };
+            let label = if i == 0 { "无标签".to_owned() } else { a.app_tags[i - 1].clone() };
             tabs.push((Rect::new(x, APP_TAG_Y, *width, APP_TAG_H), Some(i), label));
             x += *width + APP_TAG_GAP;
         }
@@ -1397,7 +1402,7 @@ fn page_apps_tags(a: &App, ca: f32, hits: &mut Vec<Hit>) {
                 continue;
             };
             let act = Act::AppTagTab(i);
-            let selected = if i == 0 { a.app_tag.is_none() } else { a.app_tag == Some(i - 1) };
+            let selected = if i == 0 { a.app_tag.is_none() && !a.app_all } else { !a.app_all && a.app_tag == Some(i - 1) };
             if a.reorder_target(act) {
                 g.stroke_rrect(r, 10.0, a.accent.fade(ca), 1.5);
             }
@@ -1415,6 +1420,181 @@ fn page_apps_tags(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             g.text(&label, r, &f.small, (if selected { T1 } else { T2 }).fade(ca), Align::Center);
         }
     });
+    // 全部 is fixed at the right edge and opens the grouped overview.
+    let all_w = app_all_tab_width(a);
+    let all_rect = Rect::new(PANEL_X + PANEL_W - all_w, APP_TAG_Y, all_w, APP_TAG_H);
+    hits.push(Hit { r: all_rect, act: Act::AppAll });
+    if a.app_all {
+        g.fill_rrect(all_rect, 10.0, a.accent.fade(0.22 * ca));
+        g.fill_rrect(Rect::new(all_rect.x + 8.0, all_rect.y + all_rect.h - 4.0, all_rect.w - 16.0, 2.0), 1.0, a.accent.fade(ca));
+    } else if hot(a, Act::AppAll) {
+        g.fill_rrect(all_rect, 10.0, HOVER.fade(ca));
+    }
+    g.text("全部", all_rect, &f.small, (if a.app_all { T1 } else { T2 }).fade(ca), Align::Center);
+}
+
+fn app_all_sections(a: &App) -> Vec<(String, Vec<(usize, &AppEntry)>)> {
+    let mut sections = Vec::new();
+    let untagged: Vec<_> = a.apps.iter().enumerate().filter(|(_, e)| e.tags.is_empty()).collect();
+    if !untagged.is_empty() {
+        sections.push(("无标签".to_owned(), untagged));
+    }
+    for tag in &a.app_tags {
+        let apps: Vec<_> = a.apps.iter().enumerate().filter(|(_, e)| e.tags.iter().any(|t| t == tag)).collect();
+        if !apps.is_empty() {
+            sections.push((tag.clone(), apps));
+        }
+    }
+    sections
+}
+
+const APP_GROUP_HEAD: f32 = 22.0;
+const APP_GROUP_GAP: f32 = 10.0;
+
+fn app_all_total_height(a: &App) -> f32 {
+    let small = a.cfg.app_small_icons;
+    let (cols, _) = a.app_grid_shape();
+    let (th, row_gap) = if small { (47.0, 5.0) } else { (70.0, 6.0) };
+    let mut height = 0.0;
+    for (_, apps) in app_all_sections(a) {
+        let rows = apps.len().div_ceil(cols) as f32;
+        height += APP_GROUP_HEAD + rows * th + (rows - 1.0) * row_gap + APP_GROUP_GAP;
+    }
+    if height > 0.0 {
+        height -= APP_GROUP_GAP;
+    }
+    height
+}
+
+/// Largest vertical scroll offset of the grouped 全部 overview.
+pub(crate) fn app_all_scroll_max(a: &App) -> f32 {
+    let view = PANEL_BODY_END - APP_GRID_Y;
+    (app_all_total_height(a) - view).max(0.0)
+}
+
+fn clip_rect(r: Rect, clip: Rect) -> Option<Rect> {
+    let x = r.x.max(clip.x);
+    let y = r.y.max(clip.y);
+    let right = (r.x + r.w).min(clip.x + clip.w);
+    let bottom = (r.y + r.h).min(clip.y + clip.h);
+    (right > x && bottom > y).then(|| Rect::new(x, y, right - x, bottom - y))
+}
+
+fn draw_grouped_tile(
+    a: &App,
+    i: usize,
+    e: &AppEntry,
+    rect: Rect,
+    bmp: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    small: bool,
+    ca: f32,
+    hits: &mut Vec<Hit>,
+    viewport: Rect,
+) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let icon_size = if small { 22.0 } else { 32.0 };
+    let act = Act::Launch(i);
+    if let Some(hr) = clip_rect(rect, viewport) {
+        hits.push(Hit { r: hr, act });
+    }
+    let remove_size = if small { 16.0 } else { 19.0 };
+    let x = Rect::new(rect.x + rect.w - remove_size - 3.0, rect.y + 3.0, remove_size, remove_size);
+    let xact = Act::AppUnpin(i);
+    if let Some(xr) = clip_rect(x, viewport) {
+        hits.push(Hit { r: xr, act: xact });
+    }
+    let over = hot(a, act) || hot(a, xact);
+    let k = hot_k(a, act).max(hot_k(a, xact));
+    g.fill_rrect(rect, if small { 10.0 } else { 13.0 }, mix(PANEL_SURFACE, HOVER, 0.5 * k).fade(ca));
+    let icon_y = rect.y + if small { 4.0 } else { 8.0 };
+    let ic = Rect::new(rect.cx() - icon_size * 0.5, icon_y, icon_size, icon_size);
+    if crate::hotkey::Hotkey::is_target(&e.target) && bmp.is_none() {
+        g.fill_circle(ic.cx(), ic.cy(), icon_size * 0.5, a.accent.fade(0.20 * ca));
+        g.icon('\u{E765}', ic, if small { &f.icon14 } else { &f.icon22 }, a.accent.fade(ca));
+    } else if let Some(bmp) = bmp {
+        g.draw_bitmap(bmp, ic, 0.0, ca);
+    } else {
+        let hue = name_color(&e.name);
+        g.fill_circle(ic.cx(), ic.cy(), icon_size * 0.5, hue.fade(ca));
+        let letter: String = e.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+        g.text(&letter, ic, if small { &f.small } else { &f.title }, Color(0.0, 0.0, 0.0, 0.75 * ca), Align::Center);
+    }
+    let name_y = ic.y + ic.h + if small { 1.0 } else { 4.0 };
+    g.text(&e.name, Rect::new(rect.x + 4.0, name_y, rect.w - 8.0, rect.y + rect.h - name_y - 3.0), &f.tiny, T2.fade(ca), Align::Center);
+    if over {
+        g.fill_circle(x.cx(), x.cy(), remove_size * 0.5 - 1.0, Color(0.0, 0.0, 0.0, 0.75 * ca));
+        g.icon('\u{E711}', x, &f.icon14, (if hot(a, xact) { Color(1.0, 0.5, 0.5, 1.0) } else { T1 }).fade(ca));
+    }
+}
+
+fn page_apps_all(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let sections = app_all_sections(a);
+    if sections.is_empty() {
+        let error = crate::store::apps_error();
+        g.text(error.as_deref().unwrap_or("暂无固定应用"), Rect::new(PANEL_X, 132.0, PANEL_W, if error.is_some() { 68.0 } else { 34.0 }),
+            &f.body, T2.fade(ca), Align::Center);
+        return;
+    }
+    let small = a.cfg.app_small_icons;
+    let (cols, _) = a.app_grid_shape();
+    let (tw, th, row_gap) = if small { (64.0, 47.0, 5.0) } else { (86.0, 70.0, 6.0) };
+    let gap = (PANEL_W - cols as f32 * tw) / (cols as f32 - 1.0);
+    let viewport = Rect::new(PANEL_X, APP_GRID_Y, PANEL_W - 18.0, PANEL_BODY_END - APP_GRID_Y);
+    let max_scroll = app_all_scroll_max(a);
+    let scroll = a.app_all_scroll.clamp(0.0, max_scroll);
+    let mut y = APP_GRID_Y - scroll;
+    g.clipped(viewport, || {
+        for (title, apps) in &sections {
+            let head = Rect::new(PANEL_X, y, viewport.w, APP_GROUP_HEAD);
+            if head.y + head.h > viewport.y && head.y < viewport.y + viewport.h {
+                let label = format!("{}（{}）", title, apps.len());
+                g.text(&label, head, &f.small, T1.fade(ca), Align::Right);
+            }
+            y += APP_GROUP_HEAD;
+            for (slot, (i, e)) in apps.iter().enumerate() {
+                let (c, r) = (slot % cols, slot / cols);
+                let rect = Rect::new(PANEL_X + c as f32 * (tw + gap), y + r as f32 * (th + row_gap), tw, th);
+                if rect.y + rect.h > viewport.y && rect.y < viewport.y + viewport.h {
+                    let key = crate::icon_work::Key::app(e);
+                    let bmp = a.app_all_icons.get(&key).and_then(|b| b.as_ref());
+                    draw_grouped_tile(a, *i, e, rect, bmp, small, ca, hits, viewport);
+                }
+            }
+            let rows = apps.len().div_ceil(cols) as f32;
+            y += rows * th + (rows - 1.0) * row_gap + APP_GROUP_GAP;
+        }
+    });
+    let track = Rect::new(583.0, APP_GRID_Y, 11.0, PANEL_BODY_END - APP_GRID_Y);
+    if let Some(thumb) = a.apps_thumb(track) {
+        draw_scrollbar(a, ca, hits, Act::AppGridScroll, track, thumb);
+    }
+}
+
+fn page_apps_footer(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let small = a.cfg.app_small_icons;
+    panel_footer(g, ca);
+    draw_view_switch(a, ca, hits, Rect::new(PANEL_X, PANEL_FOOTER_Y, 124.0, 30.0),
+        [(Act::AppSmallIcons(false), "大图标"), (Act::AppSmallIcons(true), "小图标")],
+        Act::AppSmallIcons(small));
+    draw_panel_search(a, Rect::new(150.0, PANEL_FOOTER_Y, 153.0, 30.0), PanelSearch {
+        activate: Act::AppSearch, clear: Some(Act::GridClear), value: &a.grid_filter,
+        placeholder: "名称、全拼或首拼", editing: a.page == Page::Apps && a.entry_search,
+    }, ca, hits);
+    for (act, label, x, width) in [
+        (Act::AppWebsite, "添加网址", 310.0, 80.0),
+        (Act::AppAdd, "添加应用", 397.0, 80.0),
+        (Act::AddHotkey, "添加快捷键", 484.0, 97.0),
+    ] {
+        let button = Rect::new(x, PANEL_FOOTER_Y, width, 30.0);
+        hits.push(Hit { r: button, act });
+        g.fill_rrect(button, 12.0, (if hot(a, act) { HOVER } else { PANEL_FIELD }).fade(ca));
+        g.text(label, button, &f.small, T1.fade(ca), Align::Center);
+    }
 }
 
 fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
@@ -1436,6 +1616,11 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         return;
     }
     page_apps_tags(a, ca, hits);
+    if a.app_grouped() {
+        page_apps_all(a, ca, hits);
+        page_apps_footer(a, ca, hits);
+        return;
+    }
     let small = a.cfg.app_small_icons;
     let (columns, rows) = a.app_grid_shape();
     let (tw, th, row_gap, icon_size) = if small { (64.0, 47.0, 5.0, 22.0) } else { (86.0, 70.0, 6.0, 32.0) };
@@ -1555,8 +1740,10 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             "没有匹配的应用"
         } else if a.app_tag.is_some() {
             "该标签下暂无应用"
-        } else {
+        } else if a.apps.is_empty() {
             "暂无固定应用"
+        } else {
+            "暂无未加标签的应用"
         };
         g.text(error.as_deref().unwrap_or(empty), Rect::new(PANEL_X, 132.0, PANEL_W, if error.is_some() {68.0}else{34.0}),
             &f.body, T2.fade(ca), Align::Center);
@@ -1565,24 +1752,7 @@ fn page_apps(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     if let Some(thumb) = a.apps_thumb(track) {
         draw_scrollbar(a, ca, hits, Act::AppGridScroll, track, thumb);
     }
-    panel_footer(g, ca);
-    draw_view_switch(a, ca, hits, Rect::new(PANEL_X, PANEL_FOOTER_Y, 124.0, 30.0),
-        [(Act::AppSmallIcons(false), "大图标"), (Act::AppSmallIcons(true), "小图标")],
-        Act::AppSmallIcons(small));
-    draw_panel_search(a,Rect::new(150.0,PANEL_FOOTER_Y,153.0,30.0),PanelSearch{
-        activate: Act::AppSearch, clear: Some(Act::GridClear), value: &a.grid_filter,
-        placeholder: "名称、全拼或首拼",editing: a.page==Page::Apps && a.entry_search,
-    },ca,hits);
-    for (act, label, x, width) in [
-        (Act::AppWebsite, "添加网址", 310.0,80.0),
-        (Act::AppAdd, "添加应用", 397.0,80.0),
-        (Act::AddHotkey, "添加快捷键", 484.0,97.0),
-    ] {
-        let button = Rect::new(x, PANEL_FOOTER_Y, width, 30.0);
-        hits.push(Hit { r: button, act });
-        g.fill_rrect(button, 12.0, (if hot(a, act) { HOVER } else { PANEL_FIELD }).fade(ca));
-        g.text(label, button, &f.small, T1.fade(ca), Align::Center);
-    }
+    page_apps_footer(a, ca, hits);
 }
 
 fn draw_view_switch(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, options: [(Act, &str); 2], active: Act) {

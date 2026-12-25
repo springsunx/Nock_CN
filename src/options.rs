@@ -160,7 +160,7 @@ impl Switch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene, NoticeDuration, CountdownHold, AiDpi }
+enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene, NoticeDuration, CountdownHold, AiDpi, ActivatePage }
 
 const MEDIA_PAUSE: &[(u16, &str)] = &[
     (0, "关闭"), (5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒"),
@@ -186,7 +186,7 @@ impl Choice {
             Self::AiDpi => &[(72,"72 DPI"),(96,"96 DPI"),(150,"150 DPI（默认）"),(200,"200 DPI"),(300,"300 DPI"),(600,"600 DPI")],
             Self::CountdownHold => &[(5,"5 秒"),(10,"10 秒"),(15,"15 秒（默认）"),(30,"30 秒"),(60,"60 秒")],
             Self::NoticeDuration => &[(1000,"1 秒"),(1800,"1.8 秒（默认）"),(2500,"2.5 秒"),(4000,"4 秒")],
-            Self::Monitor => &[],
+            Self::Monitor | Self::ActivatePage => &[],
             Self::MediaPause => MEDIA_PAUSE,
             Self::ClockStyle => CLOCKS,
             Self::Glance => GLANCES,
@@ -216,6 +216,10 @@ impl Choice {
                     0
                 }
             },
+            Self::ActivatePage => {
+                let page = Page::from_code(cfg.activate_page);
+                if page.is_some_and(|p| p.visible(cfg.hidden_tabs)) { cfg.activate_page as u16 } else { 0 }
+            },
             Self::MediaPause => cfg.media_pause_seconds,
             Self::ClockStyle => cfg.clock_style as u16,
             Self::Glance => cfg.idle_glance as u16,
@@ -230,6 +234,8 @@ impl Choice {
         if self == Self::AiDpi {return format!("{value} DPI");}
         if self == Self::Monitor {
             if value == 0 { "主显示器".into() } else { format!("显示器 {value}") }
+        } else if self == Self::ActivatePage {
+            if value == 0 { "上次使用".into() } else { Page::from_code(value as u8).map(ui::tab_label).unwrap_or("上次使用").into() }
         } else {
             self.entries().iter().find(|&&(id, _)| id == value)
                 .map_or("—", |&(_, label)| label).to_owned()
@@ -242,6 +248,7 @@ impl Choice {
             Self::CountdownHold => {app.cfg.countdown_hold_secs=store::countdown_hold_secs(value);store::save_config(&app.cfg);}
             Self::NoticeDuration => {app.cfg.notices.duration_ms=value.clamp(800,5000);store::save_config(&app.cfg);}
             Self::Monitor => app.set_monitor(value as u8),
+            Self::ActivatePage => { app.cfg.activate_page = value as u8; store::save_config(&app.cfg); }
             Self::MediaPause => app.set_media_pause_seconds(value),
             Self::ClockStyle => app.set_clock_style(value as u8),
             Self::Glance => app.set_idle_glance(value as u8),
@@ -664,7 +671,7 @@ impl Options {
     }
 
     fn tabs_height(&self, view: Rect, cfg: &store::Config) -> f32 {
-        self.preview_rows(view, cfg, |_, _| {}) + 11.0 + cfg.tab_order.len().div_ceil(2) as f32 * 44.0 + 28.0
+        self.preview_rows(view, cfg, |_, _| {}) + 11.0 + cfg.tab_order.len().div_ceil(2) as f32 * 44.0 + 28.0 + 11.0 + 58.0
     }
 
     fn draw_tabs(&self, view: Rect, y: f32, cfg: &store::Config, accent: Color, hits: &mut Vec<Hit>) {
@@ -704,6 +711,19 @@ impl Options {
             }
         }
         g.text("用 ↑ ↓ 调整顺序，至少保留一个标签。", Rect::new(view.x, y + rows_h + 6.0, view.w, 20.0), &f.tiny, MUTED, Align::Left);
+        // Fixed tab when the panel is opened by a mouse click.
+        let card_y = y + rows_h + 32.0;
+        g.fill_rrect(Rect::new(view.x, card_y, view.w, 58.0), 12.0, GROUP);
+        let r = Rect::new(view.x + 11.0, card_y, view.w - 22.0, 58.0);
+        let action = Action::Pick(Choice::ActivatePage);
+        let button = Rect::new(r.x + r.w - 140.0, r.cy() - 15.0, 140.0, 30.0);
+        self.draw_hit(action, button, hits, true, accent, false);
+        g.fill_rrect(button, 7.0, HOVER);
+        g.icon('\u{E70D}', Rect::new(button.x + button.w - 21.0, button.y, 19.0, button.h), &f.icon14, MUTED);
+        let value = Choice::ActivatePage.label(Choice::ActivatePage.value(cfg, self));
+        g.text(&value, Rect::new(button.x + 7.0, button.y, button.w - 31.0, button.h), &f.small, TEXT, Align::Left);
+        g.text("鼠标点击激活时显示", Rect::new(r.x + 1.0, r.y + 7.0, r.w - 150.0, 23.0), &f.small, TEXT, Align::Left);
+        g.text("点击刘海或托盘图标打开时切换；媒体仅在播放或暂停时生效", Rect::new(r.x + 1.0, r.y + 29.0, r.w - 150.0, 18.0), &f.tiny, MUTED, Align::Left);
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
@@ -813,6 +833,12 @@ fn select_value(app: &App, choice: Choice, rect: Rect) -> Option<u16> {
     let current = choice.value(&app.cfg, options);
     let entries: Vec<(u16, String)> = if choice == Choice::Monitor {
         std::iter::once(0).chain(2..=options.monitors as u16).map(|id| (id, choice.label(id))).collect()
+    } else if choice == Choice::ActivatePage {
+        let mut list = vec![(0u16, "上次使用".to_owned())];
+        for page in app.cfg.tab_order.iter().copied().filter(|p| p.visible(app.cfg.hidden_tabs)) {
+            list.push((page.code() as u16, ui::tab_label(page).to_owned()));
+        }
+        list
     } else {
         choice.entries().iter().map(|&(id, name)| (id, name.to_owned())).collect()
     };

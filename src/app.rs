@@ -61,6 +61,8 @@ pub use agenda::{Agenda, FIXED_TIMES, QUICK_DAYS};
 // ------------------------------------------------------------------ layout
 
 pub const EXP_W: f32 = 600.0;
+/// Sentinel stored in config `app_tag_tab` for the grouped 全部 overview tab.
+pub const APP_TAB_ALL: &str = "|all";
 pub const EXP_H: f32 = 250.0;
 pub const TALL_EXP_H: f32 = 366.0;
 pub const COL_H: f32 = 34.0;
@@ -249,6 +251,26 @@ fn move_entry<T>(items: &mut [T], from: usize, to: usize) {
 }
 
 impl Page {
+    /// Stable config code: 1.. = page discriminant + 1.
+    pub fn code(self) -> u8 {
+        self as u8 + 1
+    }
+    pub fn from_code(code: u8) -> Option<Page> {
+        Some(match code {
+            1 => Page::Media,
+            2 => Page::Controls,
+            3 => Page::Today,
+            4 => Page::Stats,
+            5 => Page::Clipboard,
+            6 => Page::Shelf,
+            7 => Page::Apps,
+            8 => Page::Game,
+            9 => Page::Power,
+            10 => Page::Todo,
+            11 => Page::Usage,
+            _ => return None,
+        })
+    }
     pub fn visible(self, hidden_tabs: u16) -> bool {
         hidden_tabs & (1 << self as u16) == 0
     }
@@ -307,8 +329,10 @@ pub enum Act {
     AppAdd,
     AppPick(usize),
     AppUnpin(usize),
-    /// Apps tab: select all (0) or the n-th tag
+    /// Apps tab: select 无标签 (0) or the n-th tag
     AppTagTab(usize),
+    /// Apps tab: grouped overview of every tag
+    AppAll,
     AppDone,
     AppSearch,
     AppGridScroll,
@@ -611,10 +635,16 @@ pub struct App {
     pub apps: Vec<AppEntry>,
     /// Tag names in tab order (also kept in apps.txt as `[tag]` sections).
     pub app_tags: Vec<String>,
-    /// Selected tag tab: None = 全部, Some(index) = app_tags[index].
+    /// Selected tag tab: None = 无标签, Some(index) = app_tags[index].
     pub app_tag: Option<usize>,
+    /// Grouped overview tab (全部) selected instead of a single tag.
+    pub app_all: bool,
+    /// Vertical scroll of the grouped overview, in logical pixels.
+    pub app_all_scroll: f32,
     /// Horizontal scroll of the app tag bar, in logical pixels.
     pub app_tag_scroll: f32,
+    /// Icons keyed by app identity for the grouped overview.
+    pub app_all_icons: std::collections::HashMap<crate::icon_work::Key, Option<ID2D1Bitmap>>,
     pub app_icons: Vec<Option<ID2D1Bitmap>>,
     icon_jobs: icon_jobs::Jobs,
 
@@ -761,7 +791,12 @@ impl App {
         let gfx = Gfx::new(max_w, max_h, scale)?;
         let cfg = store::load_config();
         let (apps, app_tags) = store::load_apps_with_tags();
-        let app_tag = if cfg.app_tag_tab.is_empty() { None } else { app_tags.iter().position(|t| *t == cfg.app_tag_tab) };
+        let app_all = cfg.app_tag_tab == APP_TAB_ALL;
+        let app_tag = if app_all || cfg.app_tag_tab.is_empty() {
+            None
+        } else {
+            app_tags.iter().position(|t| *t == cfg.app_tag_tab)
+        };
         let collapsed_height=if cfg.top_bar {crate::bar::BAR_H}else{COL_H};
         let page = cfg.tab_order.iter().copied().find(|p| p.visible(cfg.hidden_tabs)).unwrap_or(Page::Media);
         let mut a = App {
@@ -862,7 +897,10 @@ impl App {
             apps,
             app_tags,
             app_tag,
+            app_all,
+            app_all_scroll: 0.0,
             app_tag_scroll: 0.0,
+            app_all_icons: std::collections::HashMap::new(),
             app_icons: Vec::new(),
             icon_jobs: Default::default(),
             timer_total_s: 25 * 60,
@@ -2039,6 +2077,20 @@ impl App {
         sys::reserve_top(self.hwnd, &self.mon, h);
     }
 
+    /// Switch to the tab configured for mouse-click activation, when visible.
+    /// 0 or a hidden tab keeps the previous (last used) tab.
+    pub fn apply_activate_page(&mut self) {
+        let Some(page) = Page::from_code(self.cfg.activate_page) else { return };
+        // The Media tab is only forced when there is a track (playing or paused);
+        // otherwise fall back to the last used tab instead of an empty page.
+        if page == Page::Media && !self.mstate.has_track() {
+            return;
+        }
+        if page.visible(self.cfg.hidden_tabs) && self.page != page {
+            self.select_page(page);
+        }
+    }
+
     pub(crate) fn toggle_panel(&mut self, pin_on_open: bool) {
         if self.launcher_open() {
             self.close_launcher();
@@ -2050,6 +2102,10 @@ impl App {
             self.pinned = pin_on_open;
             self.reveal_for_shortcut();
             self.set_expanded(true);
+            if !pin_on_open {
+                // Tray left-click opens the panel: apply the configured tab.
+                self.apply_activate_page();
+            }
             if !pin_on_open && self.can_auto_close() {
                 // From the notification area the pointer starts outside the panel.
                 // No WM_MOUSELEAVE arrives unless the user actually enters it.
@@ -2314,6 +2370,7 @@ impl App {
             self.squish = 1.0;
             self.retarget();
             self.set_expanded(true);
+            self.apply_activate_page();
             return;
         }
         if self.page == Page::Shelf {
@@ -2331,6 +2388,9 @@ impl App {
         if let Some(act) = action {
             if matches!(act,Act::ClipItem(_) | Act::PicturePreview(_)) {
                 self.press_clip(act,x,y);
+            } else if matches!(act, Act::Launch(_)) && self.app_grouped() {
+                // Grouped overview tiles launch directly; no drag reorder there.
+                self.do_act(act, x);
             } else if matches!(act, Act::Launch(_) | Act::TodoEdit(_))
                 || matches!(act, Act::AppTagTab(tab) if tab > 0)
             {
@@ -2515,6 +2575,11 @@ impl App {
                 match pane {
                     ScrollPane::Clips => { self.clip_scroll=row; true },
                     ScrollPane::Todos => { self.todo_row=row; true },
+                    ScrollPane::Apps if self.app_grouped() => {
+                        let max_scroll = crate::ui::app_all_scroll_max(self);
+                        let next = fraction * max_scroll;
+                        if (next - self.app_all_scroll).abs() < 0.01 { false } else { self.app_all_scroll = next; true }
+                    }
                     ScrollPane::Apps => self.scroll_apps_to(row),
                     ScrollPane::AppPicker => self.scroll_app_picker_to(row),
                     ScrollPane::Shelf => self.scroll_shelf_to(row),
@@ -2620,6 +2685,15 @@ impl App {
                     let next = (self.app_tag_scroll - delta.signum() as f32 * 40.0).clamp(0.0, max);
                     if next != self.app_tag_scroll {
                         self.app_tag_scroll = next;
+                        self.render();
+                    }
+                }
+            } else if self.app_grouped() {
+                if delta != 0 {
+                    let max = crate::ui::app_all_scroll_max(self);
+                    let next = (self.app_all_scroll - delta.signum() as f32 * 46.0).clamp(0.0, max);
+                    if next != self.app_all_scroll {
+                        self.app_all_scroll = next;
                         self.render();
                     }
                 }
@@ -3041,10 +3115,26 @@ impl App {
                 if self.entry_search {
                     self.finish_entry(false, false);
                 }
-                if self.app_tag != next || !self.grid_filter.is_empty() {
+                if self.app_tag != next || self.app_all || !self.grid_filter.is_empty() {
                     self.app_tag = next;
+                    self.app_all = false;
                     self.grid_filter.clear();
                     self.app_grid_row = 0;
+                    self.app_all_scroll = 0.0;
+                    self.load_app_icons();
+                    self.sync_active_tag_cfg();
+                }
+            }
+            Act::AppAll => {
+                if self.entry_search {
+                    self.finish_entry(false, false);
+                }
+                if !self.app_all || !self.grid_filter.is_empty() {
+                    self.app_all = true;
+                    self.app_tag = None;
+                    self.grid_filter.clear();
+                    self.app_grid_row = 0;
+                    self.app_all_scroll = 0.0;
                     self.load_app_icons();
                     self.sync_active_tag_cfg();
                 }
@@ -3559,8 +3649,17 @@ impl App {
         let text = String::from_utf16_lossy(buf);
         match self.page {
             Page::Apps if !self.picking => {
-                self.grid_filter=text;
-                self.app_grid_row=0;
+                self.grid_filter = text;
+                self.app_grid_row = 0;
+                // Starting a search switches the selected tab to 全部; the
+                // filtered results are shown flat and clearing returns to the
+                // grouped 全部 overview.
+                if !self.grid_filter.is_empty() && !self.app_all {
+                    self.app_all = true;
+                    self.app_tag = None;
+                    self.app_all_scroll = 0.0;
+                    self.sync_active_tag_cfg();
+                }
                 self.load_app_icons();
             }
             Page::Apps => {
@@ -3697,6 +3796,15 @@ impl App {
     }
 
     pub fn apps_thumb(&self, track: Rect) -> Option<Rect> {
+        if self.app_grouped() {
+            let max = crate::ui::app_all_scroll_max(self);
+            if max <= 0.0 {
+                return None;
+            }
+            let height = (track.h * track.h / (track.h + max)).clamp(20.0, track.h - 1.0);
+            let y = track.y + (track.h - height) * (self.app_all_scroll / max).clamp(0.0, 1.0);
+            return Some(Rect::new(track.x, y, track.w, height));
+        }
         crate::ui::scroll_thumb(track, self.app_grid_shape().1, self.max_app_grid_row(), self.app_grid_row)
     }
 
@@ -3735,14 +3843,17 @@ impl App {
             }
         }
         let added = self.apps.len() > old_apps.len();
-        // Saving fully merges `[tag]` sections; reload so in-memory order and
-        // tag order always match what is on disk.
+        let active_name = self.app_tag.and_then(|i| self.app_tags.get(i)).cloned();
+        // Saving fully merges `[tag]` sections and drops tags with no apps;
+        // reload so in-memory order and tag order always match what is on disk.
         let (loaded, tags) = store::load_apps_with_tags();
         self.apps = loaded;
         self.app_tags = tags;
-        if self.app_tag.is_some_and(|i| i >= self.app_tags.len()) {
-            self.app_tag = None;
-        }
+        self.app_tag = if self.app_all {
+            None
+        } else {
+            active_name.and_then(|name| self.app_tags.iter().position(|tag| *tag == name))
+        };
         if added {self.grid_filter.clear();}
         let max = self.max_app_grid_row();
         self.app_grid_row = if added { max } else { self.app_grid_row.min(max) };
@@ -4531,6 +4642,9 @@ impl App {
         self.app_tags = tags;
         if self.app_tag.is_some_and(|i| i >= self.app_tags.len()) {
             self.app_tag = None;
+        }
+        if self.app_all_scroll > crate::ui::app_all_scroll_max(self) {
+            self.app_all_scroll = crate::ui::app_all_scroll_max(self);
         }
         if let Some(error) = store::apps_error() { self.buddy_say(&error,5000); }
         self.app_grid_row = self.app_grid_row.min(self.max_app_grid_row());

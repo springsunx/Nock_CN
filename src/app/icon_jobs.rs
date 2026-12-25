@@ -33,13 +33,17 @@ impl App {
         }
     }
     pub(super) fn load_app_icons(&mut self) {
-        let (cols, rows) = self.app_grid_shape();
-        let keys: Vec<_> = self
-            .grid_items()
-            .skip(self.app_grid_start())
-            .take(cols * rows)
-            .map(|(_, a)| Key::app(a))
-            .collect();
+        self.app_all_icons.clear();
+        let keys: Vec<_> = if self.app_grouped() {
+            self.apps.iter().map(Key::app).collect()
+        } else {
+            let (cols, rows) = self.app_grid_shape();
+            self.grid_items()
+                .skip(self.app_grid_start())
+                .take(cols * rows)
+                .map(|(_, a)| Key::app(a))
+                .collect()
+        };
         self.app_icons = vec![None; keys.len()];
         if self.icon_jobs.apps.is_none() {
             self.icon_jobs.apps = icon_work::worker(self.hwnd, WM_READY);
@@ -134,7 +138,7 @@ impl App {
                     }
                 } else { self.icon_jobs.warned.remove(&tile.key); }
             }
-            self.app_icons = tiles
+            let bitmaps: Vec<_> = tiles
                 .iter()
                 .map(|t| {
                     t.image
@@ -142,6 +146,10 @@ impl App {
                         .and_then(|p| self.gfx.bitmap_from_raster(p).ok())
                 })
                 .collect();
+            for (tile, bmp) in tiles.iter().zip(bitmaps.iter()) {
+                self.app_all_icons.insert(tile.key.clone(), bmp.clone());
+            }
+            self.app_icons = bitmaps;
             if let Some(first) = warnings.first() {
                 self.buddy_say(&format!("{} 个自定义图标不可用，已回退默认图标。{first}",warnings.len()),5000);
             }
