@@ -48,7 +48,10 @@ fn quoted(value: &str) -> String {
 }
 pub(crate) fn entry() -> Option<windows::core::Result<()>> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|arg| arg == "--ai-copy-probe") {
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--ai-copy-probe" || arg == "--pdf-copy-probe")
+    {
         return Some(ai_copy_probe(&args));
     }
     #[cfg(feature = "psd-preview")]
@@ -276,12 +279,12 @@ fn ai_copy_probe(args: &[std::ffi::OsString]) -> windows::core::Result<()> {
         .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
     let dpi = args[4].to_string_lossy().parse::<u16>().unwrap_or(150);
     let source = doc
-        .ai_source(dpi)
+        .copy_source(dpi)
         .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
     let wic = crate::icon_work::with_gfx(|g| g.wic.clone());
     let blocks = wic
         .and_then(|wic| {
-            super::ai::copy(
+            super::page_image::copy(
                 &source,
                 &wic,
                 super::image_ops::Orientation { turns, mirror },

@@ -114,7 +114,7 @@ impl Orientation {
 
 pub(super) enum CopySource {
     Encoded(Arc<Vec<u8>>),
-    Ai(super::ai::Source),
+    Document(super::page_image::Source),
     #[cfg(feature = "psd-preview")]
     Psd(Arc<super::psd::Document>),
 }
@@ -204,11 +204,11 @@ fn prepare_with(request: CopyRequest, cancelled: impl Fn() -> bool) -> CopyReply
                 crate::icon_work::with_gfx(|g| convert(&g.wic, &bytes, request.orientation))
                     .flatten()
             }
-            CopySource::Ai(source) => {
+            CopySource::Document(source) => {
                 let wic = crate::icon_work::with_gfx(|g| g.wic.clone());
-                if let Some((blocks, size)) = wic
-                    .and_then(|wic| super::ai::copy(&source, &wic, request.orientation, &cancelled))
-                {
+                if let Some((blocks, size)) = wic.and_then(|wic| {
+                    super::page_image::copy(&source, &wic, request.orientation, &cancelled)
+                }) {
                     prepared = Some(blocks);
                     dimensions = Some(size);
                 }

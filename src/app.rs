@@ -35,7 +35,7 @@ mod shell_preview;
 mod preview_input;
 mod image_ops;
 mod bitmap_export;
-mod ai;
+mod page_image;
 mod preview_nav;
 #[cfg(feature = "psd-preview")]
 pub(crate) mod psd;

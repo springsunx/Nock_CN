@@ -479,7 +479,7 @@ impl App {
     }
     pub(super) fn preview_image_key(&mut self, key: image_ops::Key) {
         if let Some(view) = self.preview.as_mut() {
-            view.set_ai_copy_dpi(self.cfg.ai_copy_dpi);
+            view.set_document_copy_dpi(self.cfg.ai_copy_dpi);
             let supported = view.editable_image();
             if supported && view.image_focused() && !view.image_key(key) && key == image_ops::Key::Copy {
                 self.pill_alert("图片复制失败，请重试", 2);

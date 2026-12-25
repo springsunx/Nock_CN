@@ -43,7 +43,7 @@ impl Drop for Pending {
 
 pub(crate) struct Pdf {
     doc: PdfDocument,
-    ai: Option<super::ai::Source>,
+    source: Option<super::page_image::Source>,
     pub pages: u32,
     pub page: u32,
     /// Current page size in 96-DPI logical units.
@@ -60,10 +60,21 @@ impl Pdf {
         let ai_file = std::path::Path::new(&path)
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("ai"));
-        // Desktop AI paths can be readable by Win32 yet rejected by StorageFile's
-        // broker. Keep a read-only, file-backed stream; never buffer the AI file.
-        let input = if ai_file {
-            Some(unsafe {
+        // Preserve the existing file-backed PDF loader and its memory behavior.
+        // AI, or a PDF path rejected by the file broker, uses a read-only stream.
+        let file_doc = if ai_file {
+            None
+        } else {
+            (|| {
+                let file =
+                    wait(StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_str())).ok()?)?;
+                wait(PdfDocument::LoadFromFileAsync(&file).ok()?)
+            })()
+        };
+        let (doc, input) = if let Some(doc) = file_doc {
+            (doc, None)
+        } else {
+            let input = unsafe {
                 windows::Win32::System::WinRT::CreateRandomAccessStreamOnFile::<
                     _,
                     windows::Storage::Streams::IRandomAccessStream,
@@ -72,16 +83,9 @@ impl Pdf {
                     windows::Storage::FileAccessMode::Read.0 as u32,
                 )
                 .ok()?
-            })
-        } else {
-            None
-        };
-        let doc = if let Some(input) = &input {
-            wait(PdfDocument::LoadFromStreamAsync(input).ok()?)?
-        } else {
-            let file =
-                wait(StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_str())).ok()?)?;
-            wait(PdfDocument::LoadFromFileAsync(&file).ok()?)?
+            };
+            let doc = wait(PdfDocument::LoadFromStreamAsync(&input).ok()?)?;
+            (doc, Some(input))
         };
         let pages = doc.PageCount().ok()?;
         if pages == 0 {
@@ -90,10 +94,10 @@ impl Pdf {
         let page = Page(doc.GetPage(0).ok()?);
         let size = page.0.Size().ok()?;
         drop(page);
-        let ai = input.and_then(|input| super::ai::Source::open(&path, doc.clone(), input));
+        let source = super::page_image::Source::open(&path, doc.clone(), input, ai_file);
         Some(Self {
             doc,
-            ai,
+            source,
             pages,
             page: 0,
             size: (size.Width.max(1.), size.Height.max(1.)),
@@ -102,11 +106,11 @@ impl Pdf {
             failed: false,
         })
     }
-    pub(super) fn is_ai(&self) -> bool {
-        self.ai.is_some()
+    pub(super) fn supports_image_ops(&self) -> bool {
+        self.source.is_some()
     }
-    pub(super) fn ai_source(&self, dpi: u16) -> Option<super::ai::Source> {
-        self.ai.as_ref().map(|s| s.at_page(self.page, dpi))
+    pub(super) fn copy_source(&self, dpi: u16) -> Option<super::page_image::Source> {
+        self.source.as_ref().map(|s| s.at_page(self.page, dpi))
     }
     pub fn rendered(&self) -> (u32, u32) {
         self.rendered
@@ -163,7 +167,10 @@ impl Pdf {
             self.failed = true;
             return false;
         };
-        if self.ai.is_some()
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.transparent)
             && options
                 .SetBackgroundColor(windows::UI::Color {
                     A: 0,

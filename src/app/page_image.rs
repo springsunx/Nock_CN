@@ -1,9 +1,8 @@
-//! PDF-compatible AI export; renders bounded bands with the Windows PDF engine.
+//! Shared PDF / PDF-compatible AI export; renders bounded bands with the Windows PDF engine.
 use super::{
     bitmap_export, capture::ClipboardBlocks, image_ops::Orientation, pdf::Page as CopyPage,
 };
 use std::{
-    path::Path,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
@@ -24,33 +23,34 @@ pub(super) fn valid_dpi(value: u16) -> u16 {
 pub(super) struct Source {
     path: Arc<str>,
     document: PdfDocument,
-    _input: windows::core::AgileReference<windows::Storage::Streams::IRandomAccessStream>,
+    _input: Option<windows::core::AgileReference<windows::Storage::Streams::IRandomAccessStream>>,
     length: u64,
     modified: Option<SystemTime>,
     pub page: u32,
     pub dpi: u16,
+    pub transparent: bool,
 }
 impl Source {
     pub fn open(
         path: &str,
         document: PdfDocument,
-        input: windows::Storage::Streams::IRandomAccessStream,
+        input: Option<windows::Storage::Streams::IRandomAccessStream>,
+        transparent: bool,
     ) -> Option<Self> {
-        if !Path::new(path)
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("ai"))
-        {
-            return None;
-        }
         let meta = std::fs::metadata(path).ok()?;
         Some(Self {
             path: Arc::from(path),
             document,
-            _input: windows::core::AgileReference::new(&input).ok()?,
+            _input: input
+                .as_ref()
+                .map(windows::core::AgileReference::new)
+                .transpose()
+                .ok()?,
             length: meta.len(),
             modified: meta.modified().ok(),
             page: 0,
             dpi: DEFAULT_DPI,
+            transparent,
         })
     }
     fn current(&self) -> bool {
@@ -115,6 +115,7 @@ fn render_band(
     band: (u32, u32),
     wic: &IWICImagingFactory,
     cancelled: &dyn Fn() -> bool,
+    transparent: bool,
 ) -> Option<Vec<u8>> {
     let (w, h) = target;
     let (y, count) = band;
@@ -135,10 +136,10 @@ fn render_band(
     options.SetDestinationHeight(bottom - top).ok()?;
     options
         .SetBackgroundColor(Color {
-            A: 0,
-            R: 0,
-            G: 0,
-            B: 0,
+            A: if transparent { 0 } else { 255 },
+            R: if transparent { 0 } else { 255 },
+            G: if transparent { 0 } else { 255 },
+            B: if transparent { 0 } else { 255 },
         })
         .ok()?;
     options.SetBitmapEncoderId(super::pdf::PNG_ENCODER).ok()?;
@@ -220,7 +221,15 @@ pub(super) fn copy(
             if !source.current() {
                 return None;
             }
-            let pixels = render_band(&page.as_ref()?.0, size, target, (y, count), wic, cancelled)?;
+            let pixels = render_band(
+                &page.as_ref()?.0,
+                size,
+                target,
+                (y, count),
+                wic,
+                cancelled,
+                source.transparent,
+            )?;
             // Release native page caches before allocating the full clipboard DIB.
             if y + count == target.1 {
                 page.take();

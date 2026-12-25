@@ -532,7 +532,7 @@ pub(super) struct Viewer {
     actual_size: bool,
     copier: Option<image_ops::Copier>,
     image_focus: bool,
-    ai_copy_dpi: u16,
+    document_copy_dpi: u16,
     copy_dimensions: Option<(u32,u32)>,
     loading: bool,
     dest: Rect,
@@ -838,7 +838,7 @@ impl Viewer {
             actual_size: false,
             copier: None,
             image_focus: false,
-            ai_copy_dpi: super::ai::DEFAULT_DPI,
+            document_copy_dpi: super::page_image::DEFAULT_DPI,
             copy_dimensions: None,
             loading: data.loading,
             dest: Rect::new(0., 0., 1., 1.),
@@ -1342,7 +1342,7 @@ impl Viewer {
         let copying=self.copier.as_ref().is_some_and(image_ops::Copier::pending);
         if (self.visible || copying) && self.editable_image() {
             let copied_size=self.copy_dimensions.map(|(w,h)|format!("图片已复制 · {w} × {h}"));
-            let text = if copying && self.pdf.is_some() {"正在生成 AI 图片… · 关闭预览可取消"}
+            let text = if copying && self.pdf.is_some() {"正在生成页面图片… · 关闭预览可取消"}
                 else if copying {"正在准备原尺寸图片… · 关闭预览可取消"}
                 else if let Some(text)=copied_size.as_deref(){text}
                 else if self.image_focus { "图片操作 · L/R 旋转 · H/V 翻转 · F 缩放 · Tab 返回列表" }
@@ -1387,21 +1387,21 @@ impl Viewer {
         let source=self.encoded.is_some();
         #[cfg(feature = "psd-preview")]
         let source=source||self.psd.is_some();
-        self.image.is_some() && (self.pdf.as_ref().is_some_and(super::pdf::Pdf::is_ai) || (self.pdf.is_none() && source))
+        self.image.is_some() && (self.pdf.as_ref().is_some_and(super::pdf::Pdf::supports_image_ops) || (self.pdf.is_none() && source))
     }
     pub(super) fn image_focused(&self) -> bool { self.image_focus }
     #[cfg(feature = "psd-preview")]
     pub(super) fn large_psd_copy(&self)->bool {self.psd.is_some() && self.original.0 as u64*self.original.1 as u64*4+124>capture::LIMIT as u64}
     pub(super) fn cancel_copy(&mut self){if let Some(copier)=&mut self.copier {copier.cancel();}}
     pub(super) fn set_image_focus(&mut self, focused: bool) {
-        let focused = focused && (self.editable_image() || self.loading || self.pdf.as_ref().is_some_and(super::pdf::Pdf::is_ai));
+        let focused = focused && (self.editable_image() || self.loading || self.pdf.as_ref().is_some_and(super::pdf::Pdf::supports_image_ops));
         if self.image_focus == focused { return; }
         self.image_focus = focused;
         if !focused { if let Some(copier) = &mut self.copier { copier.cancel(); } }
         self.wake();
         let _ = self.paint();
     }
-    pub(super) fn set_ai_copy_dpi(&mut self,dpi:u16) {self.ai_copy_dpi=super::ai::valid_dpi(dpi);}
+    pub(super) fn set_document_copy_dpi(&mut self,dpi:u16) {self.document_copy_dpi=super::page_image::valid_dpi(dpi);}
     pub(super) fn copy_original(&mut self) -> bool {
         self.editable_image() && self.queue_copy(Orientation::default())
     }
@@ -1411,7 +1411,7 @@ impl Viewer {
         let Some(copier) = &mut self.copier else { return false; };
         let (sequence, foreground) = image_ops::context();
         self.copy_dimensions=None;
-        let source=if let Some(ai)=self.pdf.as_ref().and_then(|p|p.ai_source(self.ai_copy_dpi)){image_ops::CopySource::Ai(ai)}
+        let source=if let Some(document)=self.pdf.as_ref().and_then(|p|p.copy_source(self.document_copy_dpi)){image_ops::CopySource::Document(document)}
         else if let Some(bytes)=&self.encoded {image_ops::CopySource::Encoded(bytes.clone())}
         else {
             #[cfg(feature = "psd-preview")]
@@ -1900,9 +1900,10 @@ mod tests {
 
     #[test]
     #[ignore = "Windows PDF/WIC hidden preview, image focus, async copy and page cancellation; no clipboard writes"]
-    fn ai_preview_operations_keep_page_and_copy_state_consistent() {
+    fn document_preview_operations_keep_page_and_copy_state_consistent() {
         unsafe {windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_APARTMENTTHREADED).ok().unwrap();}
-        let path=std::env::temp_dir().join(format!("Nock-AI-Viewer-{}.ai",std::process::id()));
+        for extension in ["ai","pdf"] {
+        let path=std::env::temp_dir().join(format!("Nock-Document-Viewer-{}.{extension}",std::process::id()));
         std::fs::write(&path,sample_pdf()).unwrap();
         let owner=unsafe {CreateWindowExW(WS_EX_TOOLWINDOW,w!("Static"),w!(""),WS_POPUP,-32000,-32000,10,10,None,None,None,None).unwrap()};
         let data=FileData::read(path.to_str().unwrap());
@@ -1917,8 +1918,8 @@ mod tests {
             }
         };
         pump(&mut v);assert!(v.image_focused() && v.editable_image());
-        v.set_ai_copy_dpi(300);
-        let size=super::ai::dimensions(v.pdf.as_ref().unwrap().size,300).unwrap();
+        v.set_document_copy_dpi(300);
+        let size=super::page_image::dimensions(v.pdf.as_ref().unwrap().size,300).unwrap();
         assert!(v.image_key(ImageKey::Right));assert_eq!(v.orientation.turns,1);
         assert!(v.image_key(ImageKey::Fit));assert!(v.actual_size);
         assert!(v.image_key(ImageKey::Copy));
@@ -1934,6 +1935,7 @@ mod tests {
         pump(&mut v);assert!(v.image_focused() && v.editable_image());
         assert_eq!(v.pdf.as_ref().unwrap().page,1);
         drop(v);unsafe {let _=DestroyWindow(owner);}let _=std::fs::remove_file(path);
+        }
     }
 
     fn sample_pdf() -> Vec<u8> {

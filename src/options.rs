@@ -331,7 +331,7 @@ impl Category {
                     detail("长按空格松开后关闭", "短按保留预览，长按 0.75 秒后松开即关闭", Switch::HoldPreview),
                     detail("默认全屏预览", "适用于所有文件类型，按 F11 切换全屏", Switch::PreviewFullscreen),
                 ] },
-                Group { title: "AI 图片操作", rows: &[
+                Group { title: "PDF / AI 图片操作", rows: &[
                     Row {label:"复制图片 DPI", detail:"最长边 6000 像素，最多 1200 万像素", action:Action::Pick(Choice::AiDpi)},
                 ] },
             ] },
@@ -1148,6 +1148,7 @@ mod tests {
         options.category=Category::Preview;
         options.paint(&app.cfg,app.accent).unwrap();
         assert!(options.hits.iter().any(|hit|hit.action==Action::Pick(Choice::AiDpi)));
+        assert!(Category::Preview.groups().iter().any(|group|group.title.contains("PDF") && group.title.contains("AI")));
         assert_eq!(app.cfg.ai_copy_dpi,150);
         for &(dpi,_) in Choice::AiDpi.entries() {
             Choice::AiDpi.apply(&mut app,dpi);

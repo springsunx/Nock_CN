@@ -595,7 +595,7 @@ pub fn save_config(c: &Config) {
     #[cfg(windows)]
     let text=text+&format!("notice_volume={}\nnotice_brightness={}\nnotice_microphone={}\nnotice_caps_lock={}\nnotice_duration_ms={}\n",b(c.notices.volume),b(c.notices.brightness),b(c.notices.microphone),b(c.notices.caps_lock),c.notices.duration_ms);
     #[cfg(windows)]
-    let text=text+&format!("# AI 复制图片 DPI（72 至 600，默认 150）\nai_copy_dpi={}\n",ai_copy_dpi(c.ai_copy_dpi));
+    let text=text+&format!("# PDF / AI 复制图片 DPI（72 至 600，默认 150）\nai_copy_dpi={}\n",ai_copy_dpi(c.ai_copy_dpi));
     files::save(&data_dir().join("config.ini"), text);
 }
 

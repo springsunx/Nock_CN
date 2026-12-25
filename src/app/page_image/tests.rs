@@ -25,8 +25,11 @@ impl Drop for Com {
 struct Fixture(std::path::PathBuf);
 impl Fixture {
     fn new() -> Self {
+        Self::with_extension("ai")
+    }
+    fn with_extension(extension: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "Nock-AI-Test-{}-{:?}.ai",
+            "Nock-Page-Test-{}-{:?}.{extension}",
             std::process::id(),
             unsafe { CoCreateGuid().unwrap() }
         ));
@@ -53,6 +56,9 @@ fn fixture() -> Vec<u8> {
         format!("<< /Length {} >>\nstream\n{}\nendstream",drawing.len(),drawing),
         "<< /Type /ExtGState /ca 0.5 /CA 0.5 >>".into(),
     ];
+    encode_pdf(&objects)
+}
+fn encode_pdf(objects: &[String]) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = vec![0];
     for (i, obj) in objects.iter().enumerate() {
@@ -152,14 +158,14 @@ fn ai_copy_matches_native_page_pixels_transparency_and_all_orientations() {
     let _com = Com::new();
     let file = Fixture::new();
     let pdf = file.pdf();
-    let source = pdf.ai_source(150).unwrap();
+    let source = pdf.copy_source(150).unwrap();
     let g = crate::gfx::Gfx::new(16, 16, 1.).unwrap();
     let page = source.document.GetPage(0).unwrap();
     let size = page.Size().unwrap();
     let size = (size.Width, size.Height);
     let target = dimensions(size, 150).unwrap();
     assert_eq!(target, (450, 300));
-    let full = render_band(&page, size, target, (0, target.1), &g.wic, &|| false).unwrap();
+    let full = render_band(&page, size, target, (0, target.1), &g.wic, &|| false, true).unwrap();
     assert!(full.chunks(4).any(|p| p[3] == 0));
     assert!(full.chunks(4).any(|p| p[3] > 100 && p[3] < 150));
     let mut tiled = vec![];
@@ -172,6 +178,7 @@ fn ai_copy_matches_native_page_pixels_transparency_and_all_orientations() {
                 (y, 17.min(target.1 - y)),
                 &g.wic,
                 &|| false,
+                true,
             )
             .unwrap(),
         );
@@ -181,7 +188,7 @@ fn ai_copy_matches_native_page_pixels_transparency_and_all_orientations() {
     for turns in 0..4 {
         for mirror in [false, true] {
             let reply = image_ops::prepare(CopyRequest {
-                source: CopySource::Ai(source.clone()),
+                source: CopySource::Document(source.clone()),
                 orientation: Orientation { turns, mirror },
                 sequence: before.0,
                 foreground: before.1,
@@ -213,13 +220,183 @@ fn ai_copy_matches_native_page_pixels_transparency_and_all_orientations() {
     }
     assert_eq!(image_ops::context().0, before.0);
 }
+
+#[test]
+#[ignore = "Windows PDF/WIC; PDF white paper, band seams, eight transforms and lossless clipboard formats without clipboard writes"]
+fn pdf_copy_preserves_white_paper_content_and_all_eight_orientations() {
+    let _com = Com::new();
+    let file = Fixture::with_extension("pdf");
+    let pdf = file.pdf();
+    assert!(pdf.supports_image_ops());
+    let source = pdf.copy_source(150).unwrap();
+    assert!(!source.transparent);
+    let g = crate::gfx::Gfx::new(16, 16, 1.).unwrap();
+    let page = source.document.GetPage(0).unwrap();
+    let s = page.Size().unwrap();
+    let logical = (s.Width, s.Height);
+    let target = dimensions(logical, 150).unwrap();
+    let full = render_band(
+        &page,
+        logical,
+        target,
+        (0, target.1),
+        &g.wic,
+        &|| false,
+        false,
+    )
+    .unwrap();
+    assert!(full.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    assert!(full.as_chunks::<4>().0.contains(&[255, 255, 255, 255]));
+    assert!(full.as_chunks::<4>().0.contains(&[0, 0, 255, 255]));
+    let mut tiled = Vec::new();
+    for y in (0..target.1).step_by(17) {
+        tiled.extend(
+            render_band(
+                &page,
+                logical,
+                target,
+                (y, 17.min(target.1 - y)),
+                &g.wic,
+                &|| false,
+                false,
+            )
+            .unwrap(),
+        );
+    }
+    assert!(
+        tiled == full,
+        "PDF band seams differ from full-page white render"
+    );
+    page.Close().unwrap();
+    let before = image_ops::context();
+    for turns in 0..4 {
+        for mirror in [false, true] {
+            let reply = image_ops::prepare(CopyRequest {
+                source: CopySource::Document(source.clone()),
+                orientation: Orientation { turns, mirror },
+                sequence: before.0,
+                foreground: before.1,
+            });
+            let expected_size = if turns % 2 == 0 {
+                target
+            } else {
+                (target.1, target.0)
+            };
+            assert_eq!(reply.dimensions, Some(expected_size));
+            let blocks = reply.prepared.unwrap();
+            let png = unsafe { block_bytes(&blocks.0[0]) };
+            let (size, pixels, density) = png_pixels(&g.wic, &png);
+            let expected = reference(&full, target.0 as usize, target.1 as usize, turns, mirror);
+            assert_eq!(size, expected_size);
+            assert!(pixels == expected, "PDF PNG orientation {turns}/{mirror}");
+            assert!((density.0 - 150.).abs() < 0.1 && (density.1 - 150.).abs() < 0.1);
+            let dib = unsafe { block_bytes(blocks.0.last().unwrap()) };
+            assert_eq!(&dib[4..8], &size.0.to_le_bytes());
+            assert_eq!(&dib[8..12], &size.1.to_le_bytes());
+            let decoded: Vec<_> = dib[124..124 + size.0 as usize * size.1 as usize * 4]
+                .chunks(size.0 as usize * 4)
+                .rev()
+                .flatten()
+                .copied()
+                .collect();
+            assert!(
+                decoded == expected,
+                "PDF DIBV5 orientation {turns}/{mirror}"
+            );
+        }
+    }
+    assert_eq!(image_ops::context().0, before.0);
+}
+
+fn scanned_pdf() -> Vec<u8> {
+    let draw = "q 288 0 0 216 0 0 cm /Im1 Do Q";
+    let pixels = "FF000000FF000000FFFFFFFFFF000000FF000000FFFFFFFFFF000000FF000000FFFFFFFF>";
+    encode_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 288 216] /Rotate 90 /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{draw}\nendstream",draw.len()),
+        format!("<< /Type /XObject /Subtype /Image /Width 4 /Height 3 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{pixels}\nendstream",pixels.len()),
+    ])
+}
+#[test]
+#[ignore = "Windows PDF/WIC; shared DPI and scanned rotated pages identified by content without clipboard writes"]
+fn pdf_scanned_pages_use_shared_dpi_and_content_detection() {
+    let _com = Com::new();
+    let g = crate::gfx::Gfx::new(16, 16, 1.).unwrap();
+    for extension in ["pdf", "data"] {
+        let file = Fixture::with_extension(extension);
+        std::fs::write(&file.0, scanned_pdf()).unwrap();
+        let data = crate::app::viewer::FileData::read(file.0.to_str().unwrap());
+        assert!(data.pdf);
+        let pdf = data.document.unwrap();
+        assert_eq!((pdf.size.0 as u32, pdf.size.1 as u32), (288, 384));
+        for dpi in [96, 150, 300] {
+            let source = pdf.copy_source(dpi).unwrap();
+            assert_eq!(source.dpi, dpi);
+            assert!(!source.transparent);
+            let target = dimensions(pdf.size, dpi).unwrap();
+            let (blocks, size) = copy(
+                &source,
+                &g.wic,
+                Orientation {
+                    turns: 1,
+                    mirror: true,
+                },
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(size, (target.1, target.0));
+            let png = unsafe { block_bytes(&blocks.0[0]) };
+            let (decoded, pixels, _) = png_pixels(&g.wic, &png);
+            assert_eq!(decoded, size);
+            assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[2] > 200 && p[0] < 50 && p[1] < 50),
+                "scanned image content missing"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "Windows PDF/WIC; PDF cancellation and file changes keep the clipboard intact"]
+fn pdf_copy_cancels_and_rejects_changed_source_files() {
+    let _com = Com::new();
+    let file = Fixture::with_extension("pdf");
+    let pdf = file.pdf();
+    let source = pdf.copy_source(300).unwrap();
+    let g = crate::gfx::Gfx::new(16, 16, 1.).unwrap();
+    let before = image_ops::context();
+    let count = std::cell::Cell::new(0);
+    assert!(copy(&source, &g.wic, Orientation::default(), &|| {
+        count.set(count.get() + 1);
+        count.get() > 4
+    })
+    .is_none());
+    {
+        use std::io::Write;
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file.0)
+            .unwrap();
+        writer.write_all(b"%PDF-1.5").unwrap();
+        writer.sync_all().unwrap();
+    }
+    assert!(copy(&source, &g.wic, Orientation::default(), &|| false).is_none());
+    assert_eq!(image_ops::context().0, before.0);
+}
 #[test]
 #[ignore = "Windows PDF/WIC; cancellation and source-change protection without clipboard writes"]
 fn ai_copy_cancels_and_rejects_changed_source_files() {
     let _com = Com::new();
     let file = Fixture::new();
     let pdf = file.pdf();
-    let source = pdf.ai_source(300).unwrap();
+    let source = pdf.copy_source(300).unwrap();
     let g = crate::gfx::Gfx::new(16, 16, 1.).unwrap();
     let count = std::cell::Cell::new(0);
     assert!(copy(&source, &g.wic, Orientation::default(), &|| {
@@ -249,7 +426,7 @@ fn ai_real_file_copy_preserves_native_geometry_without_tile_seams() {
     let started = Instant::now();
     let pdf = crate::app::pdf::Pdf::open(&path).expect("PDF-compatible AI");
     let open_ms = started.elapsed().as_secs_f64() * 1000.;
-    let source = pdf.ai_source(150).unwrap();
+    let source = pdf.copy_source(150).unwrap();
     let g = crate::gfx::Gfx::new(16, 16, 1.).unwrap();
     let started = Instant::now();
     let (blocks, size) = copy(
@@ -275,7 +452,16 @@ fn ai_real_file_copy_preserves_native_geometry_without_tile_seams() {
     let s = page.Size().unwrap();
     let logical = (s.Width, s.Height);
     let target = dimensions(logical, 150).unwrap();
-    let full = render_band(&page, logical, target, (0, target.1), &g.wic, &|| false).unwrap();
+    let full = render_band(
+        &page,
+        logical,
+        target,
+        (0, target.1),
+        &g.wic,
+        &|| false,
+        true,
+    )
+    .unwrap();
     page.Close().unwrap();
     let png = unsafe { block_bytes(&blocks.0[0]) };
     let (actual, pixels, _) = png_pixels(&g.wic, &png);
@@ -301,7 +487,9 @@ fn ai_real_file_copy_preserves_native_geometry_without_tile_seams() {
     // differently for a cropped render. Check geometry and every actual seam;
     // do not require bit identity between different native render rectangles.
     let changed_pixels = pixels
-        .as_chunks::<4>().0.iter()
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(expected.as_chunks::<4>().0.iter())
         .filter(|(a, b)| a != b)
         .count();
