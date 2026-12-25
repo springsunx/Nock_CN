@@ -10,7 +10,7 @@ mod files;
 mod app_entries;
 #[cfg(windows)]
 pub use app_entries::{apps_error, load_apps, load_apps_with_tags, order_apps_for_tags, save_apps_with_tags, tag_name_error, parse_tags};
-#[cfg(test)]
+#[cfg(all(windows, test))]
 pub use app_entries::save_apps;
 
 pub fn data_dir() -> PathBuf {
