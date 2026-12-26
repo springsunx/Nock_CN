@@ -5,13 +5,40 @@ use crate::notice::{Action as NoticeAction, Key, Notice, Priority};
 pub(super) const TIMER: usize = 36;
 
 impl App {
+    pub(crate) fn recording(&self) -> bool {
+        self.audio_feedback.capturing()
+    }
+
+    pub(crate) fn indicators(&self) -> crate::notice::indicators::Strip {
+        // The legacy smart call pill already draws a microphone with its mute state.
+        let call_pill = !self.expanded && self.call_since.is_some()
+            && !self.timer_running() && !self.clock.active();
+        self.cfg.notices.pinned.strip(
+            self.notice_sources.as_ref().and_then(|s| s.locks),
+            self.has_volume && self.muted,
+            self.mic_muted && !call_pill,
+            self.audio_feedback.capturing(),
+        )
+    }
+
+    fn seed_notice_audio(&mut self) {
+        self.read_volume();
+        self.mic_muted = sys::mic_muted();
+        let in_use = self.watches_recording() && sys::mic_in_use();
+        self.audio_feedback.seed(in_use);
+        self.apply_microphone_usage(in_use, Instant::now());
+    }
+
+    pub(super) fn watches_recording(&self) -> bool {
+        self.cfg.smart || self.cfg.notices.microphone || self.cfg.notices.pinned.recording
+    }
+
     pub fn notice(&self) -> Option<&crate::notice::Showing> {
         self.notices.current(Instant::now())
     }
     pub(crate) fn sync_notice_sources(&mut self) {
         self.notice_sources = None;
         self.notices.remove_system();
-        self.audio_feedback.seed(sys::mic_in_use());
         self.notice_sources = Some(crate::notice::sources::Sources::new(
             self.hwnd,
             self.cfg.notices,
@@ -20,8 +47,9 @@ impl App {
         if self.alarm.registered {
             self.alarm.registered = alarms::listen(self.hwnd, true);
         }
-        self.update_call();
+        self.seed_notice_audio();
         self.refresh_notices();
+        self.retarget();
     }
     pub(super) fn refresh_notices(&mut self) {
         let before = self.notices.revision;
@@ -153,7 +181,10 @@ impl App {
             return;
         };
         let events = source.inbox.take();
-        if !events.is_empty() {
+        // A volume fade can generate dozens of endpoint callbacks. Only query
+        // capture sessions at the start of a burst and again before showing it.
+        if !events.is_empty() && (self.audio_feedback.deadline().is_none()
+            || events.iter().any(|e| !matches!(e, Event::Volume(..)))) {
             self.update_call();
         }
         for event in events {
@@ -162,9 +193,11 @@ impl App {
                     if self.expanded && self.page == Page::Controls { self.refresh_control_audio(); }
                     self.audio_feedback.clear_volume();
                     self.notices.cancel(&Key::Volume);
+                    self.notices.cancel(&Key::Microphone);
                     if let Some(source) = self.notice_sources.as_mut() {
                         source.rebind();
                     }
+                    self.read_volume();
                 }
                 Event::Volume(level, muted, _) => {
                     self.output_volume_notice(level, muted, Instant::now());
@@ -193,18 +226,22 @@ impl App {
         self.retarget();
     }
     pub(crate) fn on_notice_input(&mut self, lp: LPARAM) {
-        if let Some(on) = self.notice_sources.as_mut().and_then(|s| s.caps_input(lp)) {
-            self.level_notice(
-                Key::CapsLock,
-                if on {
-                    "大写锁定已开启"
-                } else {
-                    "大写锁定已关闭"
-                },
-                '\u{E765}',
-                None,
-                !on,
-            );
+        if let Some((key, on)) = self.notice_sources.as_mut().and_then(|s| s.lock_input(lp)) {
+            self.lock_feedback(key, on);
+        }
+    }
+    fn lock_feedback(&mut self, key: Key, on: bool) {
+        let cfg = self.cfg.notices;
+        let (enabled, title) = match key {
+            Key::CapsLock => (cfg.caps_lock, if on { "大写锁定已开启" } else { "大写锁定已关闭" }),
+            Key::NumLock => (cfg.num_lock, if on { "数字锁定已开启" } else { "数字锁定已关闭" }),
+            Key::ScrollLock => (cfg.scroll_lock, if on { "滚动锁定已开启" } else { "滚动锁定已关闭" }),
+            _ => return,
+        };
+        if enabled {
+            self.level_notice(key, title, '\u{E765}', None, !on);
+        } else {
+            self.retarget();
         }
     }
     pub(crate) fn on_notice_power(&mut self, wp: WPARAM, lp: LPARAM) {
@@ -219,22 +256,27 @@ impl App {
     }
     pub(crate) fn resume_notice_sources(&mut self) {
         self.notices.remove_system();
-        self.audio_feedback.seed(sys::mic_in_use());
         if let Some(source) = self.notice_sources.as_mut() {
             source.resume();
         }
+        self.seed_notice_audio();
         self.refresh_notices();
         self.retarget();
     }
 
     pub(super) fn apply_microphone_usage(&mut self, in_use: bool, now: Instant) {
-        let on = self.cfg.smart && in_use;
+        // Keep the legacy call pill only when the compact indicator is disabled.
+        let on = self.cfg.smart && in_use && !self.cfg.notices.pinned.recording;
         let call_changed = on != self.call_since.is_some();
         if call_changed {
             self.call_since = on.then_some(now);
         }
-        if self.audio_feedback.microphone(in_use, now) && self.cfg.notices.microphone {
+        let changed = self.audio_feedback.microphone(in_use, now);
+        if changed {
+            // Capture transitions also matter when only the persistent icon is enabled.
             self.notices.cancel(&Key::Volume);
+        }
+        if changed && self.cfg.notices.microphone {
             self.notices.cancel(&Key::Microphone);
             self.level_notice(
                 Key::MicrophoneUse,
@@ -251,7 +293,7 @@ impl App {
                 None,
                 self.mic_muted,
             );
-        } else if call_changed && !self.expanded && !self.timer_running() {
+        } else if call_changed || (changed && self.cfg.notices.pinned.recording) {
             self.retarget();
             self.render();
         }
@@ -261,12 +303,17 @@ impl App {
         // Keep actual output controls in sync even when a correlated hint is hidden.
         self.volume = level as f32 / 100.;
         self.muted = muted;
+        self.has_volume = true;
         if !self.cfg.notices.volume {
             return;
         }
-        if !self.cfg.notices.microphone || mute_changed {
+        if !self.watches_recording() || mute_changed {
             self.audio_feedback.clear_volume();
             self.show_output_volume(crate::notice::audio::Volume { level, muted });
+        } else if self.notice().is_some_and(|s| s.notice.key == Key::MicrophoneUse) {
+            // A fade can last longer than the short callback correlation window.
+            // Never enqueue its tail behind the still-visible capture notice.
+            self.audio_feedback.clear_volume();
         } else {
             self.audio_feedback
                 .volume(crate::notice::audio::Volume { level, muted }, now);
@@ -378,8 +425,15 @@ mod tests {
         assert_eq!(a.notice().unwrap().notice.key, Key::MicrophoneUse);
         assert_eq!(a.volume, 0.2);
 
+        // A delayed step in the automatic fade must not queue a volume bar
+        // behind the microphone notice.
+        a.output_volume_notice(15, false, now + Duration::from_millis(850));
+        a.flush_audio_feedback(now + Duration::from_millis(1250));
+        assert_eq!(a.volume, 0.15);
+        a.notices.dismiss(Instant::now());
+        assert!(a.notice().is_none(), "late volume bar after capture started");
+
         // A real volume adjustment during steady capture still gets feedback.
-        a.notices.cancel(&Key::MicrophoneUse);
         a.output_volume_notice(35, false, now + Duration::from_secs(2));
         a.flush_audio_feedback(now + Duration::from_millis(2350));
         assert_eq!(a.notice().unwrap().notice.key, Key::Volume);
@@ -395,7 +449,12 @@ mod tests {
         assert!(a.mic_muted); // Stopping usage does not mean unmuting the device.
         assert_eq!(a.volume, 0.8);
 
-        a.notices.cancel(&Key::MicrophoneUse);
+        a.output_volume_notice(85, false, now + Duration::from_millis(6300));
+        a.flush_audio_feedback(now + Duration::from_millis(6700));
+        a.notices.dismiss(Instant::now());
+        assert!(a.notice().is_none(), "late volume bar after capture stopped");
+        assert_eq!(a.volume, 0.85);
+
         a.audio_feedback.seed(false);
         a.apply_microphone_usage(true, now + Duration::from_secs(7));
         a.output_volume_notice(80, true, now + Duration::from_millis(7100));
@@ -408,6 +467,14 @@ mod tests {
         a.output_volume_notice(55, false, now + Duration::from_secs(9));
         assert_eq!(a.notice().unwrap().notice.level, Some(55));
         a.notices.remove_system();
+        a.cfg.notices.pinned.recording = true;
+        a.output_volume_notice(75, false, now + Duration::from_millis(9100));
+        assert!(a.notice().is_none());
+        a.apply_microphone_usage(false, now + Duration::from_millis(9200));
+        a.output_volume_notice(90, false, now + Duration::from_millis(9950));
+        a.flush_audio_feedback(now + Duration::from_millis(10300));
+        assert!(a.notice().is_none(), "icon-only mode must also filter automatic restores");
+        assert_eq!(a.volume, 0.9);
         a.cfg.notices.microphone = true;
         a.audio_feedback.seed(true);
         a.apply_microphone_usage(true, now + Duration::from_secs(10));
@@ -528,7 +595,9 @@ mod tests {
         );
         assert_eq!(a.entry_cursor, Some(2));
         assert!(a.expanded);
-        a.mstate.title = "提示期间切换的新曲目".into();
+        let mut next = a.mstate.clone();
+        next.title = "提示期间切换的新曲目".into();
+        a.apply_media_state(next);
         a.expanded = false;
         a.entering = None;
         a.refresh_notices();
@@ -538,8 +607,89 @@ mod tests {
         assert!(a.notice().is_none());
         assert_eq!(a.timer_start, started);
         assert_eq!(a.mstate.title, "提示期间切换的新曲目");
-        assert_eq!(a.target_size(), (COL_MEDIA_W + 58., COL_H));
+        let focused_width = a.target_size().0;
+        assert_eq!(focused_width, COL_MEDIA_W + 58.);
+        assert_eq!(a.target_size().1, COL_H);
         show(&mut a, "restored");
+        // Drive the actual layout and scheduler with synthetic states, without
+        // sending key strokes, recording or changing the machine's audio.
+        use crate::notice::indicators::{Icon, Locks};
+        a.cfg.notices = Default::default();
+        a.sync_notice_sources();
+        a.muted = false;
+        a.mic_muted = false;
+        a.audio_feedback.seed(false);
+        let normal = Locks { caps: false, num: true, scroll: false };
+        let caps = Locks { caps: true, ..normal };
+        a.notice_sources.as_mut().unwrap().locks = Some(caps);
+        a.lock_feedback(Key::CapsLock, true);
+        assert_eq!(a.target_size(), a.base_size());
+        a.lock_feedback(Key::CapsLock, false);
+        assert_eq!(a.notice().unwrap().notice.title, "大写锁定已关闭");
+        a.lock_feedback(Key::CapsLock, true);
+        assert_eq!(a.notice().unwrap().notice.title, "大写锁定已开启");
+        a.notices.advance(Instant::now() + Duration::from_secs(6));
+        assert!(a.notice().is_none());
+        assert_eq!(a.target_size().0, focused_width + 20.);
+        show(&mut a, "caps");
+        a.cfg.notices.caps_lock = false;
+        a.notice_sources.as_mut().unwrap().locks = Some(normal);
+        a.lock_feedback(Key::CapsLock, false);
+        assert!(a.notice().is_none());
+        assert_eq!(a.target_size().0, focused_width);
+        a.cfg.notices.pinned.num_off = true;
+        a.cfg.notices.pinned.scroll = true;
+        a.notice_sources.as_mut().unwrap().locks = Some(Locks { caps: true, num: false, scroll: true });
+        assert_eq!(a.indicators().icons, [Some(Icon::Caps), Some(Icon::NumOff), Some(Icon::Scroll)]);
+        assert_eq!(a.target_size().0, focused_width + 60.);
+        show(&mut a, "keycaps");
+        a.notice_sources.as_mut().unwrap().locks = Some(normal);
+        a.cfg.notices.volume = false;
+        a.cfg.notices.microphone = false;
+        a.cfg.smart = true;
+        a.output_volume_notice(50, true, Instant::now());
+        a.apply_microphone_usage(true, Instant::now());
+        assert!(a.call_since.is_none() && a.notice().is_none());
+        assert_eq!(a.indicators().icons, [Some(Icon::SpeakerMuted), Some(Icon::Recording), None]);
+        show(&mut a, "recording");
+        let mic = a.rect_of(Act::MicrophoneMute).unwrap();
+        assert!(mic.x + mic.w <= a.rect_of(Act::AutoHide).unwrap().x);
+        a.mic_muted = true;
+        assert_eq!(a.indicators().icons[1], Some(Icon::MicMuted));
+        a.notice_sources.as_mut().unwrap().locks = Some(Locks { caps: true, num: false, scroll: true });
+        assert_eq!(a.indicators().extra, 2);
+        show(&mut a, "overflow");
+        assert!(a.rect_of(Act::MicrophoneMute).is_none());
+        a.expanded = true;
+        a.cfg.hidden_tabs = 0;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(a.page.expanded_height());
+        a.snap_tab();
+        a.render();
+        let mut previous = a.rect_of(Act::Pin).unwrap();
+        for page in a.cfg.tab_order.iter().copied() {
+            let tab = a.rect_of(Act::Tab(page)).unwrap();
+            assert!(tab.x >= previous.x + previous.w - 0.01);
+            assert!(tab.w >= crate::ui::tab_label(page).chars().count() as f32 * 12.);
+            previous = tab;
+        }
+        assert!(previous.x + previous.w + 80. <= a.rect_of(Act::Options).unwrap().x);
+        a.expanded = false;
+        a.resume_notice_sources();
+        assert!(a.notice().is_none());
+        assert_eq!(a.timer_start, started);
+        a.timer_start = None;
+        a.timer_left_ms = 0;
+        a.cfg.notices.pinned.recording = false;
+        a.cfg.notices.pinned.mic_muted = true;
+        a.muted = false;
+        a.mic_muted = true;
+        a.notice_sources.as_mut().unwrap().locks = Some(normal);
+        a.apply_microphone_usage(true, Instant::now());
+        assert!(a.call_since.is_some());
+        assert_eq!(a.indicators().width(), 0.);
+        a.apply_microphone_usage(false, Instant::now());
+        assert_eq!(a.indicators().icons[0], Some(Icon::MicMuted));
         assert!(a.preview_notices());
         a.notices.cancel(&Key::Preview);
         a.refresh_notices();
@@ -548,6 +698,11 @@ mod tests {
             brightness: true,
             microphone: false,
             caps_lock: true,
+            num_lock: true,
+            scroll_lock: true,
+            pinned: crate::notice::indicators::Preferences {
+                caps: false, num_off: true, scroll: true, speaker_muted: false, mic_muted: true, recording: false,
+            },
             duration_ms: 4000,
         };
         store::save_config(&a.cfg);

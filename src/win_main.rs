@@ -8,6 +8,7 @@ use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
@@ -201,6 +202,7 @@ fn main() -> Result<()> {
         }
 
         let _ = AddClipboardFormatListener(hwnd);
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         if let Some(a) = app() {
             a.sync_preview_hook();
             a.start_usage();
@@ -359,6 +361,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     match msg {
         WM_INPUT => { a.alarm_input(lp); a.on_notice_input(lp); return DefWindowProcW(hwnd,msg,wp,lp); }
+        WM_WTSSESSION_CHANGE if wp.0 == WTS_SESSION_UNLOCK as usize => a.resume_notice_sources(),
         WM_POWERBROADCAST => {
             a.on_notice_power(wp,lp);
             if wp.0==PBT_APMRESUMEAUTOMATIC as usize {a.resume_notice_sources();}
@@ -413,6 +416,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             options::display_changed(a);
         }
         WM_DESTROY => {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             a.clear_alarm_effects();
             a.usage.finish();
             a.cfg.shortcuts.unregister(hwnd);

@@ -4,6 +4,7 @@
 
 use crate::app::*;
 use crate::gfx::*;
+use crate::notice::indicators::{Icon, Strip};
 use crate::store::{clip_kind_of, preview, AppEntry, ClipKind};
 use crate::sys;
 mod control_center;
@@ -78,7 +79,7 @@ pub fn draw(a: &App, w: f32, h: f32, hits: &mut Vec<Hit>) {
     let e_alpha = ((t - 0.45) / 0.55).clamp(0.0, 1.0);
     if c_alpha > 0.0 {
         let content_w = w - AUTO_HIDE_SPACE;
-        draw_collapsed(a, content_w, c_alpha);
+        draw_collapsed(a, content_w, c_alpha, hits);
         if !a.expanded {
             draw_auto_hide(a, content_w, c_alpha, hits);
         }
@@ -181,7 +182,7 @@ fn draw_timer_status(a: &App, slot: Rect, ca: f32, media: bool) -> f32 {
     width
 }
 
-fn draw_collapsed(a: &App, w: f32, ca: f32) {
+fn draw_collapsed(a: &App, w: f32, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
     let m = &a.mstate;
@@ -195,11 +196,17 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
         g.text(&detail,Rect::new(49.,32.,w-59.,24.),&f.small,T2.fade(ca),Align::Left);
         return;
     }
-    if a.clock.active() && !a.has_media() && !a.alerting() {
+    if let Some(showing)=a.notice() { draw_notice(a,w,ca,showing); return; }
+    let strip = a.indicators();
+    let full = w;
+    let w = w - strip.width();
+    let media_row = a.has_media() && (a.call_since.is_none() || timer || a.clock.active());
+    let start = if media_row { w - 34. } else { w - 3. };
+    draw_indicators(a, strip, start, ch / 2., ca, (!a.expanded).then_some(hits));
+    if a.clock.active() && !a.has_media() {
         draw_timer_status(a,Rect::new(0.,0.,w,ch),ca,false);
         return;
     }
-    if let Some(showing)=a.notice() { draw_notice(a,w,ca,showing); return; }
 
     if let (Some(t0), false) = (a.call_since, timer || a.clock.active()) {
         let mins = t0.elapsed().as_secs() / 60;
@@ -226,9 +233,9 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
             }
         }
         // equaliser bars on the right
-        let bx = w - 10.0 - 20.0;
+        let bx = full - 10.0 - 20.0;
         draw_bars(a, bx, ch / 2.0, ca);
-        let mut right = bx - 8.0;
+        let mut right = w - 38.0;
         if a.clock.active() {
             let width=draw_timer_status(a,Rect::new(38.,0.,(right-38.).max(1.),ch),ca,true);
             right-=width+10.;
@@ -307,7 +314,7 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
         } else if a.cfg.day_line {
             let (_, _, _, _, hh, mm, _, _) = sys::local_time();
             if let Some(frac) = crate::app::day_fraction(hh, mm, a.cfg.day_start, a.cfg.day_end) {
-                let (x, len, y) = (14.0, (w - 28.0).max(1.0), ch - 5.0);
+                let (x, len, y) = (14.0, (full - 28.0).max(1.0), ch - 5.0);
                 g.fill_rrect(Rect::new(x, y, len, 2.0), 1.0, Color(0.15, 0.15, 0.165, ca));
                 g.fill_rrect(Rect::new(x, y, (len * frac).max(2.0), 2.0), 1.0, Color(0.55, 0.53, 0.49, ca));
             }
@@ -315,12 +322,12 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
     }
 
     if timer && a.cfg.idle_focus_bar {
-        draw_focus_line(a, w, ch, ca);
+        draw_focus_line(a, full, ch, ca);
     }
     if a.cfg.state_dot && !a.has_media() {
         draw_state_dot(a, ch, ca);
     }
-    if let Some(k) = a.peek_k() {
+    if let Some(k) = a.peek_k().filter(|_| !media_row || strip.width() == 0.) {
         use crate::buddy::BuddyKind;
         if let Some(kind @ (BuddyKind::Robot | BuddyKind::Cat)) = BuddyKind::from_id(a.cfg.buddy) {
             crate::buddy::draw_peek(g, kind, w - 26.0, ch, k, a.peek_t());
@@ -329,6 +336,46 @@ fn draw_collapsed(a: &App, w: f32, ca: f32) {
 }
 
 /// The state glyph at the left of the idle and timer notch. Shape differs by state, not just colour.
+fn draw_indicators(a: &App, strip: Strip, mut x: f32, y: f32, ca: f32, mut hits: Option<&mut Vec<Hit>>) {
+    let g = &a.gfx;
+    let amber = Color(1., 0.76, 0.25, ca);
+    let red = Color(1., 0.36, 0.34, ca);
+    for icon in strip.icons.into_iter().flatten() {
+        let r = Rect::new(x, y - 10., Strip::STEP, 20.);
+        let cx = r.cx();
+        let keycap = |label: char| {
+            g.stroke_rrect(Rect::new(cx - 6.5, y - 6.5, 13., 13.), 2., amber, 1.25);
+            g.key_label(label, r, amber);
+        };
+        match icon {
+            Icon::Caps => keycap('A'),
+            Icon::Scroll => keycap('S'),
+            Icon::NumOff => {
+                keycap('1');
+                let slash = ((cx - 7., y + 7.), (cx + 7., y - 7.));
+                g.line(slash.0, slash.1, 3., BLACK.fade(ca));
+                g.line(slash.0, slash.1, 1.5, amber);
+            }
+            Icon::SpeakerMuted => g.icon('\u{E74F}', r, &g.fonts.icon14, red),
+            Icon::MicMuted | Icon::Recording => {
+                let muted = icon == Icon::MicMuted;
+                g.icon('\u{E720}', r, &g.fonts.icon14, if muted { red } else { Color(1.,0.54,0.18,ca) });
+                if muted {
+                    g.line((cx-6.,y+6.), (cx+6.,y-6.), 1.6, red);
+                }
+                if let Some(hits) = hits.as_mut().filter(|_| a.recording()) {
+                    hits.push(Hit { r, act: Act::MicrophoneMute });
+                }
+            }
+        }
+        x += Strip::STEP;
+    }
+    if strip.extra > 0 {
+        let label = if strip.extra == 1 { "+1" } else { "+2" };
+        g.text(label, Rect::new(x,y-10.,Strip::STEP,20.), &g.fonts.tiny, T2.fade(ca), Align::Center);
+    }
+}
+
 fn draw_state_dot(a: &App, ch: f32, ca: f32) {
     let g = &a.gfx;
     let (cx, cy) = (13.0, ch / 2.0);
@@ -448,12 +495,17 @@ pub fn tab_label(page: Page) -> &'static str {
 }
 
 /// Visible tabs and their hit rectangles, in display order.
-pub fn tab_rects(cfg: &crate::store::Config) -> Vec<(Page, Rect)> {
-    // Each tab uses full-width Chinese characters with 8 px of padding on either side.
-    let widths: Vec<_> = cfg.tab_order.iter().copied().filter(|p| p.visible(cfg.hidden_tabs))
+pub fn tab_rects(cfg: &crate::store::Config, reserved: f32) -> Vec<(Page, Rect)> {
+    // Reduce padding only when all the labels and indicators would otherwise overlap.
+    let mut widths: Vec<_> = cfg.tab_order.iter().copied().filter(|p| p.visible(cfg.hidden_tabs))
         .map(|p| (p, tab_label(p).chars().count() as f32 * 12.0 + 16.0)).collect();
-    let total: f32 = widths.iter().map(|(_, w)| w).sum();
-    let (left, right) = (46.0, EXP_W - 72.0);
+    let (left, right) = (46.0, EXP_W - 72.0 - reserved);
+    let mut total: f32 = widths.iter().map(|(_, w)| w).sum();
+    if total > right - left {
+        let trim = (total - right + left) / widths.len() as f32;
+        for (_, w) in &mut widths { *w -= trim; }
+        total = right - left;
+    }
     let gaps = widths.len().saturating_sub(1) as f32;
     let gap = ((right - left - total) / gaps.max(1.0)).clamp(0.0, 12.0);
     let used = total + gap * gaps;
@@ -491,7 +543,9 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 
     // the active-tab highlight slides from tab to tab; each label takes the accent
     // colour in proportion to how much of the highlight is behind it
-    let rects = tab_rects(&a.cfg);
+    let strip = a.indicators();
+    draw_indicators(a, strip, EXP_W - 72. - strip.width(), 22., ca, None);
+    let rects = tab_rects(&a.cfg, strip.width());
     let pill = Rect::new(a.tab_x, 8.0, a.tab_w, 28.0);
     if a.page.visible(a.cfg.hidden_tabs) {
         g.fill_rrect(pill, 14.0, a.accent.fade(0.20 * ca));

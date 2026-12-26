@@ -397,6 +397,22 @@ pub fn load_config() -> Config {
                 #[cfg(windows)]
                 "notice_caps_lock" => cfg.notices.caps_lock=on,
                 #[cfg(windows)]
+                "notice_num_lock" => cfg.notices.num_lock=on,
+                #[cfg(windows)]
+                "notice_scroll_lock" => cfg.notices.scroll_lock=on,
+                #[cfg(windows)]
+                "pin_caps_lock" => cfg.notices.pinned.caps=on,
+                #[cfg(windows)]
+                "pin_num_lock_off" => cfg.notices.pinned.num_off=on,
+                #[cfg(windows)]
+                "pin_scroll_lock" => cfg.notices.pinned.scroll=on,
+                #[cfg(windows)]
+                "pin_speaker_muted" => cfg.notices.pinned.speaker_muted=on,
+                #[cfg(windows)]
+                "pin_mic_muted" => cfg.notices.pinned.mic_muted=on,
+                #[cfg(windows)]
+                "pin_recording" => cfg.notices.pinned.recording=on,
+                #[cfg(windows)]
                 "notice_duration_ms" => cfg.notices.duration_ms=v.trim().parse::<u16>().unwrap_or(1800).clamp(800,5000),
                 "hover_expand" => cfg.hover_expand = on,
                 "eq_animation" => cfg.eq_animation = on,
@@ -612,6 +628,13 @@ pub fn save_config(c: &Config) {
     let text = text + &format!("countdown_sound={}\ncountdown_hold_secs={}\nclip_limit={}\nkeep_history={}\n",b(c.countdown_sound),countdown_hold_secs(c.countdown_hold_secs),c.clip_limit,b(c.keep_history)) + &c.shortcuts.serialize();
     #[cfg(windows)]
     let text=text+&format!("notice_volume={}\nnotice_brightness={}\nnotice_microphone={}\nnotice_caps_lock={}\nnotice_duration_ms={}\n",b(c.notices.volume),b(c.notices.brightness),b(c.notices.microphone),b(c.notices.caps_lock),c.notices.duration_ms);
+    #[cfg(windows)]
+    let text = {
+        let p = c.notices.pinned;
+        text + &format!("notice_num_lock={}\nnotice_scroll_lock={}\npin_caps_lock={}\npin_num_lock_off={}\npin_scroll_lock={}\npin_speaker_muted={}\npin_mic_muted={}\npin_recording={}\n",
+            b(c.notices.num_lock), b(c.notices.scroll_lock), b(p.caps), b(p.num_off),
+            b(p.scroll), b(p.speaker_muted), b(p.mic_muted), b(p.recording))
+    };
     #[cfg(windows)]
     let text=text+&format!("# PDF / AI 复制图片 DPI（72 至 600，默认 150）\nai_copy_dpi={}\n",ai_copy_dpi(c.ai_copy_dpi));
     #[cfg(windows)]

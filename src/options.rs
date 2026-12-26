@@ -9,6 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{App, Page};
+use crate::notice::indicators::Icon as StatusIcon;
 #[cfg(test)]
 use crate::app::PAGES;
 use crate::gfx::{Align, Color, Gfx, Rect};
@@ -53,7 +54,8 @@ enum Switch {
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
     FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound, CountdownSound,
     PanelPreview, ShellPreview, HoldPreview, PreviewFullscreen, RevealTc,
-    NoticeVolume, NoticeBrightness, NoticeMicrophone, NoticeCaps,
+    NoticeVolume, NoticeBrightness, NoticeMicrophone, NoticeCaps, NoticeNum, NoticeScroll,
+    Pinned(StatusIcon),
     AutoBreak, Peek, Scenes, Autostart, StartMenu,
 }
 
@@ -65,6 +67,9 @@ impl Switch {
             Self::NoticeBrightness => config.notices.brightness,
             Self::NoticeMicrophone => config.notices.microphone,
             Self::NoticeCaps => config.notices.caps_lock,
+            Self::NoticeNum => config.notices.num_lock,
+            Self::NoticeScroll => config.notices.scroll_lock,
+            Self::Pinned(icon) => config.notices.pinned.enabled(icon),
             Self::PanelPreview => config.panel_preview,
             Self::ShellPreview => config.shell_preview,
             Self::HoldPreview => config.hold_preview,
@@ -96,12 +101,17 @@ impl Switch {
     fn toggle(self, app: &mut App) {
         match self {
             Self::Lyrics => app.toggle_lyrics(),
-            Self::NoticeVolume | Self::NoticeBrightness | Self::NoticeMicrophone | Self::NoticeCaps => {
+            Self::NoticeVolume | Self::NoticeBrightness | Self::NoticeMicrophone | Self::NoticeCaps
+            | Self::NoticeNum | Self::NoticeScroll | Self::Pinned(_) => {
                 let value=match self {
                     Self::NoticeVolume=>&mut app.cfg.notices.volume,
                     Self::NoticeBrightness=>&mut app.cfg.notices.brightness,
                     Self::NoticeMicrophone=>&mut app.cfg.notices.microphone,
-                    _=>&mut app.cfg.notices.caps_lock,
+                    Self::NoticeCaps=>&mut app.cfg.notices.caps_lock,
+                    Self::NoticeNum=>&mut app.cfg.notices.num_lock,
+                    Self::NoticeScroll=>&mut app.cfg.notices.scroll_lock,
+                    Self::Pinned(icon)=>app.cfg.notices.pinned.setting(icon),
+                    _=>unreachable!(),
                 };
                 *value = !*value;
                 app.sync_notice_sources();
@@ -363,8 +373,18 @@ impl Category {
                     toggle("屏幕亮度",Switch::NoticeBrightness),
                     toggle("麦克风使用与静音状态",Switch::NoticeMicrophone),
                     toggle("大写锁定 Caps Lock",Switch::NoticeCaps),
+                    toggle("数字锁定 Num Lock",Switch::NoticeNum),
+                    toggle("滚动锁定 Scroll Lock",Switch::NoticeScroll),
                     pick("系统状态提示时长",Choice::NoticeDuration),
                     row("预览动态提示",Action::Run(Command::PreviewNotice)),
+                ] },
+                Group { title: "刘海常驻状态", rows: &[
+                    toggle("大写锁定开启时", Switch::Pinned(StatusIcon::Caps)),
+                    toggle("数字锁定关闭时", Switch::Pinned(StatusIcon::NumOff)),
+                    toggle("滚动锁定开启时", Switch::Pinned(StatusIcon::Scroll)),
+                    toggle("扬声器静音时", Switch::Pinned(StatusIcon::SpeakerMuted)),
+                    toggle("麦克风静音时", Switch::Pinned(StatusIcon::MicMuted)),
+                    toggle("麦克风使用时", Switch::Pinned(StatusIcon::Recording)),
                 ] },
             ] },
             Self::Buddy => const { &[
@@ -1305,7 +1325,7 @@ mod tests {
         click(&mut app, Action::MoveTab(Page::Controls, false));
         assert_eq!(app.cfg.tab_order[..2], [Page::Controls, Page::Media]);
         assert_eq!(store::load_config().tab_order, app.cfg.tab_order);
-        assert_eq!(ui::tab_rects(&app.cfg)[0].0, Page::Controls);
+        assert_eq!(ui::tab_rects(&app.cfg, app.indicators().width())[0].0, Page::Controls);
         for page in PAGES.into_iter().filter(|&page| page != Page::Media) {
             click(&mut app, Action::Tab(page));
         }

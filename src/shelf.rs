@@ -610,7 +610,7 @@ mod tests {
             app.toggle_tab(Page::Media);
             assert!(!Page::Media.visible(store::load_config().hidden_tabs));
             assert_eq!(app.page, Page::Controls);
-            assert!(!crate::ui::tab_rects(&app.cfg).iter().any(|(p, _)| *p == Page::Media));
+            assert!(!crate::ui::tab_rects(&app.cfg, app.indicators().width()).iter().any(|(p, _)| *p == Page::Media));
         }
 
         assert_eq!(drop_file(&target, &exe), DROPEFFECT_COPY);

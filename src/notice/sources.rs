@@ -9,7 +9,9 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Power::*;
 use windows::Win32::System::SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL};
+use super::indicators::Locks;
+use super::Key;
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -143,8 +145,8 @@ impl IMMNotificationClient_Impl for DeviceEvents_Impl {
     fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
         Ok(())
     }
-    fn OnDefaultDeviceChanged(&self, _: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
-        if role == eConsole {
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
+        if (flow == eRender && role == eMultimedia) || (flow == eCapture && role == eConsole) {
             self.inbox.post(Event::Rebind);
         }
         Ok(())
@@ -197,7 +199,9 @@ impl AudioEvents {
             }
             let made = (|| -> Result<Binding> {
                 unsafe {
-                    let device = self.enumerator.GetDefaultAudioEndpoint(flow, eConsole)?;
+                    // Match sys::get_volume and sys::mic_muted even if roles differ.
+                    let role = if capture { eConsole } else { eMultimedia };
+                    let device = self.enumerator.GetDefaultAudioEndpoint(flow, role)?;
                     let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
                     // Seed before registering: merely opening the app is not a change.
                     let previous = Mutex::new((
@@ -241,17 +245,35 @@ pub fn keyboard(hwnd: HWND, on: bool) -> bool {
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32).is_ok() }
 }
 
+impl Locks {
+    fn read() -> Self {
+        unsafe {
+            Self {
+                caps: GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0,
+                num: GetKeyState(VK_NUMLOCK.0 as i32) & 1 != 0,
+                scroll: GetKeyState(VK_SCROLL.0 as i32) & 1 != 0,
+            }
+        }
+    }
+}
+
 pub struct Sources {
     pub inbox: Arc<Inbox>,
     settings: super::Settings,
     audio: Option<AudioEvents>,
     power: Option<HPOWERNOTIFY>,
     hwnd: HWND,
-    caps: Option<bool>,
+    pub(crate) locks: Option<Locks>,
     brightness: Option<u8>,
 }
 impl Sources {
-    pub fn new(hwnd: HWND, settings: super::Settings) -> Self {
+    pub fn new(hwnd: HWND, mut settings: super::Settings) -> Self {
+        // Subscribe to the union. App still gates notifications separately.
+        let pinned = settings.pinned;
+        settings.volume |= pinned.speaker_muted;
+        settings.microphone |= pinned.mic_muted || pinned.recording;
+        let watch_keys = settings.caps_lock || settings.num_lock || settings.scroll_lock
+            || pinned.caps || pinned.num_off || pinned.scroll;
         let inbox = Inbox::new(hwnd);
         let audio = if settings.volume || settings.microphone {
             AudioEvents::new(inbox.clone(), settings).ok()
@@ -270,15 +292,14 @@ impl Sources {
         } else {
             None
         };
-        let caps = (settings.caps_lock && keyboard(hwnd, true))
-            .then(|| unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 });
+        let locks = (watch_keys && keyboard(hwnd, true)).then(Locks::read);
         Self {
             inbox,
             settings,
             audio,
             power,
             hwnd,
-            caps,
+            locks,
             brightness: None,
         }
     }
@@ -290,19 +311,19 @@ impl Sources {
         }
     }
     pub fn restore_keyboard(&self) {
-        if self.caps.is_some() {
+        if self.locks.is_some() {
             keyboard(self.hwnd, true);
         }
     }
     pub fn resume(&mut self) {
         self.brightness = None;
-        if self.caps.is_some() {
-            self.caps = Some(unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 });
+        if self.locks.is_some() {
+            self.locks = Some(Locks::read());
         }
         self.rebind();
     }
-    pub fn caps_input(&mut self, lp: LPARAM) -> Option<bool> {
-        let before = self.caps?;
+    pub fn lock_input(&mut self, lp: LPARAM) -> Option<(Key, bool)> {
+        let locks = self.locks.as_mut()?;
         let mut raw = RAWINPUT::default();
         let mut count = size_of::<RAWINPUT>() as u32;
         let read = unsafe {
@@ -321,12 +342,17 @@ impl Sources {
             return None;
         }
         let key = unsafe { raw.data.keyboard };
-        if key.VKey != VK_CAPITAL.0 || key.Flags & 1 == 0 {
+        if key.Flags & 1 == 0 {
             return None;
         }
-        let after = unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 };
-        self.caps = Some(after);
-        (before != after).then_some(after)
+        let (kind, state) = match key.VKey {
+            vk if vk == VK_CAPITAL.0 => (Key::CapsLock, &mut locks.caps),
+            vk if vk == VK_NUMLOCK.0 => (Key::NumLock, &mut locks.num),
+            vk if vk == VK_SCROLL.0 => (Key::ScrollLock, &mut locks.scroll),
+            _ => return None,
+        };
+        let after = unsafe { GetKeyState(key.VKey as i32) & 1 != 0 };
+        (std::mem::replace(state, after) != after).then_some((kind, after))
     }
     pub fn power_event(&mut self, wp: WPARAM, lp: LPARAM) -> Option<u8> {
         if !self.settings.brightness || wp.0 != PBT_POWERSETTINGCHANGE as usize || lp.0 == 0 {
@@ -355,7 +381,7 @@ impl Drop for Sources {
                 let _ = UnregisterPowerSettingNotification(power);
             }
         }
-        if self.caps.is_some() {
+        if self.locks.is_some() {
             keyboard(self.hwnd, false);
         }
     }
@@ -491,9 +517,9 @@ mod tests {
         let before = snapshots(&sources);
         sources.rebind();
         assert_eq!(snapshots(&sources), before);
-        eprintln!("read-only source registration: {} audio endpoints; brightness notifications={}; raw Caps Lock={}",before.len(),sources.power.is_some(),sources.caps.is_some());
+        eprintln!("read-only source registration: {} audio endpoints; brightness notifications={}; raw lock keys={}",before.len(),sources.power.is_some(),sources.locks.is_some());
         assert!(
-            sources.caps.is_some(),
+            sources.locks.is_some(),
             "raw keyboard registration should work on the hidden target"
         );
     }

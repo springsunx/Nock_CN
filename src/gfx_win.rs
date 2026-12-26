@@ -44,6 +44,7 @@ pub struct Fonts {
     pub small: IDWriteTextFormat,
     pub menu: IDWriteTextFormat,
     pub tiny: IDWriteTextFormat,
+    keycap: IDWriteTextFormat,
     pub big: IDWriteTextFormat,
     pub icon14: IDWriteTextFormat,
     pub icon18: IDWriteTextFormat,
@@ -99,6 +100,7 @@ fn preview_bitmap_props() -> D2D1_BITMAP_PROPERTIES {
 }
 
 pub struct Gfx {
+    key_labels: [std::cell::OnceCell<Option<KeyLabel>>; 3],
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
     pub wic: IWICImagingFactory,
@@ -114,6 +116,12 @@ pub struct Gfx {
     /// backing bitmap size; only the test snapshot helper reads it
     #[allow(dead_code)]
     dims: (i32, i32),
+}
+
+struct KeyLabel {
+    layout: IDWriteTextLayout,
+    cx: f32,
+    cy: f32,
 }
 
 impl Gfx {
@@ -155,6 +163,7 @@ impl Gfx {
 
             let fonts = make_fonts(&dw)?;
             Ok(Gfx {
+                key_labels: Default::default(),
                 d2d,
                 dw,
                 wic,
@@ -472,6 +481,29 @@ impl Gfx {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+    }
+
+    /// Centre the visible ink, not the line box (which reserves descender space).
+    pub(crate) fn key_label(&self, label: char, r: Rect, color: Color) {
+        let index = match label { 'A' => 0, '1' => 1, 'S' => 2, _ => return };
+        let cached = self.key_labels[index].get_or_init(|| unsafe {
+            let layout = self.dw.CreateTextLayout(&[label as u16], &self.fonts.keycap, 20., 20.).ok()?;
+            let ink = layout.GetOverhangMetrics().ok()?;
+            Some(KeyLabel {
+                layout,
+                cx: (20. + ink.right - ink.left) * 0.5,
+                cy: (20. + ink.bottom - ink.top) * 0.5,
+            })
+        });
+        if let Some(key) = cached {
+            let origin = windows_numerics::Vector2 { X: r.cx() - key.cx, Y: r.cy() - key.cy };
+            unsafe {
+                self.brush.SetColor(&color.d2d());
+                self.rt.DrawTextLayout(origin, &key.layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+            }
+        } else {
+            self.text(label.encode_utf8(&mut [0; 4]), r, &self.fonts.keycap, color, Align::Center);
         }
     }
 
@@ -856,12 +888,61 @@ fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
             small: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
             menu: text(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0)?,
             tiny: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,
+            keycap: text(w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.7)?,
             big: text(ui, DWRITE_FONT_WEIGHT_LIGHT, 34.0)?,
             icon14: text(icon_family, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
             icon18: text(icon_family, DWRITE_FONT_WEIGHT_NORMAL, 18.0)?,
             icon22: text(icon_family, DWRITE_FONT_WEIGHT_NORMAL, 22.0)?,
         })
     }
+}
+
+#[test]
+#[ignore = "requires a Windows DirectWrite drawing surface"]
+fn keycap_ink_is_centered_at_each_display_scale() {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        let (w, h) = ((80. * scale) as i32, (32. * scale) as i32);
+        let g = Gfx::new(w, h, scale).unwrap();
+        let amber = Color::rgb(255, 194, 64);
+        let mut offsets = Vec::new();
+        g.begin(w, h).unwrap();
+        for (cx, label) in [(16., 'A'), (40., '1'), (64., 'S')] {
+            g.key_label(label, Rect::new(cx - 10., 6., 20., 20.), amber);
+        }
+        g.end().unwrap();
+        let (_, _, pixels) = g.snapshot();
+        for cx in [16., 40., 64.] {
+            let mid = (cx * scale) as i32;
+            let mut bounds = (w, h, 0, 0);
+            for y in 0..h {
+                for x in mid-10..mid+10 {
+                    if pixels[((y*w + x)*4 + 3) as usize] >= 48 {
+                        bounds = (bounds.0.min(x), bounds.1.min(y), bounds.2.max(x+1), bounds.3.max(y+1));
+                    }
+                }
+            }
+            assert!(bounds.0 < bounds.2 && bounds.1 < bounds.3);
+            offsets.push(((bounds.0+bounds.2) as f32 / 2. - mid as f32,
+                          (bounds.1+bounds.3) as f32 / 2. - h as f32 / 2.));
+        }
+        eprintln!("scale {scale}, A/1/S centre offsets: {offsets:?}");
+        if let Some(dir) = std::env::var_os("PREVIEW_DIR") {
+            g.begin(w, h).unwrap();
+            g.fill_rrect(Rect::new(0., 0., 80., 32.), 0., Color::rgb(26, 19, 25));
+            for (cx, label) in [(30., 'A'), (50., 'S')] {
+                g.stroke_rrect(Rect::new(cx - 6.5, 9.5, 13., 13.), 2., amber, 1.25);
+                g.key_label(label, Rect::new(cx - 10., 6., 20., 20.), amber);
+            }
+            g.end().unwrap();
+            let mut raw = w.to_le_bytes().to_vec();
+            raw.extend(h.to_le_bytes());
+            raw.extend(g.snapshot().2);
+            std::fs::write(std::path::Path::new(&dir).join(format!("notice_keys{}.raw", (scale*100.) as i32)), raw).unwrap();
+        }
+        assert!(offsets.iter().all(|(x,y)| x.abs() <= 0.5 && y.abs() <= 0.5));
+    }
+    unsafe { CoUninitialize() };
 }
 
 fn font_exists(dw: &IDWriteFactory, family: PCWSTR) -> bool {

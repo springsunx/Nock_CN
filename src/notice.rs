@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 pub mod audio;
+pub mod indicators;
 pub mod sources;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -21,6 +22,8 @@ pub enum Key {
     Microphone,
     MicrophoneUse,
     CapsLock,
+    NumLock,
+    ScrollLock,
     Clipboard,
     Screenshot,
     Battery,
@@ -94,6 +97,9 @@ pub struct Settings {
     pub brightness: bool,
     pub microphone: bool,
     pub caps_lock: bool,
+    pub num_lock: bool,
+    pub scroll_lock: bool,
+    pub pinned: indicators::Preferences,
     pub duration_ms: u16,
 }
 impl Default for Settings {
@@ -103,6 +109,9 @@ impl Default for Settings {
             brightness: true,
             microphone: true,
             caps_lock: true,
+            num_lock: false,
+            scroll_lock: false,
+            pinned: indicators::Preferences::default(),
             duration_ms: 1800,
         }
     }
@@ -268,6 +277,8 @@ impl Queue {
                     | Key::Microphone
                     | Key::MicrophoneUse
                     | Key::CapsLock
+                    | Key::NumLock
+                    | Key::ScrollLock
             )
         };
         self.waiting.retain(|w| !system(&w.notice.key));

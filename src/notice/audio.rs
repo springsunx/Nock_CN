@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 const SETTLE: Duration = Duration::from_millis(350);
-const TRANSITION: Duration = Duration::from_millis(500);
+const TRANSITION: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Volume {
@@ -21,6 +21,9 @@ pub struct Feedback {
     pending: Option<Pending>,
 }
 impl Feedback {
+    pub fn capturing(&self) -> bool {
+        self.capture == Some(true)
+    }
     pub fn seed(&mut self, capture: bool) {
         self.capture = Some(capture);
         self.transition_until = None;

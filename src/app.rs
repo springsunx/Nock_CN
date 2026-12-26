@@ -1155,6 +1155,15 @@ impl App {
     }
 
     fn target_size(&self) -> (f32, f32) {
+        let (w, h) = self.base_size();
+        if self.expanded || self.alarm.started.is_some() || self.alerting() {
+            (w, h)
+        } else {
+            (w + self.indicators().width(), h)
+        }
+    }
+
+    fn base_size(&self) -> (f32, f32) {
         if self.expanded {
             (EXP_W, self.page.expanded_height())
         } else if self.alarm.started.is_some() {
@@ -1941,9 +1950,17 @@ impl App {
 
     /// Show or hide the call pill when the microphone starts or stops being used.
     pub fn update_call(&mut self) {
-        let in_use = (self.cfg.smart || self.cfg.notices.microphone) && sys::mic_in_use();
+        if !self.watches_recording() && !self.cfg.notices.pinned.mic_muted {
+            self.apply_microphone_usage(false, Instant::now());
+            return;
+        }
+        let in_use = self.watches_recording() && sys::mic_in_use();
+        let previous = self.mic_muted;
         self.mic_muted = sys::mic_muted();
         self.apply_microphone_usage(in_use, Instant::now());
+        if previous != self.mic_muted {
+            self.retarget();
+        }
     }
 
     /// Re-read the calendar link about hourly and announce a meeting that starts within 5 minutes.
@@ -1991,6 +2008,7 @@ impl App {
 
     pub fn toggle_smart(&mut self) {
         self.cfg.smart = !self.cfg.smart;
+        self.update_call();
         store::save_config(&self.cfg);
     }
 
@@ -2374,7 +2392,11 @@ impl App {
             self.toggle_auto_hide();
             return;
         }
-        let mic_mid = (self.sw.x - AUTO_HIDE_SPACE) / 2.0;
+        if !self.expanded && self.hit_at(x, y) == Some(Act::MicrophoneMute) {
+            self.toggle_control_microphone();
+            return;
+        }
+        let mic_mid = (self.sw.x - AUTO_HIDE_SPACE - self.indicators().width()) / 2.0;
         if !self.expanded && !self.alerting() && !self.timer_running() && !self.clock.active() && self.call_since.is_some() && x > mic_mid - 58.0 && x < mic_mid - 18.0 {
             self.toggle_control_microphone();
             self.render();
@@ -3997,7 +4019,7 @@ impl App {
     }
 
     fn current_tab_rect(&self) -> Option<Rect> {
-        crate::ui::tab_rects(&self.cfg).into_iter()
+        crate::ui::tab_rects(&self.cfg, self.indicators().width()).into_iter()
             .find_map(|(page, rect)| (page == self.page).then_some(rect))
     }
 
