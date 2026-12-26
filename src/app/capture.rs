@@ -1,4 +1,4 @@
-//! A frozen virtual desktop for window/rectangle selection and clipboard image handling.
+//! A frozen monitor for window/rectangle selection and clipboard image handling.
 use super::*;
 use std::{collections::HashMap, fs, mem::size_of};
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -138,9 +138,11 @@ impl Frame {
             let bmp = CreateCompatibleBitmap(dc, w, h);
             let frame = if !bmp.is_invalid() && !mem.is_invalid() {
                 let prev = SelectObject(mem, bmp.into());
-                let ok = BitBlt(mem, 0, 0, w, h, Some(dc), r.left, r.top, SRCCOPY | CAPTUREBLT).is_ok();
+                let copy = BitBlt(mem, 0, 0, w, h, Some(dc), r.left, r.top, SRCCOPY | CAPTUREBLT);
+                #[cfg(test)]
+                if let Err(err) = &copy { eprintln!("BitBlt {r:?} failed: {err}"); }
                 SelectObject(mem, prev);
-                if ok {
+                if copy.is_ok() {
                     Self::bitmap(dc, bmp)
                 } else {
                     None
@@ -631,50 +633,29 @@ unsafe extern "system" fn windows_above(h: HWND, lp: LPARAM) -> BOOL {
     }
     BOOL(1)
 }
-fn screens(bounds: RECT) -> Vec<RECT> {
-    unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, out: LPARAM) -> BOOL {
-        (*(out.0 as *mut Vec<RECT>)).push(*r); BOOL(1)
-    }
-    let mut all: Vec<RECT> = Vec::new();
-    unsafe { let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut all as *mut _ as isize)); }
-    all.into_iter().filter_map(|r| bounded(r,bounds)).map(|r| RECT {left:r.left-bounds.left,top:r.top-bounds.top,right:r.right-bounds.left,bottom:r.bottom-bounds.top}).collect()
+fn window_on_screen(window: RECT, screen: RECT) -> Option<RECT> {
+    let r = bounded(window, screen)?;
+    Some(RECT {
+        left: r.left - screen.left,
+        top: r.top - screen.top,
+        right: r.right - screen.left,
+        bottom: r.bottom - screen.top,
+    })
 }
-fn capture(full: bool) -> std::result::Result<Option<Frame>, ()> {
-    unsafe {
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let bounds = RECT {
-            left: x,
-            top: y,
-            right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        };
-        let frame = Frame::desktop(bounds).ok_or(())?;
-        if full { return Ok(Some(frame)); }
-        let mut windows = Vec::<RECT>::new();
-        let _ = EnumWindows(Some(windows_above), LPARAM(&mut windows as *mut _ as isize));
-        windows = windows
-            .into_iter()
-            .filter_map(|r| bounded(r, bounds))
-            .map(|r| RECT {
-                left: r.left - x,
-                top: r.top - y,
-                right: r.right - x,
-                bottom: r.bottom - y,
-            })
-            .collect();
-        let picker = Picker {
-            canvas: None,
-            frame,
-            windows,
-            screens: screens(bounds),
-            cursor: POINT::default(),
-            origin: None,
-            area: None,
-            finished: false,
-        };
-        Ok(picker.pick(bounds))
-    }
+fn screen_picker(monitor: &sys::Monitor) -> Option<Picker> {
+    let bounds = monitor.rect;
+    let frame = Frame::desktop(bounds)?;
+    let mut windows = Vec::<RECT>::new();
+    unsafe { let _ = EnumWindows(Some(windows_above), LPARAM(&mut windows as *mut _ as isize)); }
+    let windows = windows.into_iter().filter_map(|r| window_on_screen(r, bounds)).collect();
+    Some(Picker::new(frame, windows, monitor.scale))
+}
+fn capture(keys: Option<&picker::PickerKeys>, monitor: sys::Monitor) -> std::result::Result<Option<Frame>, ()> {
+    let Some(keys) = keys else {
+        return Frame::desktop(monitor.rect).map(Some).ok_or(());
+    };
+    let picker = screen_picker(&monitor).ok_or(())?;
+    Ok(unsafe { picker.pick(monitor.rect, keys) })
 }
 
 pub struct Picture {
@@ -1172,6 +1153,14 @@ impl App {
         if self.modal_open || self.capturing() || self.pictures.pending.is_some() {
             return;
         }
+        // Full-screen uses this display. The region picker can follow the cursor later.
+        let mut cursor = POINT::default();
+        let monitor = unsafe { GetCursorPos(&mut cursor) }.ok()
+            .and_then(|_| sys::monitor_at_point(cursor.x, cursor.y));
+        let Some(monitor) = monitor else {
+            self.pill_alert("截图失败", 2);
+            return;
+        };
         self.close_launcher_now();
         self.close_pop();
         self.cancel_panel_tip();
@@ -1196,9 +1185,12 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.pictures.rx = Some(rx);
         let _ = std::thread::Builder::new().name("nock-capture".into()).spawn(move || {
+            let keys = (!full).then(picker::PickerKeys::register);
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             std::thread::sleep(std::time::Duration::from_millis(65));
-            let result = capture(full).map(|frame| {
+            let result = capture(keys.as_ref(), monitor);
+            drop(keys);
+            let result = result.map(|frame| {
                 frame.map(|frame| {
                     let image = ClipboardImage::on_capture_thread(&frame);
                     (frame, image)
@@ -1494,6 +1486,37 @@ mod tests {
         assert!(pinned_path("\0截图:../test").is_none());
     }
     #[test]
+    fn window_selection_is_local_to_one_monitor_even_with_negative_origins() {
+        let left = RECT { left: -1920, top: -120, right: 0, bottom: 960 };
+        let right = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let window = RECT { left: -300, top: -50, right: 550, bottom: 1050 };
+        assert_eq!(window_on_screen(window, left),
+            Some(RECT { left: 1620, top: 70, right: 1920, bottom: 1080 }));
+        assert_eq!(window_on_screen(window, right),
+            Some(RECT { left: 0, top: 0, right: 550, bottom: 1050 }));
+        assert_eq!(window_on_screen(left, right), None);
+        assert_eq!(window_on_screen(right, left), None);
+    }
+
+    #[test]
+    #[ignore = "reads each local display into memory, compares dimensions, never saves or copies pixels"]
+    fn screen_capture_matches_each_display_in_physical_pixels() {
+        use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let displays = sys::monitor_list();
+        assert!(!displays.is_empty());
+        for display in displays {
+            let r = display.rect;
+            let selected = sys::monitor_at_point((r.left + r.right) / 2, (r.top + r.bottom) / 2).unwrap();
+            assert_eq!(selected.rect, r);
+            let frame = capture(None, selected).unwrap_or_else(|_| panic!("cannot capture {r:?}")).unwrap();
+            assert_eq!((frame.w, frame.h), (r.right - r.left, r.bottom - r.top));
+            eprintln!("display at ({}, {}), scale {}: {} x {}", r.left, r.top, display.scale, frame.w, frame.h);
+        }
+        unsafe { let _ = SetThreadDpiAwarenessContext(previous); }
+    }
+
+    #[test]
     fn short_click_picks_front_window_drag_overrides_it() {
         let a = RECT {
             left: 2,
@@ -1507,15 +1530,8 @@ mod tests {
             top: 0,
             bottom: 24,
         };
-        let p = Picker {
-            canvas: None,
-            frame: Frame::new(30, 25).unwrap(),
-            screens: vec![], cursor: POINT::default(),
-            windows: vec![a, b],
-            origin: Some(POINT { x: 5, y: 5 }),
-            area: None,
-            finished: false,
-        };
+        let mut p = Picker::new(Frame::new(30, 25).unwrap(), vec![a, b], 1.);
+        p.origin = Some(POINT { x: 5, y: 5 });
         assert_eq!(p.at(POINT { x: 6, y: 5 }), Some(a));
         assert_eq!(
             p.at(POINT { x: 17, y: 18 }),

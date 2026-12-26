@@ -69,8 +69,11 @@ pub struct Raster {
 }
 impl Raster {
     fn validate(&self) -> Result<()> {
-        let pixels = u64::from(self.width) * u64::from(self.height);
-        if self.width == 0 || self.height == 0 || pixels > 64_000_000 || self.pixels.len() as u64 != pixels * 4 {
+        Self::validate_pixels(self.width, self.height, &self.pixels)
+    }
+    fn validate_pixels(width: u32, height: u32, bytes: &[u8]) -> Result<()> {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels == 0 || pixels > 64_000_000 || bytes.len() as u64 != pixels * 4 {
             return Err(Error::from(E_INVALIDARG));
         }
         Ok(())
@@ -618,6 +621,14 @@ impl Gfx {
         image.validate()?;
         unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: image.width, height: image.height },
             Some(image.pixels.as_ptr().cast()), image.width * 4, &preview_bitmap_props()) }
+    }
+    /// The unused high byte from GetDIBits is arbitrary. Let Direct2D ignore it
+    /// instead of allocating and rewriting a second full-screen pixel buffer.
+    pub(crate) fn bitmap_from_bgrx(&self, width: u32, height: u32, bytes: &[u8]) -> Result<ID2D1Bitmap> {
+        Raster::validate_pixels(width, height, bytes)?;
+        let mut props = preview_bitmap_props();
+        props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+        unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width, height }, Some(bytes.as_ptr().cast()), width * 4, &props) }
     }
     pub fn source_from_raster(&self, image: &Raster) -> Result<ImageSource> {
         image.validate()?;
