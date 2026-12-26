@@ -78,6 +78,7 @@ impl App {
             Act::ClipLimit => self.edit_clip_limit(),
             Act::ClipSave(i) => self.save_clip_png(i),
             Act::ClipLocate(i) => self.locate_clip(i),
+            Act::ClipOpenLink(i) => self.open_clip_link(i),
             Act::PicturePreview(i) => self.preview_picture(i),
             Act::Capture(full) => self.capture_screen(full),
             Act::ClipItem(i) => {

@@ -1250,9 +1250,15 @@ fn page_clipboard(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             g.text(first, Rect::new(r.x + 45., r.y + 20., 375., 17.), &f.tiny, T2.fade(ca), Align::Left);
             extra = Some((Act::ClipLocate(idx), "打开位置"));
         } else {
-            let (kind, kc) = clip_kind(text);
+            let category = clip_kind_of(text);
+            let (kind, kc) = clip_kind(category);
             let chip = Rect::new(r.x + 9., r.y + 6., 27., 27.);
-            g.fill_rrect(chip, 7., kc.fade(0.15 * ca));
+            let link = category == ClipKind::Link;
+            if link {
+                hits.push(Hit { r: chip, act: Act::ClipOpenLink(idx) });
+            }
+            let hovered = link && hot(a, Act::ClipOpenLink(idx));
+            g.fill_rrect(chip, 7., kc.fade(if hovered { 0.30 * ca } else { 0.15 * ca }));
             g.icon(kind, chip, &f.icon14, kc.fade(ca));
             g.text(&preview(text), Rect::new(r.x + 45., r.y, r.w - 109., r.h), &f.body, T1.fade(ca), Align::Left);
         }
@@ -1276,8 +1282,8 @@ const C_GOLD: Color = Color(1.0, 0.82, 0.28, 1.0);
 const C_PINK: Color = Color(1.0, 0.50, 0.62, 1.0);
 
 /// What kind of thing was copied: an icon and a colour for its row.
-fn clip_kind(s: &str) -> (char, Color) {
-    match clip_kind_of(s) {
+fn clip_kind(kind: ClipKind) -> (char, Color) {
+    match kind {
         ClipKind::Link => ('\u{E71B}', C_CPU),
         ClipKind::Mail => ('\u{E715}', C_BAT),
         ClipKind::Path => ('\u{E8B7}', C_MEM),

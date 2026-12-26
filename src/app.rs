@@ -307,6 +307,7 @@ pub enum Act {
     ClipLimit,
     ClipSave(usize),
     ClipLocate(usize),
+    ClipOpenLink(usize),
     ClipScroll,
     PicturePreview(usize),
     Capture(bool),
@@ -2306,6 +2307,7 @@ impl App {
             Some(Act::ClipLimit) => Some("设置历史上限及退出后是否保留普通记录"),
             Some(Act::ClipSave(_)) => Some("另存为 PNG 图片"),
             Some(Act::ClipLocate(_)) => Some("在资源管理器中选中第一个文件"),
+            Some(Act::ClipOpenLink(_)) => Some("用默认浏览器打开链接 · 点击文字仍粘贴"),
             Some(Act::ClipClear) => Some("清空当前筛选结果，保留固定项"),
             Some(Act::ClipDel(_)) => Some("从剪贴板历史移除"),
             Some(Act::ShelfRefresh) => Some("刷新目录 (F5)"),
@@ -2386,7 +2388,7 @@ impl App {
             self.scroll_status_to(self.status_scroll);
         }
         if let Some(act) = action {
-            if matches!(act,Act::ClipItem(_) | Act::PicturePreview(_)) {
+            if matches!(act,Act::ClipItem(_) | Act::PicturePreview(_) | Act::ClipOpenLink(_)) {
                 self.press_clip(act,x,y);
             } else if matches!(act, Act::Launch(_)) && self.app_grouped() {
                 // Grouped overview tiles launch directly; no drag reorder there.
@@ -2960,7 +2962,7 @@ impl App {
                 3 => sys::lock_pc(),
                 _ => sys::sleep_pc(),
             },
-            Act::ClipCategory(_) | Act::ClipLimit | Act::ClipSave(_) | Act::ClipLocate(_) | Act::PicturePreview(_) | Act::Capture(_) | Act::ClipItem(_) | Act::ClipPin(_) | Act::ClipDel(_) | Act::ClipSearch | Act::ClipSearchClear | Act::ClipClear => self.clipboard_action(act, x),
+            Act::ClipCategory(_) | Act::ClipLimit | Act::ClipSave(_) | Act::ClipLocate(_) | Act::ClipOpenLink(_) | Act::PicturePreview(_) | Act::Capture(_) | Act::ClipItem(_) | Act::ClipPin(_) | Act::ClipDel(_) | Act::ClipSearch | Act::ClipSearchClear | Act::ClipClear => self.clipboard_action(act, x),
             Act::Launch(i) => {
                 if let Some(e) = self.apps.get(i) {
                     if Hotkey::is_target(&e.target) {

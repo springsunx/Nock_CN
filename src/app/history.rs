@@ -1,5 +1,6 @@
 //! Windows clipboard history. A file selection is one entry, including after pinning.
 use super::*;
+use crate::store::is_clip_link;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_HDROP};
 use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, *};
@@ -42,13 +43,14 @@ pub fn file_paths(key: &str) -> Option<Vec<String>> {
     Some(paths)
 }
 
-fn link(text: &str) -> bool {
+fn link_target(text: &str) -> Option<String> {
+    if !is_clip_link(text) { return None; }
     let s = text.trim();
-    ["https://", "http://", "www."].iter().any(|prefix| {
-        s.len() > prefix.len()
-            && s.get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    }) && !s.contains(char::is_whitespace)
+    Some(if s.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("www.")) {
+        format!("https://{s}")
+    } else {
+        s.to_owned()
+    })
 }
 
 fn limit(text: &str) -> Option<usize> {
@@ -103,7 +105,7 @@ impl App {
             ClipCategory::File
         } else if key.starts_with('\0') && self.pictures.items.contains_key(key) {
             ClipCategory::Image
-        } else if link(key) {
+        } else if is_clip_link(key) {
             ClipCategory::Link
         } else {
             ClipCategory::Text
@@ -279,8 +281,14 @@ impl App {
         sys::reveal(path, self.cfg.reveal_tc, &self.cfg.tc_path, &self.cfg.tc_args);
     }
 
+    pub(super) fn open_clip_link(&mut self, i: usize) {
+        let Some(target) = self.clip_view().get(i).and_then(|it| link_target(it.0)) else { return };
+        self.set_expanded(false);
+        sys::open(&target, "");
+    }
+
     pub(super) fn press_clip(&mut self, act: Act, x: f32, y: f32) {
-        let (Act::ClipItem(i) | Act::PicturePreview(i)) = act else {
+        let (Act::ClipItem(i) | Act::PicturePreview(i) | Act::ClipOpenLink(i)) = act else {
             return;
         };
         let Some(key) = self.clip_view().get(i).map(|it| it.0.to_owned()) else {
@@ -300,7 +308,7 @@ impl App {
             let _ = ReleaseCapture();
         }
         if self.hit_at(x, y) == Some(press.act) {
-            let (Act::ClipItem(i) | Act::PicturePreview(i)) = press.act else {
+            let (Act::ClipItem(i) | Act::PicturePreview(i) | Act::ClipOpenLink(i)) = press.act else {
                 return true;
             };
             if self.clip_view().get(i).is_some_and(|it| it.0 == press.key) {
@@ -435,10 +443,17 @@ mod tests {
         assert_eq!(limit("500"), Some(500));
         assert_eq!(limit("501"), None);
         assert_eq!(limit("1.2"), None);
-        assert!(link(" HTTPS://example.org/a?q=1 "));
-        assert!(!link("https://example.org/ 备注"));
-        assert!(!link("文档 www.example.org"));
-        assert!(link("www.example.org"));
+        assert!(is_clip_link(" HTTPS://example.org/a?q=1 "));
+        assert!(!is_clip_link("https://example.org/ 备注"));
+        assert!(!is_clip_link("文档 www.example.org"));
+        assert!(is_clip_link("www.example.org"));
+        assert_eq!(link_target(" HTTPS://example.org/a?q=1#位置 \n").as_deref(), Some("HTTPS://example.org/a?q=1#位置"));
+        assert_eq!(link_target(" www.example.org/文档?q=a%20b ").as_deref(), Some("https://www.example.org/文档?q=a%20b"));
+        assert_eq!(link_target("WWW.example.org").as_deref(), Some("https://WWW.example.org"));
+        for text in ["https://", "www.", "www./", "http:///path", "https://?q=1", "https://example.org/ 备注", "https://example.org/\0x", "https://example.org/\nnext", "javascript:alert(1)", "file:///C:/Windows", "普通文本"] {
+            assert!(link_target(text).is_none(), "unexpected link: {text:?}");
+            assert_ne!(store::clip_kind_of(text), store::ClipKind::Link);
+        }
         let paths = vec![r"C:\数据\报告 1.docx".to_string(), r"D:\图\二.png".to_string()];
         assert_eq!(file_paths(&file_key(&paths).unwrap()).unwrap(), paths);
         assert!(file_key(&["..\\test.txt".to_string()]).is_none());
@@ -558,6 +573,24 @@ mod tests {
         assert!(a.rect_of(Act::ClipClear).is_none());
         filter(&mut a, ClipCategory::Link);
         assert_eq!(a.clip_view().len(), 1);
+        let icon = a.rect_of(Act::ClipOpenLink(0)).expect("link icon opens the URL");
+        let row = a.rect_of(Act::ClipItem(0)).unwrap();
+        assert_eq!(a.hit_at(icon.cx(), icon.cy()), Some(Act::ClipOpenLink(0)));
+        assert_eq!(a.hit_at(row.x + 100., row.cy()), Some(Act::ClipItem(0)));
+        click(&mut a, Act::ClipPin(0));
+        assert!(a.clip_view()[0].1);
+        assert!(a.rect_of(Act::ClipOpenLink(0)).is_some());
+        click(&mut a, Act::ClipPin(0));
+        let clips = a.clips.clone();
+        let seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        a.on_lbutton_down(icon.cx() as i32, icon.cy() as i32);
+        assert_eq!(a.clip_press.as_ref().unwrap().act, Act::ClipOpenLink(0));
+        a.remember_clip("https://example.invalid/changed-during-click".into());
+        a.on_lbutton_up(icon.cx() as i32, icon.cy() as i32);
+        assert!(a.clip_press.is_none() && a.expanded);
+        assert_eq!(unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }, seq);
+        a.clips = clips;
+        a.render();
         click(&mut a, Act::ClipClear);
         assert_eq!(a.clip_view().len(), 0);
         filter(&mut a, ClipCategory::All);

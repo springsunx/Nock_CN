@@ -711,11 +711,21 @@ pub enum ClipKind {
     Text,
 }
 
+/// A single web address, used for both category filtering and the icon action.
+pub fn is_clip_link(text: &str) -> bool {
+    let s = text.trim();
+    let Some(prefix) = ["https://", "http://", "www."].into_iter().find(|p| {
+        s.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p))
+    }) else { return false };
+    let host = s[prefix.len()..].split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && !host.starts_with(['.', ':'])
+        && !s.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"'))
+}
+
 /// What kind of thing was copied.
 pub fn clip_kind_of(s: &str) -> ClipKind {
     let t = s.trim();
-    let lower = t.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
+    if is_clip_link(t) {
         ClipKind::Link
     } else if t.contains('@') && !t.contains(' ') && t.contains('.') {
         ClipKind::Mail
