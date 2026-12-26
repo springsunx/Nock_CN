@@ -25,6 +25,7 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
     <OutDir>$(ProjectDir)..\..\target\foobar-volume\$(Platform)\</OutDir>
+    <OutDir Condition="'$(ProbeEslyric)' == 'true'">$(ProjectDir)..\..\target\foobar-volume\$(Platform)\eslyric-probe\</OutDir>
     <IntDir>$(OutDir)obj\</IntDir>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
@@ -48,8 +49,17 @@
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
     </Link>
   </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(ProbeEslyric)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>NOCK_ESLYRIC_PROBE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>oleaut32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="volume.cpp" />
+    <ClCompile Include="eslyric_probe.cpp" Condition="'$(ProbeEslyric)' == 'true'" />
     <ProjectReference Include="$(FoobarSdk)\pfc\pfc.vcxproj">
       <Project>{EBFFFB4E-261D-44D3-B89C-957B31A0BF9C}</Project>
     </ProjectReference>

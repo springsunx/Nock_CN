@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#ifdef NOCK_ESLYRIC_PROBE
+#include "eslyric_probe.h"
+#endif
 
 namespace {
 constexpr wchar_t window_class[] = L"Nock.FoobarVolume.v1";
@@ -51,6 +54,9 @@ LRESULT CALLBACK volume_window(HWND hwnd, UINT message, WPARAM wparam, LPARAM lp
 class volume_component : public initquit {
 public:
     void on_init() override {
+#ifdef NOCK_ESLYRIC_PROBE
+        nock_eslyric_probe::start();
+#endif
         const HINSTANCE instance = core_api::get_my_instance();
         WNDCLASSW wc{};
         wc.lpfnWndProc = volume_window;
@@ -64,6 +70,9 @@ public:
     }
 
     void on_quit() override {
+#ifdef NOCK_ESLYRIC_PROBE
+        nock_eslyric_probe::stop();
+#endif
         if (window_) {
             DestroyWindow(window_);
             window_ = nullptr;
