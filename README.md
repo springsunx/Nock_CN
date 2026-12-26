@@ -12,6 +12,8 @@
 
 本仓库的完整便携版为 `Nock-portable-<版本>.zip`，包含 `nock.exe`、文件搜索组件 `rs.exe`、说明和许可证。解压后保持两个 EXE 在同一目录。单独的便携 EXE 仅包含主程序。更新已安装的搜索服务时，请在替换程序后重新点击「安装搜索服务」，将新版 `rs.exe` 复制到服务目录。
 
+便携 ZIP 还附带适用于 32 位和 64 位 foobar2000 的媒体插件 `foobar2000/foo_mediacontrol.fb2k-component`。如需控制进度、音量和静音，请按包内的 `foobar2000/foobar2000-安装说明.txt` 安装。仅使用顶栏歌词时可跳过安装。
+
 1. 安装 [Rust](https://rustup.rs/) 的 MSVC 工具链，以及 Visual Studio Build Tools 中的「使用 C++ 的桌面开发」工作负载（含 Windows SDK）。
 2. 在仓库根目录运行以下命令。
 
@@ -27,7 +29,7 @@
 
 如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=6.5.3 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
 
-制作完整便携压缩包可运行 `packaging\windows\package.ps1 -Version 6.5.3`，输出到 `packaging\windows\out\`，脚本会检查压缩包中的两个 EXE、说明和许可证是否完整。默认构建已包含 PSD 预览；`preview-probe` 仅供开发测量，正式发布不启用。
+制作完整便携压缩包可运行 `packaging\windows\package.ps1 -Version 6.5.3`，输出到 `packaging\windows\out\`。脚本会校验随仓库提供的 foobar2000 插件，并逐一核对压缩包中的文件。默认构建已包含 PSD 预览，`preview-probe` 仅供开发测量，正式发布不启用。
 
 「选项 → 应用与系统」提供「随 Windows 启动」「在开始菜单和搜索中显示」「查看上游版本」、搜索服务的安装与卸载，以及文件管理器的「用 Total Commander 显示文件」、程序路径选择与自定义参数模板。「查看上游版本」会查询上游并提供发布页入口，汉化版的更新通过本仓库获取。
 
@@ -116,7 +118,7 @@ LrcApi 示例：类型选“LrcApi”，地址填 `http://服务器IP:28883`，�
 
 Chrome、Edge 或 Firefox 当前标签中的 Audiobookshelf 使用 `/audiobookshelf` 路径，且与当前 Windows 媒体会话匹配时，媒体页会显示前后跳转图标。跳转时长使用 Audiobookshelf 的设置，上一项和下一项对应网页播放器的章节或队列导航。
 
-- **播放器音量**来自受支持的播放器接口，包含音量和静音状态。foobar2000 可安装配套的 `foo_nock_volume.fb2k-component`，并在高级选项中打开 Windows 系统媒体集成。MPC-HC 会尝试使用自身的音量控件。
+- **播放器音量**来自受支持的播放器接口，包含音量和静音状态。foobar2000 可安装配套的 `foo_mediacontrol.fb2k-component`。增强版同时提供 Windows 媒体控制和 Nock 音量接口，升级后无需单独安装音量插件。MPC-HC 会尝试使用自身的音量控件。
 - **Windows 混音器音量**适用于能匹配到音频会话的应用。它调整 Windows 为该应用设定的音量，网页或播放器的内部滑块可能显示不同的值。
 
 将鼠标停在媒体页或顶部栏「声音」面板的音量条上，向上滚动调高音量，向下滚动调低音量。每格调整 5 个百分点。

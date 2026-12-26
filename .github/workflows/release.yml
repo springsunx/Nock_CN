@@ -87,6 +87,8 @@ jobs:
 
             **便携版：下载并解压 `Nock-portable-...zip`。** 保持 `nock.exe` 与 `rs.exe` 在同一目录，再运行 `nock.exe`；文件搜索需在「选项 → 应用与系统」安装搜索服务。单独的便携 EXE 不包含搜索组件。
 
+            便携 ZIP 附带适用于 32 位和 64 位 foobar2000 的媒体插件 `foobar2000/foo_mediacontrol.fb2k-component`，支持进度拖动、音量和静音。升级时请先移除旧的独立音量插件。
+
             **汉化版更新：从本仓库下载新版。** 应用内「查看上游版本」仅查询上游发布，不会自动更新汉化版。
 
             **Linux (preview): use `nock_...amd64.deb` or `nock-...-x86_64-linux.tar.gz`.** Needs an X11 session (or XWayland) and the DejaVu Sans font. The `.deb` installs with `sudo apt install ./nock_...amd64.deb`; the tarball installs for your user with `./install.sh`. It is a preview, with fewer features and far less testing than the Windows version. See the README for what is missing.

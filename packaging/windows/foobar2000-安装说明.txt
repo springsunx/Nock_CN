@@ -1,0 +1,19 @@
+﻿Nock · foobar2000 媒体控制增强版
+
+适用于 32 位和 64 位 foobar2000。只需安装 foo_mediacontrol.fb2k-component，无需手动解压。
+组件支持播放控制、歌曲信息、封面、进度拖动、播放器音量和静音。仅使用顶栏歌词且进度已正常时，可以跳过安装。
+
+安装或从旧版升级
+1. 打开 foobar2000 的「文件 → 首选项 → 组件」。
+2. 如果装有 Nock Native Volume（foo_nock_volume），将它移除，应用更改并按提示重启。
+3. 点击「安装」，选择本目录下的 foo_mediacontrol.fb2k-component。已安装同名插件时，用本包版本替换。点击「应用」并按提示重启播放器。
+4. 在组件列表中确认只有一份 foo_mediacontrol，名称为 Windows Media Controls (Nock)，版本为 1.4.1。
+5. 播放一首本地歌曲，在 Nock 中拖动进度条，并测试音量和静音。
+
+说明
+• 插件会向 Windows 提供媒体会话。若系统出现两个 foobar2000 媒体会话或按一次切歌跳过两首，请检查重复的媒体插件和播放器自带的 Windows Universal Volume Control 设置，只保留一个媒体会话来源。
+• 直播、未知时长或播放器本身不允许跳转的音源可能无法拖动。
+• 如果以后手动换回其他发行版的同名插件，Nock 增强功能可能失效。
+
+上游项目 https://github.com/ungive/foo_mediacontrol
+原项目、SDK 和 pfc 的许可文件随组件提供。

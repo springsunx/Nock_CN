@@ -51,7 +51,7 @@ LRESULT CALLBACK volume_window(HWND hwnd, UINT message, WPARAM wparam, LPARAM lp
     }
 }
 
-class volume_component : public initquit {
+class volume_bridge : public initquit {
 public:
     void on_init() override {
 #ifdef NOCK_ESLYRIC_PROBE
@@ -88,8 +88,5 @@ private:
     bool registered_ = false;
 };
 
-initquit_factory_t<volume_component> component;
+initquit_factory_t<volume_bridge> component;
 }
-
-DECLARE_COMPONENT_VERSION("Nock Native Volume", "1.0", "Synchronizes foobar2000 volume with Nock through local Windows messages.")
-VALIDATE_COMPONENT_FILENAME("foo_nock_volume.dll");
