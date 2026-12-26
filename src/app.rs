@@ -71,6 +71,9 @@ pub const AUTO_HIDE_SPACE: f32 = 34.0;
 pub const COL_DATE_W: f32 = 104.0;
 pub const COL_IDLE_W: f32 = COL_DATE_W + 122.0 + AUTO_HIDE_SPACE;
 pub const COL_MEDIA_W: f32 = 296.0 + AUTO_HIDE_SPACE;
+pub const MEDIA_TEXT_X: f32 = 38.; // cover and its margins
+pub const MEDIA_TEXT_END: f32 = 42.; // 12 px gap, 20 px equalizer, 10 px inset
+pub const MEDIA_TIME_GAP: f32 = 10.;
 pub const COL_TIMER_W: f32 = 132.0 + AUTO_HIDE_SPACE;
 pub const MARGIN: f32 = 24.0; // room for spring overshoot
 pub const TODO_ROWS: usize = 5;
@@ -577,6 +580,8 @@ pub struct App {
     // media
     pub media: media::Handle,
     pub mstate: MediaState,
+    media_caption: std::cell::OnceCell<(String, f32)>,
+    media_time_measure: std::cell::Cell<(&'static str, f32)>,
     pub(crate) lyrics: crate::lyrics::Lyrics,
     media_paused_at: Option<Instant>,
     pub art: Option<ID2D1Bitmap>,
@@ -852,6 +857,8 @@ impl App {
             tracking: false,
             media: media::start(hwnd.0 as isize),
             mstate: MediaState::default(),
+            media_caption: Default::default(),
+            media_time_measure: Default::default(),
             lyrics: crate::lyrics::Lyrics::default(),
             media_paused_at: None,
             art: None,
@@ -1058,6 +1065,8 @@ impl App {
             self.invalidate_shelf_icon_surfaces();
             self.gfx = g;
             self.scale = scale;
+            self.media_caption.take();
+            self.media_time_measure.set(("", 0.));
             self.load_art();
             self.load_app_icons();
             self.load_shelf_icons();
@@ -1069,6 +1078,48 @@ impl App {
     // available on the Media tab even when the clock is showing.
     pub fn has_media(&self) -> bool {
         self.mstate.has_track() && self.pause_remaining_ms() != Some(0)
+    }
+
+    pub(crate) fn media_caption(&self) -> (&str, f32) {
+        let (label, width) = self.media_caption.get_or_init(|| {
+            let title = self.mstate.title.trim();
+            let artist = self.mstate.artist.trim();
+            let title = if title.is_empty() { "未知曲目" } else { title };
+            let label = if artist.is_empty() { title.to_owned() } else { format!("{title}  ·  {artist}") };
+            let width = self.gfx.text_width(&label, &self.gfx.fonts.small).ceil() + 1.;
+            (label, width)
+        });
+        (label, *width)
+    }
+
+    /// Measure one tabular-digit sample per format, never per animation frame.
+    pub(crate) fn media_time_width(&self) -> f32 {
+        let countdown = self.clock.active();
+        let sample = if countdown {
+            if self.clock.remaining().as_millis().div_ceil(1000) >= 3600 { "00:00:00" } else { "00:00" }
+        } else if self.timer_running() {
+            match self.timer_remaining_ms() / 1000 {
+                0..=599 => "0:00",
+                600..=3599 => "00:00",
+                3600..=35999 => "0:00:00",
+                _ => "00:00:00",
+            }
+        } else {
+            return 0.;
+        };
+        let (last, mut width) = self.media_time_measure.get();
+        if last != sample {
+            width = self.gfx.text_width(sample, &self.gfx.fonts.small).ceil() + 2.;
+            self.media_time_measure.set((sample, width));
+        }
+        width + if countdown { 24. } else { 0. }
+    }
+
+    fn sync_media_time_width(&mut self) {
+        if !self.expanded && self.has_media() && !self.alerting() && self.alarm.started.is_none()
+            && (self.sw.x - self.target_size().0).abs() > 0.5 {
+            self.retarget();
+        }
     }
 
     fn pause_remaining_ms(&self) -> Option<u32> {
@@ -1181,10 +1232,10 @@ impl App {
         } else if self.call_since.is_some() && !self.timer_running() && !self.clock.active() {
             (COL_TIMER_W + 20.0, self.col_h())
         } else if self.has_media() {
-            // The countdown shares the music title row; it does not enlarge
-            // the notch. The title uses the remaining space and can truncate.
-            let extra = if !self.clock.active() && self.timer_running() { 58.0 } else { 0.0 };
-            (COL_MEDIA_W + extra, self.col_h())
+            let time = self.media_time_width();
+            let extra = if time > 0. { time + MEDIA_TIME_GAP } else { 0. };
+            let width = MEDIA_TEXT_X + self.media_caption().1 + extra + MEDIA_TEXT_END + AUTO_HIDE_SPACE;
+            (width.min(COL_MEDIA_W), self.col_h())
         } else if self.timer_running() {
             (COL_TIMER_W, self.col_h())
         } else {
@@ -1632,6 +1683,8 @@ impl App {
                 if self.cfg.show_seconds && self.cfg.clock_style==0 && self.bar_visible(){self.render_bar();}
                 if self.timer_running() && self.timer_remaining_ms() <= 0 {
                     self.timer_done();
+                } else if self.timer_running() && !self.clock.active() {
+                    self.sync_media_time_width();
                 }
                 if self.expanded && self.page == Page::Media
                     && !matches!(self.drag, Some(Drag::MediaVolume { player: false, .. }))
@@ -3787,6 +3840,9 @@ impl App {
         } else if previous_pause.is_none() || source_changed || self.mstate.track_gen != st.track_gen {
             self.media_paused_at = Some(Instant::now());
         }
+        if self.mstate.title != st.title || self.mstate.artist != st.artist {
+            self.media_caption.take();
+        }
         self.mstate = st;
         self.sync_lyrics();
         if previous_pause != self.media_paused_at {
@@ -5377,6 +5433,81 @@ mod preview {
 
     #[test]
     #[ignore = "requires Windows drawing surfaces and isolated NOCK_TEST_APPDATA"]
+    fn adaptive_media_width_follows_metadata_timers_and_mute() {
+        use std::time::Duration;
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        for scale in [1., 1.5, 2.] {
+            let window = TestWindow::new();
+            let mut a = App::new(window.0, scale).unwrap();
+            a.cfg.top_bar = true;
+            a.cfg.buddy = 0;
+            a.cfg.notices = Default::default();
+            a.cfg.eq_animation = false;
+            a.has_volume = true;
+            a.muted = true;
+            let mut track = MediaState::default();
+            track.has_session = true;
+            track.playing = true;
+            track.title = "突然的自我".into();
+            track.artist = "孙露".into();
+            a.apply_media_state(track.clone());
+            let (w, h) = a.target_size();
+            let label = "突然的自我  ·  孙露";
+            let text = a.gfx.text_width(label, &a.gfx.fonts.small);
+            assert_eq!(a.media_caption().0, label);
+            let gap = w - AUTO_HIDE_SPACE - 20. - 34. - 38. - text;
+            assert!((9.0..=11.).contains(&gap), "caption to icon slot: {gap}");
+            assert!(w < COL_MEDIA_W - 60.);
+            a.sw = Spring::new(w);
+            a.sh = Spring::new(h);
+            a.render();
+            if let Some(dir) = std::env::var_os("PREVIEW_DIR") {
+                let (stride, _, pixels) = a.gfx.snapshot();
+                let (pw, ph) = ((w * scale).round() as usize, (h * scale).round() as usize);
+                let mut raw = Vec::new();
+                raw.extend((pw as u32).to_le_bytes());
+                raw.extend((ph as u32).to_le_bytes());
+                for y in 0..ph {
+                    raw.extend_from_slice(&pixels[y * stride as usize * 4..][..pw * 4]);
+                }
+                std::fs::write(std::path::Path::new(&dir).join(
+                    format!("media_compact_{}.raw", (scale * 100.) as u32)), raw).unwrap();
+            }
+            a.muted = false;
+            assert_eq!(a.target_size().0, w - 20.);
+            let caption = a.media_caption().0.as_ptr();
+            track.art_gen += 1;
+            a.apply_media_state(track.clone());
+            assert!(a.media_caption.get().is_some());
+            assert_eq!(a.media_caption().0.as_ptr(), caption);
+            track.artist.clear();
+            a.apply_media_state(track.clone());
+            assert_eq!(a.media_caption().0, "突然的自我");
+            let short = a.target_size().0;
+            assert!(short < w - 20.);
+            a.clock.left = Duration::from_secs(3600);
+            let hour = a.target_size().0;
+            a.clock.left = Duration::from_secs(3599);
+            let minutes = a.target_size().0;
+            assert!(hour > minutes && minutes > short);
+            a.clock.left = Duration::from_secs(10);
+            assert_eq!(a.target_size().0, minutes);
+            a.clock.left = Duration::ZERO;
+            a.timer_start = Some(Instant::now());
+            a.timer_left_ms = 620_000;
+            let focus = a.target_size().0;
+            a.timer_left_ms = 590_000;
+            assert!(a.target_size().0 < focus && focus < minutes);
+            track.title = "长歌名".repeat(30);
+            a.apply_media_state(track);
+            assert_eq!(a.target_size().0, COL_MEDIA_W);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Windows drawing surfaces and isolated NOCK_TEST_APPDATA"]
     fn timer_and_music_share_a_compact_notch_with_status_icons() {
         use std::time::Duration;
         assert_eq!(std::env::var_os("APPDATA"), std::env::var_os("NOCK_TEST_APPDATA"));
@@ -5603,9 +5734,11 @@ mod preview {
         st.track_gen = 1;
         st.playing = true;
         a.apply_media_state(st.clone());
-        assert_eq!(a.target_size().0, COL_MEDIA_W);
+        let playing_width = a.target_size().0;
+        assert!(playing_width < COL_MEDIA_W);
         st.playing = false;
         a.apply_media_state(st.clone());
+        assert_eq!(a.target_size().0, playing_width);
         let paused = a.media_paused_at.unwrap();
         assert!(a.has_media());
         std::thread::sleep(Duration::from_millis(100));

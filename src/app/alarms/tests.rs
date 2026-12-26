@@ -220,6 +220,8 @@ fn todos_and_timer_share_effects_hold_queue_and_restore_live_state() {
     a.mstate.has_session = true;
     a.mstate.playing = true;
     a.mstate.title = "提醒期间仍在播放".into();
+    let media_width = a.target_size().0;
+    assert!(media_width < COL_MEDIA_W);
     let now = crate::cal::now().0;
     a.todos = vec![
         Todo {
@@ -329,7 +331,7 @@ fn todos_and_timer_share_effects_hold_queue_and_restore_live_state() {
     assert!(a.alarm.started.is_none() && a.alarm.visuals.is_none() && !a.alarm.registered);
     check_foreground();
     assert_eq!(a.mstate.title, "提醒期间仍在播放");
-    assert_eq!(a.target_size().0, COL_MEDIA_W);
+    assert_eq!(a.target_size().0, media_width);
 
     // A running countdown also survives the end of a todo-only reminder.
     a.todos.push(Todo {

@@ -174,7 +174,7 @@ fn draw_timer_status(a: &App, slot: Rect, ca: f32, media: bool) -> f32 {
     let f = &g.fonts;
     let font = if media { &f.small } else { &f.body };
     let label = a.clock.label();
-    let width = (g.text_width(&label, font).ceil() + 26.).min(slot.w);
+    let width = if media { a.media_time_width() } else { g.text_width(&label, font).ceil() + 26. }.min(slot.w);
     let x = if media { slot.x + slot.w - width } else { slot.cx() - width / 2. };
     let glyph = if a.clock.since.is_some() { TIMER_GLYPH } else { '\u{E769}' };
     g.icon(glyph, Rect::new(x, slot.y, 18., slot.h), &f.icon14, a.accent.fade(ca));
@@ -185,7 +185,6 @@ fn draw_timer_status(a: &App, slot: Rect, ca: f32, media: bool) -> f32 {
 fn draw_collapsed(a: &App, w: f32, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
-    let m = &a.mstate;
     let ch = a.col_h();
     let timer = a.timer_running();
     if a.alarm.started.is_some() {
@@ -235,12 +234,14 @@ fn draw_collapsed(a: &App, w: f32, ca: f32, hits: &mut Vec<Hit>) {
         // equaliser bars on the right
         let bx = full - 10.0 - 20.0;
         draw_bars(a, bx, ch / 2.0, ca);
-        let mut right = w - 38.0;
+        let right = w - MEDIA_TEXT_END;
+        let mut available = (right - MEDIA_TEXT_X).max(0.);
         if a.clock.active() {
-            let width=draw_timer_status(a,Rect::new(38.,0.,(right-38.).max(1.),ch),ca,true);
-            right-=width+10.;
+            let width = draw_timer_status(a, Rect::new(MEDIA_TEXT_X, 0., available, ch), ca, true);
+            available -= width + MEDIA_TIME_GAP;
         }else if timer {
-            let r = Rect::new(right - 50.0, 0.0, 50.0, ch);
+            let width = a.media_time_width().min(available);
+            let r = Rect::new(right - width, 0., width, ch);
             g.text(
                 &fmt_time(a.timer_remaining_ms() as f64 / 1000.0),
                 r,
@@ -248,21 +249,11 @@ fn draw_collapsed(a: &App, w: f32, ca: f32, hits: &mut Vec<Hit>) {
                 T1.fade(ca),
                 Align::Right,
             );
-            right -= 58.0;
+            available -= width + MEDIA_TIME_GAP;
         }
-        let title = if m.title.is_empty() {
-            "未知曲目"
-        } else {
-            &m.title
-        };
-        let label = if m.artist.is_empty() {
-            title.to_string()
-        } else {
-            format!("{}  \u{00B7}  {}", title, m.artist)
-        };
         g.text(
-            &label,
-            Rect::new(38.0, 0.0, (right - 38.0 - 4.0).max(10.0), ch),
+            a.media_caption().0,
+            Rect::new(MEDIA_TEXT_X, 0., available.max(0.), ch),
             &f.small,
             T1.fade(ca),
             Align::Left,

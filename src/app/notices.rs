@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(a.timer_start, started);
         assert_eq!(a.mstate.title, "提示期间切换的新曲目");
         let focused_width = a.target_size().0;
-        assert_eq!(focused_width, COL_MEDIA_W + 58.);
+        assert!(focused_width < COL_MEDIA_W && focused_width > a.media_caption().1 + 114.);
         assert_eq!(a.target_size().1, COL_H);
         show(&mut a, "restored");
         // Drive the actual layout and scheduler with synthetic states, without

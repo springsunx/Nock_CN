@@ -117,6 +117,7 @@ impl App {
             self.enqueue_alarm(super::alarms::Event::Timer);
         } else {
             self.set_timer(CLOCK, ((duration.as_millis().saturating_sub(1) % 1000) + 1).max(15) as u32);
+            self.sync_media_time_width();
         }
         if !self.expanded || self.page == Page::Todo {
             self.render();
