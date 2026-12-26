@@ -23,6 +23,8 @@ pub(super) const LIMIT: usize = 128 * 1024 * 1024;
 pub(super) const T_CLIP_RETRY: usize = 34;
 pub(super) const T_DRAG_CLEANUP: usize = 35;
 const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+const ILLUSTRATOR_GRACE_MS: u32 = 1000;
 const CF_DIBV5: u32 = 17;
 const CF_BITMAP: u32 = 2;
 pub(super) const PREFIX: &str = "\0截图:";
@@ -753,6 +755,7 @@ pub struct Pictures {
     saved_seq: Option<u32>,
     received_seq: Option<u32>,
     incoming: Option<(u32, usize)>,
+    illustrator_copy: Option<Instant>,
     exports: Vec<DragPng>,
     pending: Option<(Frame, ClipboardImage)>,
     retries: u32,
@@ -761,8 +764,36 @@ pub struct Pictures {
     paste_worker: Option<crate::background::Latest<PasteJob, PasteReady>>,
 }
 impl Pictures {
+    // Reuse the clipboard retry timer. Ignore old WM_TIMER messages that were
+    // posted before the most recent copy, and don't read a superseded item.
+    fn illustrator_wait(&self, current: u32, now: Instant, ctrl_down: bool) -> Option<u32> {
+        let started = self.illustrator_copy?;
+        if self.incoming != Some((current, 0)) {
+            return None;
+        }
+        let ms = now.saturating_duration_since(started).as_millis();
+        if ms < u128::from(ILLUSTRATOR_GRACE_MS) {
+            Some(ILLUSTRATOR_GRACE_MS - ms as u32)
+        } else if ctrl_down && ms < 4000 {
+            Some(150)
+        } else {
+            None
+        }
+    }
+
     fn take_retry(&mut self, current: u32) -> Option<(u32, usize)> {
+        self.illustrator_copy = None;
         self.incoming.take().filter(|&(seq, _)| seq == current)
+    }
+}
+
+// Querying the owner does not open the clipboard or request delayed formats.
+fn illustrator_owns_clipboard() -> bool {
+    unsafe {
+        let owner = GetClipboardOwner().unwrap_or_else(|_| GetForegroundWindow());
+        let mut pid = 0;
+        GetWindowThreadProcessId(owner, Some(&mut pid));
+        pid != 0 && sys::process_matches_source(pid, "Illustrator.exe")
     }
 }
 fn pinned_path(key: &str) -> Option<PathBuf> {
@@ -986,18 +1017,39 @@ impl App {
         if self.pictures.incoming.take().is_some() {
             self.kill_timer(T_CLIP_RETRY);
         }
+        self.pictures.illustrator_copy = None;
+        if self.pictures.saved_seq == Some(seq) || self.pictures.received_seq == Some(seq) {
+            return;
+        }
+        // Give Illustrator's Copy -> Paste in Place priority over history.
+        // No OpenClipboard or GetClipboardData until the grace period ends.
+        if illustrator_owns_clipboard() {
+            self.pictures.illustrator_copy = Some(Instant::now());
+            self.pictures.incoming = Some((seq, 0));
+            self.set_timer(T_CLIP_RETRY, ILLUSTRATOR_GRACE_MS);
+            return;
+        }
         self.receive_clipboard(seq, 0);
     }
 
     pub(super) fn retry_clipboard(&mut self) {
         self.kill_timer(T_CLIP_RETRY);
-        if let Some((seq, attempt)) = self.pictures.take_retry(unsafe { GetClipboardSequenceNumber() }) {
+        let current = unsafe { GetClipboardSequenceNumber() };
+        if self.pictures.illustrator_copy.is_some() {
+            let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
+            if let Some(delay) = self.pictures.illustrator_wait(current, Instant::now(), ctrl) {
+                self.set_timer(T_CLIP_RETRY, delay);
+                return;
+            }
+        }
+        if let Some((seq, attempt)) = self.pictures.take_retry(current) {
             self.receive_clipboard(seq, attempt);
         }
     }
 
     fn receive_clipboard(&mut self, seq: u32, attempt: usize) {
-        if self.pictures.saved_seq == Some(seq) || self.pictures.received_seq == Some(seq) || sys::clipboard_excluded()
+        if self.pictures.saved_seq == Some(seq) || self.pictures.received_seq == Some(seq)
+            || unsafe { GetClipboardSequenceNumber() } != seq || sys::clipboard_excluded()
         {
             return;
         }
@@ -1010,7 +1062,8 @@ impl App {
             if self.capture_file_list() {
                 return;
             }
-            if let Some(text) = sys::clipboard_text(self.hwnd).filter(|s| !s.trim().is_empty()) {
+            let text = has(CF_UNICODETEXT).then(|| sys::clipboard_text(self.hwnd)).flatten();
+            if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
                 if rich::is_dispimg(&text) {
                     let current = unsafe { GetClipboardSequenceNumber() };
                     if current != seq {
@@ -1051,7 +1104,7 @@ impl App {
             && !named(w!("PNG"))
             && !named(w!("image/png"))
         {
-            if has(13) || named(w!("HTML Format")) {
+            if has(CF_UNICODETEXT) || named(w!("HTML Format")) {
                 self.finish_image_read(seq, attempt, false, None);
             }
             return;
@@ -1259,6 +1312,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn illustrator_history_waits_for_paste_and_discards_stale_copies() {
+        let now = Instant::now();
+        let at = |ms| now + std::time::Duration::from_millis(ms);
+        let mut pictures = Pictures::default();
+        pictures.incoming = Some((30, 0));
+        assert_eq!(pictures.illustrator_wait(30, now, true), None);
+        pictures.illustrator_copy = Some(now);
+        assert_eq!(pictures.illustrator_wait(30, now, false), Some(1000));
+        assert_eq!(pictures.illustrator_wait(30, at(999), false), Some(1));
+        assert_eq!(pictures.illustrator_wait(30, at(1000), true), Some(150));
+        assert_eq!(pictures.illustrator_wait(30, at(1150), false), None);
+        assert_eq!(pictures.illustrator_wait(30, at(4000), true), None);
+        assert_eq!(pictures.take_retry(30), Some((30, 0)));
+        assert!(pictures.illustrator_copy.is_none());
+        assert_eq!(pictures.take_retry(30), None);
+
+        // A second copy replaces the first before its old timer is dispatched.
+        pictures.incoming = Some((32, 0));
+        pictures.illustrator_copy = Some(at(1900));
+        assert_eq!(pictures.illustrator_wait(32, at(2000), false), Some(900));
+        assert_eq!(pictures.illustrator_wait(33, at(2000), true), None);
+        assert_eq!(pictures.take_retry(33), None);
+        assert!(pictures.illustrator_copy.is_none());
+    }
     #[test]
     #[ignore = "requires Windows and isolated NOCK_TEST_APPDATA"]
     fn synthetic_picture_history() {

@@ -244,6 +244,9 @@ mod tests {
         );
         assert_eq!(route(0x42, true, true, false, false, false, false), Ignore);
         assert_eq!(route(0x43, false, true, true, false, false, false), Pass);
+        for focused in [false, true] {
+            assert_eq!(route(0x56, focused, true, true, true, false, false), Pass);
+        }
         assert_eq!(
             route(0x43, true, true, true, false, false, false),
             Key(image_ops::COPY_KEY)
