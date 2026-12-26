@@ -25,9 +25,9 @@
 
 3. 运行 `target\release\nock.exe`。便携程序可放在固定目录使用，应用数据保存在 `%APPDATA%\Nock\`。如需文件搜索，请将 `rs.exe` 与 `nock.exe` 放在同一目录，并在「选项 → 应用与系统」中点击「安装搜索服务」。
 
-如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=6.5.2 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
+如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=6.5.3 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
 
-制作完整便携压缩包可运行 `packaging\windows\package.ps1 -Version 6.5.2`，输出到 `packaging\windows\out\`，脚本会检查压缩包中的两个 EXE、说明和许可证是否完整。默认构建已包含 PSD 预览；`preview-probe` 仅供开发测量，正式发布不启用。
+制作完整便携压缩包可运行 `packaging\windows\package.ps1 -Version 6.5.3`，输出到 `packaging\windows\out\`，脚本会检查压缩包中的两个 EXE、说明和许可证是否完整。默认构建已包含 PSD 预览；`preview-probe` 仅供开发测量，正式发布不启用。
 
 「选项 → 应用与系统」提供「随 Windows 启动」「在开始菜单和搜索中显示」「查看上游版本」、搜索服务的安装与卸载，以及文件管理器的「用 Total Commander 显示文件」、程序路径选择与自定义参数模板。「查看上游版本」会查询上游并提供发布页入口，汉化版的更新通过本仓库获取。
 
