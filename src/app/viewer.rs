@@ -315,7 +315,7 @@ fn decode_ansi(bytes: &[u8]) -> Option<String> {
 
 /// Decide from the bytes themselves whether a file is text, and decode it.
 /// Returns None for binary data. No file extension is consulted.
-fn decode_text(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_text(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());
     }

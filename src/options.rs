@@ -15,6 +15,7 @@ use crate::gfx::{Align, Color, Gfx, Rect};
 use crate::{store, sys, ui};
 use crate::shortcuts::Command as Shortcut;
 mod keys;
+mod lyrics;
 pub(crate) use keys::capture_registered;
 
 pub(crate) const WM_OPEN: u32 = WM_APP + 16;
@@ -32,11 +33,12 @@ const TEXT: Color = Color::rgb(242, 240, 235);
 const MUTED: Color = Color::rgb(185, 181, 170);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Category { Display, Tabs, Clock, Keys, Preview, Focus, Buddy, System }
+enum Category { Display, Tabs, Media, Clock, Keys, Preview, Focus, Buddy, System }
 
-const CATEGORIES: [(Category, &str, char); 8] = [
+const CATEGORIES: [(Category, &str, char); 9] = [
     (Category::Display, "显示", '\u{E7F4}'),
     (Category::Tabs, "标签页", '\u{E8A9}'),
+    (Category::Media, "媒体", '\u{E8D6}'),
     (Category::Clock, "顶部栏与时钟", '\u{E916}'),
     (Category::Keys, "快捷键", '\u{E765}'),
     (Category::Preview, "文件预览", '\u{E7B3}'),
@@ -47,6 +49,7 @@ const CATEGORIES: [(Category, &str, char); 8] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
+    Lyrics,
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
     FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound, CountdownSound,
     PanelPreview, ShellPreview, HoldPreview, PreviewFullscreen, RevealTc,
@@ -57,6 +60,7 @@ enum Switch {
 impl Switch {
     fn value(self, config: &store::Config, autostart: bool) -> bool {
         match self {
+            Self::Lyrics => config.top_bar && config.lyrics_enabled,
             Self::NoticeVolume => config.notices.volume,
             Self::NoticeBrightness => config.notices.brightness,
             Self::NoticeMicrophone => config.notices.microphone,
@@ -91,6 +95,7 @@ impl Switch {
 
     fn toggle(self, app: &mut App) {
         match self {
+            Self::Lyrics => app.toggle_lyrics(),
             Self::NoticeVolume | Self::NoticeBrightness | Self::NoticeMicrophone | Self::NoticeCaps => {
                 let value=match self {
                     Self::NoticeVolume=>&mut app.cfg.notices.volume,
@@ -160,7 +165,7 @@ impl Switch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene, NoticeDuration, CountdownHold, AiDpi, ActivatePage }
+enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene, NoticeDuration, CountdownHold, AiDpi, ActivatePage, LyricsScript }
 
 const MEDIA_PAUSE: &[(u16, &str)] = &[
     (0, "关闭"), (5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒"),
@@ -183,6 +188,7 @@ const SCENES: &[(u16, &str)] = &[
 impl Choice {
     fn entries(self) -> &'static [(u16, &'static str)] {
         match self {
+            Self::LyricsScript=>&[(0,"原文"),(1,"简体优先"),(2,"繁体")],
             Self::AiDpi => &[(72,"72 DPI"),(96,"96 DPI"),(150,"150 DPI（默认）"),(200,"200 DPI"),(300,"300 DPI"),(600,"600 DPI")],
             Self::CountdownHold => &[(5,"5 秒"),(10,"10 秒"),(15,"15 秒（默认）"),(30,"30 秒"),(60,"60 秒")],
             Self::NoticeDuration => &[(1000,"1 秒"),(1800,"1.8 秒（默认）"),(2500,"2.5 秒"),(4000,"4 秒")],
@@ -199,6 +205,7 @@ impl Choice {
 
     fn value(self, cfg: &store::Config, options: &Options) -> u16 {
         match self {
+            Self::LyricsScript=>cfg.lyrics_script as u16,
             Self::AiDpi => cfg.ai_copy_dpi,
             Self::CountdownHold => cfg.countdown_hold_secs,
             Self::NoticeDuration => cfg.notices.duration_ms,
@@ -244,6 +251,7 @@ impl Choice {
 
     fn apply(self, app: &mut App, value: u16) {
         match self {
+            Self::LyricsScript=>{app.cfg.lyrics_script=value.min(2) as u8;store::save_config(&app.cfg);app.sync_lyrics();app.render();},
             Self::AiDpi => {app.cfg.ai_copy_dpi=store::ai_copy_dpi(value);store::save_config(&app.cfg);}
             Self::CountdownHold => {app.cfg.countdown_hold_secs=store::countdown_hold_secs(value);store::save_config(&app.cfg);}
             Self::NoticeDuration => {app.cfg.notices.duration_ms=value.clamp(800,5000);store::save_config(&app.cfg);}
@@ -265,7 +273,7 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs, PreviewNotice }
+enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs, PreviewNotice, LyricsReload }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -278,6 +286,12 @@ enum Action {
     DefaultKey(Shortcut),
     Tab(Page),
     MoveTab(Page, bool),
+    SourceAdd,
+    SourceEdit(usize),
+    SourceDelete(usize),
+    SourceTest(usize),
+    SourceToggle(usize),
+    SourceDrag(usize),
     Run(Command),
     Close,
 }
@@ -306,7 +320,7 @@ impl Category {
                 ] },
                 Group { title: "", rows: &[pick("显示器", Choice::Monitor)] },
             ] },
-            Self::Tabs | Self::Keys => &[],
+            Self::Tabs | Self::Keys | Self::Media => &[],
             Self::Clock => const { &[
                 Group { title: "", rows: &[
                     toggle("顶部栏", Switch::TopBar),
@@ -396,6 +410,9 @@ pub(crate) struct Options {
     scroll_max: f32,
     track: Option<Rect>,
     scroll_grab: Option<f32>,
+    source_drag: Option<lyrics::SourceDrag>,
+    source_test: Option<crate::lyrics::probe::Tester>,
+    source_editing: bool,
     hits: Vec<Hit>,
     hot: Option<Action>,
     focus: Option<Action>,
@@ -450,7 +467,7 @@ impl Options {
         Ok(Self {
             hwnd, gfx, scale, width, height, monitors: monitor_count(),
             autostart: sys::autostart_enabled(), scene: 0, category: Category::Display,
-            scroll: 0.0, scroll_max: 0.0, track: None, scroll_grab: None,
+            scroll: 0.0, scroll_max: 0.0, track: None, scroll_grab: None, source_drag: None, source_test: None, source_editing: false,
             hits: Vec::new(), hot: None, focus: None, tracking: false, status: "", recording: None, key_error: None,
         })
     }
@@ -512,7 +529,7 @@ impl Options {
         g.icon('\u{E711}', close, &f.icon14, MUTED);
 
         let mut heading = "";
-        let step = ((footer - HEADER - 18.0) / CATEGORIES.len() as f32).clamp(28.0, 40.0);
+        let step = ((footer - HEADER - 18.0) / CATEGORIES.len() as f32).min(40.0);
         for (i, &(category, label, glyph)) in CATEGORIES.iter().enumerate() {
             let r = Rect::new(9.0, HEADER + 10.0 + i as f32 * step, self.side() - 18.0, step - 3.0);
             let current = self.category == category;
@@ -532,7 +549,8 @@ impl Options {
         }
         let length = if self.category == Category::Tabs { self.tabs_height(view, cfg) }
             else if self.category == Category::Keys { keys::height(view) }
-            else { self.category.groups().iter().map(|group| group_height(group)).sum() };
+            else if self.category == Category::Media { lyrics::height(cfg) }
+            else { self.category.groups().iter().map(group_height).sum() };
         self.scroll_max = (length - view.h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.scroll_max);
         g.clipped(view, || {
@@ -541,6 +559,8 @@ impl Options {
                 self.draw_tabs(view, y, cfg, accent, &mut hits);
             } else if self.category == Category::Keys {
                 self.draw_keys(view, y, cfg, accent, &mut hits);
+            } else if self.category == Category::Media {
+                self.draw_media(view,y,cfg,accent,&mut hits);
             } else {
                 self.draw_groups(view, y, cfg, accent, &mut hits);
             }
@@ -551,7 +571,10 @@ impl Options {
             g.fill_rrect(Rect::new(track.cx() - 1.5, track.y, 3.0, track.h), 1.5, LINE);
             g.fill_rrect(Rect::new(track.cx() - 1.5, thumb.y, 3.0, thumb.h), 1.5, MUTED.fade(0.65));
         }
-        let status = if self.status.is_empty() { "更改即时生效" } else { self.status };
+        let status = if self.category == Category::Media && !cfg.lyrics_sources.is_empty()
+            && !cfg.lyrics_sources.iter().any(|s| s.enabled) {
+            "所有歌词来源均已禁用，请启用至少一个来源"
+        } else if self.status.is_empty() { "更改即时生效" } else { self.status };
         let status = if self.recording.is_some() {
             "请按组合键，Esc 取消，Delete 清除"
         } else {
@@ -564,7 +587,13 @@ impl Options {
             }
         };
         let ink = if self.key_error.is_some() { Color::rgb(255, 164, 137) } else { MUTED };
-        g.text(self.key_error.as_deref().unwrap_or(status), Rect::new(19.0, footer, self.width - 174.0, FOOTER), &f.small, ink, Align::Left);
+        if let Some(test) = self.source_test.as_ref().filter(|t| self.category == Category::Media && self.key_error.is_none() && !t.heading.is_empty()) {
+            g.text(&test.heading, Rect::new(19., footer + 4., self.width - 174., 18.), &f.tiny, MUTED, Align::Left);
+            let color = match test.ok {Some(true) => Color::rgb(144, 207, 159), Some(false) => Color::rgb(255, 164, 137), None => MUTED};
+            g.text(&test.message, Rect::new(19., footer + 23., self.width - 174., 22.), &f.small, color, Align::Left);
+        } else {
+            g.text(self.key_error.as_deref().unwrap_or(status), Rect::new(19.0, footer, self.width - 174.0, FOOTER), &f.small, ink, Align::Left);
+        }
         let folder = Rect::new(self.width - 142.0, footer + 9.0, 127.0, 32.0);
         self.draw_hit(Action::Run(Command::OpenFolder), folder, &mut hits, false, accent, false);
         g.icon('\u{E838}', Rect::new(folder.x + 3.0, folder.y, 22.0, folder.h), &f.icon14, MUTED);
@@ -787,6 +816,7 @@ pub(crate) fn request_open(hwnd: HWND) {
     unsafe { let _ = PostMessageW(Some(hwnd), WM_OPEN, WPARAM(0), LPARAM(0)); }
 }
 
+
 pub(crate) fn visible_window(app: &App) -> Option<HWND> {
     app.options.as_ref().map(|options| options.hwnd).filter(|&hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
@@ -819,6 +849,7 @@ pub(crate) fn display_changed(app: &App) {
         unsafe { let _ = PostMessageW(Some(hwnd), WM_REPOSITION, WPARAM(0), LPARAM(0)); }
     }
 }
+
 
 fn redraw(app: &mut App) {
     if let Some(options) = &mut app.options {
@@ -865,12 +896,15 @@ fn activate(app: &mut App, hit: Hit) {
     let scene = options.scene;
     match hit.action {
         Action::Category(category) => {
+            options.cancel_source_drag();
             if options.category != category {
                 options.category = category;
                 options.scroll = 0.0;
             }
         }
         Action::Close => {
+            options.cancel_source_drag();
+            if let Some(test) = &mut options.source_test { test.cancel(); }
             options.focus = None;
             options.hot = None;
             unsafe { let _ = ShowWindow(options.hwnd, SW_HIDE); }
@@ -884,6 +918,18 @@ fn activate(app: &mut App, hit: Hit) {
         Action::DefaultKey(command) => keys::apply(app, command, command.default_key()),
         Action::Tab(page) => app.toggle_tab(page),
         Action::MoveTab(page, down) => app.move_tab(page, down),
+        Action::SourceAdd | Action::SourceEdit(_) => {
+            if options.source_editing { return; }
+            let index = if let Action::SourceEdit(i) = hit.action { Some(i) } else { None };
+            options.source_editing = true;
+            // The modal loop dispatches other window messages. Pass owned data,
+            // then reacquire the current app/window only after the dialog exits.
+            return lyrics::edit(options.hwnd, index, app.cfg.lyrics_sources.clone());
+        }
+        Action::SourceDelete(index) => lyrics::delete(app,index),
+        Action::SourceTest(index) => lyrics::test(app,index),
+        Action::SourceToggle(index) => lyrics::toggle(app,index),
+        Action::SourceDrag(_) => {},
         Action::Toggle(switch) => switch.toggle(app),
         Action::Pick(choice) => {
             if let Some(value) = select_value(app, choice, hit.rect) {
@@ -891,6 +937,7 @@ fn activate(app: &mut App, hit: Hit) {
             }
         }
         Action::Run(command) => match command {
+            Command::LyricsReload => app.reload_lyrics(),
             Command::DateSettings => crate::datetime::settings(options.hwnd, app),
             Command::OpenFolder => sys::open(&store::data_dir().to_string_lossy(), ""),
             Command::EditApps => sys::open("notepad.exe", &format!("\"{}\"", store::apps_path().display())),
@@ -1021,7 +1068,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     // Only input and asynchronous layout messages need app state. In particular,
     // moving or presenting the layered window can synchronously send other messages.
     if !matches!(msg, WM_CLOSE | WM_NCHITTEST | WM_MOUSEMOVE | crate::WM_MOUSELEAVE | WM_LBUTTONDOWN
-        | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KILLFOCUS | WM_DPICHANGED | WM_REPOSITION)
+        | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KILLFOCUS | WM_DPICHANGED | WM_REPOSITION | WM_TIMER | crate::lyrics::probe::WM_READY)
     {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
@@ -1031,6 +1078,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     };
     let (x, y) = (crate::lo(lp) as f32 / options.scale, crate::hi(lp) as f32 / options.scale);
     match msg {
+        crate::lyrics::probe::WM_READY => {
+            if !options.source_editing && options.source_test.as_mut().is_some_and(|t| t.poll()) {
+                redraw(app);
+            }
+        }
         WM_NCHITTEST => {
             let bounds = options.bounds();
             let x = x - bounds.left as f32 / options.scale;
@@ -1039,7 +1091,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_CLOSE => activate(app, Hit { rect: Rect::new(0.0, 0.0, 0.0, 0.0), action: Action::Close, content: false }),
         WM_MOUSEMOVE => {
-            if options.scroll_grab.is_some() {
+            if options.source_drag.is_some() {
+                options.move_source_drag(y);
+                redraw(app);
+            } else if options.scroll_grab.is_some() {
                 options.drag_scroll(y);
                 redraw(app);
             } else {
@@ -1069,24 +1124,38 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 options.drag_scroll(y);
                 redraw(app);
             } else if let Some(hit) = options.hit_at(x, y) {
-                activate(app, hit);
+                if let Action::SourceDrag(index)=hit.action {
+                    options.begin_source_drag(index,hit.rect,y,app.cfg.lyrics_sources.len());
+                    redraw(app);
+                } else {activate(app, hit);}
             } else if options.recording.take().is_some() {
                 redraw(app);
             }
         }
         WM_LBUTTONUP => {
-            if options.scroll_grab.take().is_some() {
+            if options.source_drag.is_some() {
+                if let Some((from,to))=options.end_source_drag() {lyrics::move_source(app,from,to);}
+                redraw(app);
+            } else if options.scroll_grab.take().is_some() {
                 unsafe { let _ = ReleaseCapture(); }
             }
         }
-        WM_CAPTURECHANGED => { options.scroll_grab = None; }
+        WM_CAPTURECHANGED => {
+            options.scroll_grab = None;
+            options.cancel_source_drag();
+            redraw(app);
+        }
+        WM_TIMER if wp.0==lyrics::SCROLL_TIMER => {
+            if options.source_autoscroll(){redraw(app);}
+        }
         WM_MOUSEWHEEL => {
             let delta = (wp.0 >> 16) as u16 as i16;
             options.scroll_to(options.scroll - f32::from(delta) * 0.42);
             redraw(app);
         }
         WM_KILLFOCUS => {
-            if options.recording.take().is_some() { redraw(app); }
+            if options.source_drag.is_some(){options.cancel_source_drag();redraw(app);}
+            if app.options.as_mut().is_some_and(|options|options.recording.take().is_some()) { redraw(app); }
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
         }
         WM_KEYDOWN | WM_SYSKEYDOWN if options.recording.is_some() => {
@@ -1096,7 +1165,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_SYSKEYDOWN => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
+            VK_ESCAPE if options.source_drag.is_some()=>{options.cancel_source_drag();redraw(app);},
+            _ if options.source_drag.is_some() => {},
             VK_ESCAPE => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
+            VK_UP | VK_DOWN if options.source_drag.is_none() && unsafe{GetKeyState(VK_CONTROL.0 as i32)<0}=>{
+                if let Some(Action::SourceDrag(index))=options.focus {
+                    let to=if wp.0 as u16==VK_UP.0{index.saturating_sub(1)}else{index+1};
+                    lyrics::move_source(app,index,to);redraw(app);
+                }
+            },
             VK_TAB => {
                 options.focus_next(unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 });
                 redraw(app);
@@ -1115,12 +1192,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         },
         WM_DPICHANGED => {
+            options.cancel_source_drag();
             let suggested = unsafe { *(lp.0 as *const RECT) };
             let dpi = (wp.0 & 0xffff) as u16;
             options.reflow(suggested, (dpi != 0).then_some(f32::from(dpi) / 96.0));
             redraw(app);
         }
         WM_REPOSITION => {
+            options.cancel_source_drag();
             options.monitors = monitor_count();
             options.reflow(options.bounds(), None);
             redraw(app);

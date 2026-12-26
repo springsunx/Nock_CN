@@ -584,6 +584,26 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let art = loading.map_or(&a.art, |s| &s.art);
     draw_media_volume(a, ca, hits);
 
+    if a.mstate.has_session {
+        let r=Rect::new(44.,155.,104.,30.);
+        let enabled=a.cfg.top_bar;
+        let on=enabled && a.cfg.lyrics_enabled;
+        if enabled {hits.push(Hit{r,act:Act::LyricsToggle});}
+        g.text("显示歌词",Rect::new(r.x,r.y,58.,r.h),&f.small,
+            (if enabled {T2}else{T3}).fade(ca),Align::Left);
+        let switch=Rect::new(r.x+64.,r.cy()-9.,34.,18.);
+        g.fill_rrect(switch,9.,(if on {a.accent}else{Color::rgb(77,73,64)}).fade(ca*if enabled{1.}else{0.45}));
+        g.fill_circle(switch.x+if on{25.}else{9.},switch.cy(),5.5,Color::white(ca*if enabled{1.}else{0.35}));
+        if on {
+            if let Some((index,count))=a.lyrics.choice_position() {
+                let next=Rect::new(155.,155.,51.,30.);
+                hits.push(Hit{r:next,act:Act::LyricsNext});
+                if hot(a,Act::LyricsNext){g.fill_rrect(next,8.,HOVER.fade(ca));}
+                g.text(&format!("{index}/{count} ›"),next,&f.tiny,T2.fade(ca),Align::Center);
+            }
+        }
+    }
+
     if !m.has_track() {
         g.icon('\u{E768}', Rect::new(0.0, 48.0, EXP_W, 40.0), &f.icon22, T3.fade(ca));
         g.text("暂无播放", Rect::new(0.0, 92.0, EXP_W, 24.0), &f.body, T2.fade(ca), Align::Center);

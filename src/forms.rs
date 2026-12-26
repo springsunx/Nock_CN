@@ -13,6 +13,7 @@ enum Accessory {
 }
 pub struct Field {
     toggle: bool,
+    password:bool,
     label: &'static str,
     value: String,
     choices: Vec<String>,
@@ -30,9 +31,10 @@ pub(super) struct TagState {
     pub(super) highlight: usize,
 }
 pub fn text(label: &'static str, value: &str) -> Field {
-    Field { toggle: false, label, value: value.into(), choices: vec![], accessory: None, enabled_for: None, tags: false, tag_selected: vec![], tag_options: vec![] }
+    Field { toggle: false, password:false, label, value: value.into(), choices: vec![], accessory: None, enabled_for: None, tags: false, tag_selected: vec![], tag_options: vec![] }
 }
 impl Field {
+    pub fn password(mut self)->Self {self.password=true;self}
     pub fn file(mut self) -> Self {
         self.accessory = Some(Accessory::File);
         self
@@ -53,6 +55,7 @@ impl Field {
     pub fn tags(label: &'static str, selected: &[String], options: &[String]) -> Self {
         Field {
             toggle: false,
+            password:false,
             label,
             value: selected.join("|"),
             choices: vec![],
@@ -154,7 +157,7 @@ fn dialog(
     for (i, f) in form.fields.iter().enumerate() {
         let id = 100 + i as u16;
         if f.editable() {
-            t.item(0x81, id, ES_AUTOHSCROLL as u32, "");
+            t.item(0x81, id, (ES_AUTOHSCROLL | if f.password {ES_PASSWORD}else{0}) as u32, "");
         } else {
             t.button(id, &f.value);
         }
@@ -519,8 +522,34 @@ pub fn menu(owner: HWND, items: &[(usize, &str)]) -> usize {
 
 #[cfg(test)]
 thread_local! {
-    static AUTO_ACCEPT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    pub(crate) static AUTO_ACCEPT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static CANCEL_PICKER:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Creates a self-closing Windows credential dialog"]
+fn lyrics_access_key_native_field_is_masked_and_preserves_value() {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();}
+    AUTO_ACCEPT.set(true);
+    let masked=std::cell::Cell::new(false);
+    let result=edit(HWND::default(),"歌词密钥测试",'\u{E8D6}',vec![
+        text("类型","LrcApi").choices(vec!["LRCLIB".into(),"LrcApi".into(),"本地目录".into()]),
+        text("名称","测试来源"),text("地址","http://127.0.0.1:28883"),
+        text("访问密钥","nock-test-key").password().enabled_for(0,1),
+    ],"测试",|_|{
+        unsafe{
+            let h=GetActiveWindow();
+            if let Ok(control)=GetDlgItem(Some(h),103) {
+                masked.set(GetWindowLongPtrW(control,GWL_STYLE) as u32 & ES_PASSWORD as u32!=0);
+            }
+        }
+        None
+    });
+    AUTO_ACCEPT.set(false);unsafe{CoUninitialize();}
+    assert!(masked.get());assert_eq!(result.unwrap()[3],"nock-test-key");
 }
 
 #[cfg(test)]

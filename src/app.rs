@@ -28,6 +28,7 @@ use crate::text_input;
 mod panels;
 mod todo_drag;
 mod actions;
+mod lyrics_ui;
 mod notices;
 pub(crate) mod pdf;
 pub(crate) mod viewer;
@@ -301,6 +302,8 @@ pub enum Act {
     JumpForward,
     MediaVolume,
     MediaMute,
+    LyricsToggle,
+    LyricsNext,
     Quick(u8),
     ClipItem(usize),
     ClipCategory(ClipCategory),
@@ -574,6 +577,7 @@ pub struct App {
     // media
     pub media: media::Handle,
     pub mstate: MediaState,
+    pub(crate) lyrics: crate::lyrics::Lyrics,
     media_paused_at: Option<Instant>,
     pub art: Option<ID2D1Bitmap>,
     art_bytes: Option<Arc<Vec<u8>>>,
@@ -848,6 +852,7 @@ impl App {
             tracking: false,
             media: media::start(hwnd.0 as isize),
             mstate: MediaState::default(),
+            lyrics: crate::lyrics::Lyrics::default(),
             media_paused_at: None,
             art: None,
             art_bytes: None,
@@ -1367,6 +1372,7 @@ impl App {
 
     /// Share one 1 Hz timer across the UI and the network card.
     pub fn sync_timers(&mut self) {
+        self.update_lyrics();
         self.refresh_notices();
         let source = (!self.hidden && self.expanded && self.page == Page::Media)
             .then_some(self.mstate.source_app_id.as_str());
@@ -1473,6 +1479,7 @@ impl App {
     // ----------------------------------------------------------- animation --
 
     fn on_anim_tick(&mut self) {
+        let previous_width=self.sw.x;
         let now = Instant::now();
         let mut dt = (now - self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
@@ -1517,6 +1524,8 @@ impl App {
             self.sh = Spring::new(th);
         }
         self.render();
+        if self.cfg.lyrics_enabled && !self.lyrics.text.is_empty()
+            && (self.sw.x-previous_width).abs()>0.01 {self.render_bar();}
         let next = if moving || self.fx_active() {
             16
         } else if self.eq_active() || self.alerting() {
@@ -1529,6 +1538,7 @@ impl App {
 
     pub fn on_timer(&mut self, id: usize) {
         match id {
+            crate::lyrics::TIMER => self.update_lyrics(),
             notices::TIMER => self.notice_tick(),
             capture::T_CAPTURE=>self.poll_capture(),
             capture::T_CLIP_RETRY => self.retry_clipboard(),
@@ -1846,6 +1856,8 @@ impl App {
     /// Turn the "reserve screen space" strip on or off and remember the choice.
     pub fn toggle_top_bar(&mut self) {
         self.cfg.top_bar = !self.cfg.top_bar;
+        if !self.cfg.top_bar {self.cfg.lyrics_enabled=false;}
+        self.sync_lyrics();
         store::save_config(&self.cfg);
         self.sync_bar();
         self.sync_timers();
@@ -2305,6 +2317,7 @@ impl App {
             Some(Act::Capture(true))=>Some("截取所有屏幕并复制到剪贴板"),
             Some(Act::ClipItem(_)) => Some("单击粘贴 · 按住拖出"),
             Some(Act::ClipLimit) => Some("设置历史上限及退出后是否保留普通记录"),
+            Some(Act::LyricsNext) => Some("下一条匹配歌词"),
             Some(Act::ClipSave(_)) => Some("另存为 PNG 图片"),
             Some(Act::ClipLocate(_)) => Some("在资源管理器中选中第一个文件"),
             Some(Act::ClipOpenLink(_)) => Some("用默认浏览器打开链接 · 点击文字仍粘贴"),
@@ -2907,6 +2920,10 @@ impl App {
             || act == Act::DesktopUndo { self.controls.feedback.clear(); }
         match act {
             Act::Options => crate::options::request_open(self.hwnd),
+            Act::LyricsToggle => {
+                if self.mstate.has_session {self.toggle_lyrics();}
+            },
+            Act::LyricsNext => self.next_lyrics(),
             Act::TextEntry => {
                 if self.is_entering() && self.hotkey_editor.is_none() && self.clock.editing.is_none() {
                     let hit = self.rect_of(Act::TextEntry);
@@ -3749,6 +3766,7 @@ impl App {
             self.media_paused_at = Some(Instant::now());
         }
         self.mstate = st;
+        self.sync_lyrics();
         if previous_pause != self.media_paused_at {
             self.arm_pause_timer();
         }

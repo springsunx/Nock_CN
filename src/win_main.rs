@@ -425,6 +425,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == app::WM_PREVIEW_CLOSE => a.dismiss_image(HWND(wp.0 as *mut _)),
         m if m == app::WM_FRAME => a.on_frame(),
         m if m == media::WM_MEDIA => a.on_media(),
+        m if m == lyrics::WM_READY => a.on_lyrics_ready(),
         m if m == player_volume::WM_PLAYER_VOLUME => a.on_player_volume(),
         m if m == notice::sources::WM_NOTICE => a.on_system_notice(),
         m if m == app::WM_SHELF_FOLDER => a.on_shelf_folder_ready(),
@@ -613,6 +614,8 @@ mod tests {
     fn window_messages_are_all_different() {
         let all = [
             ("media", media::WM_MEDIA),
+            ("lyrics", lyrics::WM_READY),
+            ("lyrics source test", lyrics::probe::WM_READY),
             ("player volume", player_volume::WM_PLAYER_VOLUME),
             ("shelf folder", app::WM_SHELF_FOLDER),
             ("disk space", app::WM_DISK_SPACE),

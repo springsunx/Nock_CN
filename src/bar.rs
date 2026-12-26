@@ -13,6 +13,12 @@ use crate::sys;
 
 pub const BAR_H: f32 = 30.0;
 
+fn lyric_area(screen_width: f32, notch_width: f32) -> Rect {
+    let left=((screen_width-notch_width)/2.0).max(0.0);
+    let padding=14.0f32.min(left/2.0);
+    Rect::new(padding,0.0,(left-padding*2.0).max(0.0),BAR_H)
+}
+
 /// Colours for the dark and light variants. The notch itself stays black.
 #[derive(Clone, Copy)]
 pub(crate) struct Theme {
@@ -119,6 +125,7 @@ impl App {
 
     /// Show/hide the bar window to match settings, then repaint it.
     pub fn sync_bar(&mut self) {
+        self.update_lyrics();
         let vis = self.bar_visible();
         if let Some(b) = &self.bar {
             unsafe {
@@ -246,14 +253,17 @@ impl App {
         g.fill_rrect(Rect::new(0.0, BAR_H - 1.0, w, 1.0), 0.0, th.line);
 
         // left: app name (kept clear of the notch in the middle)
-        let name_w = (w / 2.0 - 170.0).max(40.0);
-        g.text(
-            &bar.app_name,
-            Rect::new(14.0, 0.0, name_w, BAR_H),
-            &f.menu,
-            th.t1,
-            Align::Left,
-        );
+        let region=lyric_area(w,self.sw.x.clamp(60.,EXP_W+MARGIN));
+        let lyric = if self.cfg.lyrics_enabled { self.lyrics.text.as_str() } else { "" };
+        let name_w=if lyric.is_empty(){region.w}else{
+            // Keep the lyric centered on the whole left region. Short lines
+            // leave room for the app name; long lines take priority over it.
+            (region.cx()-g.text_width(lyric,&f.menu).min(region.w)/2.0-28.0).clamp(0.0,160.0)
+        };
+        if name_w>=32.0 {
+            g.text(&bar.app_name,Rect::new(14.,0.,name_w,BAR_H),&f.menu,th.t1,Align::Left);
+        }
+        if !lyric.is_empty(){g.text(lyric,region,&f.menu,th.t1,Align::Center);}
 
         // right: laid out right-to-left
         let (_, _, _, wd, hh, mm, ss, _) = sys::local_time();
@@ -477,5 +487,23 @@ impl App {
 fn draw_hover(g: &Gfx, c: Color, r: Rect, on: bool) {
     if on {
         g.fill_rrect(r, 6.0, c);
+    }
+}
+
+#[cfg(test)]
+mod lyrics_layout_tests {
+    use super::*;
+    #[test]
+    fn lyrics_center_between_display_edge_and_notch_at_all_scales() {
+        for scale in [1.,1.25,1.5,2.] {
+            for physical in [1280.,1920.,2560.,3840.] {
+                for notch in [260.,crate::app::COL_MEDIA_W,crate::app::EXP_W,620.] {
+                    let width=physical/scale;
+                    let area=lyric_area(width,notch);
+                    assert!((area.cx()-(width-notch).max(0.)/4.).abs()<0.01);
+                    assert!(area.x>=0. && area.x+area.w<=(width-notch).max(0.)/2.+0.01);
+                }
+            }
+        }
     }
 }

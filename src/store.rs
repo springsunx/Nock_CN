@@ -131,6 +131,12 @@ pub struct Config {
     #[cfg(windows)]
     pub media_pause_seconds: u16,
     #[cfg(windows)]
+    pub lyrics_enabled: bool,
+    #[cfg(windows)]
+    pub lyrics_sources: Vec<crate::lyrics::Source>,
+    #[cfg(windows)]
+    pub lyrics_script:u8,
+    #[cfg(windows)]
     pub tab_order: Vec<crate::app::Page>,
     #[cfg(windows)]
     pub control_order: Vec<crate::app::ControlCard>,
@@ -300,6 +306,12 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         media_pause_seconds: 5,
         #[cfg(windows)]
+        lyrics_enabled: false,
+        #[cfg(windows)]
+        lyrics_sources: crate::lyrics::parse_sources(&text),
+        #[cfg(windows)]
+        lyrics_script:1,
+        #[cfg(windows)]
         tab_order: crate::app::PAGES.to_vec(),
         #[cfg(windows)]
         control_order: crate::app::CONTROL_CARDS.to_vec(),
@@ -468,6 +480,10 @@ pub fn load_config() -> Config {
                         .filter(|n| matches!(n, 0 | 5 | 10 | 30 | 60)).unwrap_or(5);
                 }
                 #[cfg(windows)]
+                "lyrics_enabled" => cfg.lyrics_enabled=on,
+                #[cfg(windows)]
+                "lyrics_script" => cfg.lyrics_script=v.trim().parse::<u8>().ok().filter(|v|*v<=2).unwrap_or(1),
+                #[cfg(windows)]
                 "notch_date_format" => cfg.notch_date_format = crate::cal::NotchDateFormat::from_id(v.trim().parse().unwrap_or_default()),
                 #[cfg(windows)]
                 "control_order" => cfg.control_order = parse_control_order(v),
@@ -513,6 +529,8 @@ pub fn load_config() -> Config {
             }
         }
     }
+    #[cfg(windows)]
+    if !cfg.top_bar {cfg.lyrics_enabled=false;}
     // A config file from an older version lacks the newer settings: write the
     // file back with every setting present (keeping the user's values).
     let keys = ["hover_expand", "eq_animation", "clock_24h", "reserve_space", "top_bar", "buddy", "scenes", "scene_min", "stats", "clock_style", "water_min", "auto_break", "eye_min", "start_menu", "fs_hide", "auto_hide", "smart_hide", "auto_close", "smart", "calendar_url", "smart_sound", "monitor", "monitor_id", "app_tag_tab", "activate_page", "idle_glance", "idle_focus_bar", "idle_meeting_hours", "day_line", "day_start", "day_end", "idle_cycle", "state_dot", "peek"];
@@ -596,6 +614,9 @@ pub fn save_config(c: &Config) {
     let text=text+&format!("notice_volume={}\nnotice_brightness={}\nnotice_microphone={}\nnotice_caps_lock={}\nnotice_duration_ms={}\n",b(c.notices.volume),b(c.notices.brightness),b(c.notices.microphone),b(c.notices.caps_lock),c.notices.duration_ms);
     #[cfg(windows)]
     let text=text+&format!("# PDF / AI 复制图片 DPI（72 至 600，默认 150）\nai_copy_dpi={}\n",ai_copy_dpi(c.ai_copy_dpi));
+    #[cfg(windows)]
+    let text=text+&format!("# 歌词来源按列表顺序查找，本地目录可不添加\nlyrics_enabled={}\nlyrics_script={}\n{}",
+        b(c.lyrics_enabled && c.top_bar),c.lyrics_script.min(2),crate::lyrics::serialize_sources(&c.lyrics_sources));
     files::save(&data_dir().join("config.ini"), text);
 }
 
