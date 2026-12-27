@@ -506,7 +506,7 @@ impl App {
         let devices = self.radio.devices.lock().unwrap().clone();
         let (vol, muted) = (self.volume, self.muted);
         let bri = self.brightness;
-        let accent = self.accent;
+        let accent = self.bar_accent();
         let binfo = sys::battery_info();
         let (year, month, day, wday, hh, mm, ..) = sys::local_time();
         let clock24 = self.cfg.clock_24h;

@@ -41,7 +41,7 @@ impl Options {
                 if idx > 0 {
                     y += 10.;
                 }
-                g.text(title, Rect::new(view.x + 3., y, view.w - 6., 26.), &f.small, MUTED, Align::Left);
+                g.text(title, Rect::new(view.x + 3., y, view.w - 6., 26.), &f.menu, MUTED, Align::Left);
                 y += 26.;
                 g.fill_rrect(Rect::new(view.x, y, view.w, row * len as f32), 12., GROUP);
             } else {
@@ -78,7 +78,7 @@ impl Options {
                 Align::Left,
             );
             let action = Action::Record(command);
-            g.fill_rrect(r, 8., BG);
+            g.fill_rrect(r, 10., PANEL_FIELD);
             self.draw_hit(action, r, hits, true, accent, recording);
             let (label, ink) = if recording {
                 ("请按组合键…".into(), accent)
@@ -90,7 +90,7 @@ impl Options {
                 ("未设置".into(), MUTED)
             };
             if recording {
-                g.stroke_rrect(r, 8., accent, 1.);
+                g.stroke_rrect(r, 10., accent, 1.);
             }
             g.text(&label, Rect::new(r.x + 3., r.y, r.w - 6., r.h), &f.small, ink, Align::Center);
             y += row;
@@ -187,7 +187,7 @@ fn global_keys_live() {
         app.cfg.shortcuts.register(h);
         let opts = app.options.as_mut().unwrap();
         opts.category = Category::Keys;
-        opts.paint(&app.cfg, app.accent).unwrap();
+        opts.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         let (w, b, data) = opts.gfx.snapshot();
         std::fs::write(path, [&w.to_le_bytes()[..], &b.to_le_bytes()[..], &data[..]].concat()).unwrap();
         app.cfg.shortcuts.unregister(h);
@@ -203,7 +203,7 @@ fn global_keys_live() {
     assert_eq!(keys.lookup(3), None);
     let opts = app.options.as_mut().unwrap();
     opts.category = Category::Keys;
-    opts.paint(&app.cfg, app.accent).unwrap();
+    opts.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
     assert!(opts.scroll_max > 0.);
     let click = |app: &mut App, action: Action| {
         let opts = app.options.as_ref().unwrap();

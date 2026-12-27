@@ -25,13 +25,11 @@ const WIDTH: f32 = 682.0;
 const HEIGHT: f32 = 472.0;
 const HEADER: f32 = 53.0;
 const FOOTER: f32 = 50.0;
-const BG: Color = Color::rgb(25, 24, 21);
-const SIDE: Color = Color::rgb(30, 29, 25);
-const GROUP: Color = Color::rgb(35, 34, 30);
-const HOVER: Color = Color::rgb(45, 43, 37);
-const LINE: Color = Color::rgb(57, 54, 46);
-const TEXT: Color = Color::rgb(242, 240, 235);
-const MUTED: Color = Color::rgb(185, 181, 170);
+use crate::ui::{
+    BLACK as BG, PANEL_FIELD, PANEL_HOVER as HOVER, PANEL_ROW as SIDE,
+    PANEL_SURFACE as GROUP, SECONDARY as MUTED, T1 as TEXT,
+};
+const LINE: Color = Color::rgb(49, 53, 61);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Category { Display, Tabs, Media, Clock, Keys, Preview, Focus, Buddy, System }
@@ -543,10 +541,10 @@ impl Options {
         let mark = Rect::new(19.0, 20.0, 23.0, 14.0);
         g.stroke_rrect(mark, 7.0, LINE, 1.0);
         g.fill_rrect(Rect::new(mark.cx() - 3.5, mark.cy() - 1.0, 7.0, 2.0), 1.0, accent);
-        g.text("Nock 选项", Rect::new(52.0, 0.0, 210.0, HEADER), &f.body, TEXT, Align::Left);
+        g.text("Nock 选项", Rect::new(52.0, 0.0, 210.0, HEADER), &f.heading, TEXT, Align::Left);
         let close = Rect::new(self.width - 48.0, 9.0, 34.0, 34.0);
         self.draw_hit(Action::Close, close, &mut hits, false, accent, false);
-        g.icon('\u{E711}', close, &f.icon14, MUTED);
+        g.icon('\u{E711}', close, &f.icon16, MUTED);
 
         let mut heading = "";
         let step = ((footer - HEADER - 18.0) / CATEGORIES.len() as f32).min(40.0);
@@ -556,14 +554,15 @@ impl Options {
             self.draw_hit(Action::Category(category), r, &mut hits, false, accent, current);
             if current {
                 heading = label;
-                g.fill_rrect(Rect::new(r.x, r.cy() - 7.0, 2.0, 14.0), 1.0, accent);
+                g.fill_rrect(Rect::new(r.x, r.cy() - 8.0, 3.0, 16.0), 1.0, accent);
             }
-            let ink = if current { TEXT } else { MUTED };
-            g.icon(glyph, Rect::new(r.x + 7.0, r.y, 23.0, r.h), &f.icon14, ink);
-            g.text(label, Rect::new(r.x + 35.0, r.y, r.w - 37.0, r.h), &f.small, ink, Align::Left);
+            let ink = if current { accent } else { MUTED };
+            let (offset, font) = if r.w < 120. { (30., &f.small) } else { (35., &f.tab) };
+            g.icon(glyph, Rect::new(r.x + 7., r.y, 20., r.h), &f.icon16, ink);
+            g.text(label, Rect::new(r.x + offset, r.y, r.w - offset - 2., r.h), font, ink, Align::Left);
         }
         let view = self.view();
-        g.text(heading, Rect::new(view.x, 68.0, view.w, 30.0), &f.title, TEXT, Align::Left);
+        g.text(heading, Rect::new(view.x, 68.0, view.w, 30.0), &f.panel_title, TEXT, Align::Left);
         if self.category == Category::Keys && view.w >= 350.0 {
             g.text("点击组合键录入，或点铅笔手动输入", Rect::new(view.x + 80.0, 68.0, view.w - 80.0, 30.0), &f.small, MUTED, Align::Right);
         }
@@ -615,9 +614,10 @@ impl Options {
             g.text(self.key_error.as_deref().unwrap_or(status), Rect::new(19.0, footer, self.width - 174.0, FOOTER), &f.small, ink, Align::Left);
         }
         let folder = Rect::new(self.width - 142.0, footer + 9.0, 127.0, 32.0);
+        g.fill_rrect(folder, 10., PANEL_FIELD);
         self.draw_hit(Action::Run(Command::OpenFolder), folder, &mut hits, false, accent, false);
-        g.icon('\u{E838}', Rect::new(folder.x + 3.0, folder.y, 22.0, folder.h), &f.icon14, MUTED);
-        g.text("打开设置文件夹", Rect::new(folder.x + 28.0, folder.y, folder.w - 28.0, folder.h), &f.small, MUTED, Align::Left);
+        g.icon('\u{E838}', Rect::new(folder.x + 5.0, folder.y, 22.0, folder.h), &f.icon14, accent);
+        g.text("打开设置文件夹", Rect::new(folder.x + 28.0, folder.y, folder.w - 28.0, folder.h), &f.small, TEXT, Align::Left);
 
         g.end()?;
         let window = self.bounds();
@@ -629,12 +629,12 @@ impl Options {
     fn draw_hit(&self, action: Action, r: Rect, hits: &mut Vec<Hit>, content: bool, accent: Color, selected: bool) {
         hits.push(Hit { rect: r, action, content });
         if selected {
-            self.gfx.fill_rrect(r, 8.0, accent.fade(0.19));
+            self.gfx.fill_rrect(r, 10.0, ui::selection(accent));
         } else if self.hot == Some(action) {
-            self.gfx.fill_rrect(r, 8.0, HOVER);
+            self.gfx.fill_rrect(r, 10.0, HOVER);
         }
         if self.focus == Some(action) {
-            self.gfx.stroke_rrect(r, 8.0, accent, 1.0);
+            self.gfx.stroke_rrect(r, 10.0, accent, 1.0);
         }
     }
 
@@ -643,12 +643,12 @@ impl Options {
         let f = &g.fonts;
         for group in self.category.groups() {
             if !group.title.is_empty() {
-                g.text(group.title, Rect::new(view.x + 1.0, y, view.w, 23.0), &f.small, MUTED, Align::Left);
+                g.text(group.title, Rect::new(view.x + 1.0, y, view.w, 23.0), &f.menu, MUTED, Align::Left);
                 y += 27.0;
             }
             let height: f32 = group.rows.iter().map(row_height).sum();
             let card = Rect::new(view.x, y, view.w, height);
-            g.fill_rrect(card, 12.0, GROUP);
+            g.fill_rrect(card, 14., GROUP);
             for (i, row) in group.rows.iter().enumerate() {
                 let r = Rect::new(view.x + 11.0, y, view.w - 22.0, row_height(row));
                 if i > 0 { g.fill_rrect(Rect::new(r.x, r.y, r.w, 1.0), 0.0, LINE); }
@@ -663,7 +663,7 @@ impl Options {
                         let select_width = (r.w * 0.48).min(if play_width > 0.0 { 180.0 } else { 140.0 });
                         let button = Rect::new(r.x + r.w - select_width - play_width, r.cy() - 15.0, select_width, 30.0);
                         let selectable = choice != Choice::Monitor || self.monitors > 1;
-                        g.fill_rrect(button, 7.0, HOVER);
+                        g.fill_rrect(button, 10., PANEL_FIELD);
                         if selectable {
                             self.draw_hit(row.action, button, hits, true, accent, false);
                             g.icon('\u{E70D}', Rect::new(button.x + button.w - 21.0, button.y, 19.0, button.h), &f.icon14, MUTED);
@@ -674,7 +674,7 @@ impl Options {
                         text.w = (button.x - text.x - 6.0).max(1.0);
                         if choice == Choice::Scene {
                             let play = Rect::new(r.x + r.w - 47.0, button.y, 47.0, button.h);
-                            g.fill_rrect(play, 7.0, HOVER);
+                            g.fill_rrect(play, 10., PANEL_FIELD);
                             self.draw_hit(Action::Run(Command::PlayScene), play, hits, true, accent, false);
                             g.text("播放", play, &f.small, TEXT, Align::Center);
                         }
@@ -695,9 +695,9 @@ impl Options {
                 if !row.detail.is_empty() {
                     text.y += 6.0;
                     text.h = 23.0;
-                    g.text(row.detail, Rect::new(text.x, r.y + 29.0, text.w, 17.0), &f.tiny, MUTED, Align::Left);
+                    g.text(row.detail, Rect::new(text.x, r.y + 29.0, text.w, 17.0), &f.small, MUTED, Align::Left);
                 }
-                g.text(row.label, text, &f.small, TEXT, Align::Left);
+                g.text(row.label, text, &f.tab, TEXT, Align::Left);
                 y += r.h;
             }
             y += 11.0;
@@ -708,7 +708,7 @@ impl Options {
         let mut x = 8.0;
         let mut y = 6.0;
         for page in cfg.tab_order.iter().copied().filter(|page| page.visible(cfg.hidden_tabs)) {
-            let width = ui::tab_label(page).chars().count() as f32 * 12.0 + 13.0;
+            let width = ui::tab_label(page).chars().count() as f32 * 13.0 + 11.0;
             if x + width > view.w - 5.0 && x > 8.0 {
                 x = 8.0;
                 y += 25.0;
@@ -719,37 +719,43 @@ impl Options {
         y + 30.0
     }
 
+    fn tab_columns(view: Rect) -> usize {
+        if view.w >= 330. { 2 } else { 1 }
+    }
+
     fn tabs_height(&self, view: Rect, cfg: &store::Config) -> f32 {
-        self.preview_rows(view, cfg, |_, _| {}) + 11.0 + cfg.tab_order.len().div_ceil(2) as f32 * 44.0 + 28.0 + 11.0 + 58.0
+        let rows = cfg.tab_order.len().div_ceil(Self::tab_columns(view));
+        self.preview_rows(view, cfg, |_, _| {}) + 11.0 + rows as f32 * 44.0 + 28.0 + 11.0 + 58.0
     }
 
     fn draw_tabs(&self, view: Rect, y: f32, cfg: &store::Config, accent: Color, hits: &mut Vec<Hit>) {
         let g = &self.gfx;
         let f = &g.fonts;
         let preview_height = self.preview_rows(view, cfg, |_, _| {});
-        g.fill_rrect(Rect::new(view.x, y, view.w, preview_height), 11.0, GROUP);
+        g.fill_rrect(Rect::new(view.x, y, view.w, preview_height), 14., GROUP);
         let mut first = true;
         self.preview_rows(view, cfg, |page, mut r| {
             r.x += view.x;
             r.y += y;
-            if first { g.fill_rrect(r, 11.0, accent.fade(0.21)); }
-            g.text(ui::tab_label(page), r, &f.tiny, if first { TEXT } else { MUTED }, Align::Center);
+            if first { g.fill_rrect(r, 11.0, ui::selection(accent)); }
+            g.text(ui::tab_label(page), r, &f.tab, if first { accent } else { MUTED }, Align::Center);
             first = false;
         });
         let y = y + preview_height + 11.0;
         let only_one = cfg.tab_order.iter().filter(|page| page.visible(cfg.hidden_tabs)).count() == 1;
-        let rows_h = cfg.tab_order.len().div_ceil(2) as f32 * 44.0;
-        g.fill_rrect(Rect::new(view.x, y, view.w, rows_h), 12.0, GROUP);
-        let half = view.w / 2.0;
+        let columns = Self::tab_columns(view);
+        let rows_h = cfg.tab_order.len().div_ceil(columns) as f32 * 44.0;
+        g.fill_rrect(Rect::new(view.x, y, view.w, rows_h), 14., GROUP);
+        let column_w = view.w / columns as f32;
         for (i, &page) in cfg.tab_order.iter().enumerate() {
-            let r = Rect::new(view.x + 10.0 + (i % 2) as f32 * half, y + (i / 2) as f32 * 44.0, half - 20.0, 44.0);
-            if i >= 2 { g.fill_rrect(Rect::new(r.x, r.y, r.w, 1.0), 0.0, LINE); }
+            let r = Rect::new(view.x + 10.0 + (i % columns) as f32 * column_w, y + (i / columns) as f32 * 44.0, column_w - 20.0, 44.0);
+            if i >= columns { g.fill_rrect(Rect::new(r.x, r.y, r.w, 1.0), 0.0, LINE); }
             let visible = page.visible(cfg.hidden_tabs);
             if !visible || !only_one {
                 self.draw_hit(Action::Tab(page), r, hits, true, accent, false);
             }
             paint_switch(g, r, if visible && only_one { accent.fade(0.6) } else { accent }, visible);
-            g.text(ui::tab_label(page), Rect::new(r.x, r.y, r.w - 98.0, r.h), &f.small, TEXT, Align::Left);
+            g.text(ui::tab_label(page), Rect::new(r.x, r.y, r.w - 98.0, r.h), &f.tab, TEXT, Align::Left);
             for (down, enabled, label, x) in [
                 (false, i > 0, "↑", r.x + r.w - 96.0),
                 (true, i + 1 < cfg.tab_order.len(), "↓", r.x + r.w - 70.0),
@@ -759,20 +765,23 @@ impl Options {
                 g.text(label, arrow, &f.small, if enabled { TEXT } else { MUTED.fade(0.38) }, Align::Center);
             }
         }
-        g.text("用 ↑ ↓ 调整顺序，至少保留一个标签。", Rect::new(view.x, y + rows_h + 6.0, view.w, 20.0), &f.tiny, MUTED, Align::Left);
+        g.text("用 ↑ ↓ 调整顺序，至少保留一个标签。", Rect::new(view.x, y + rows_h + 6.0, view.w, 20.0), &f.small, MUTED, Align::Left);
         // Fixed tab when the panel is opened by a mouse click.
         let card_y = y + rows_h + 32.0;
-        g.fill_rrect(Rect::new(view.x, card_y, view.w, 58.0), 12.0, GROUP);
+        g.fill_rrect(Rect::new(view.x, card_y, view.w, 58.0), 14., GROUP);
         let r = Rect::new(view.x + 11.0, card_y, view.w - 22.0, 58.0);
         let action = Action::Pick(Choice::ActivatePage);
-        let button = Rect::new(r.x + r.w - 140.0, r.cy() - 15.0, 140.0, 30.0);
+        let button_w = (r.w * 0.48).min(140.);
+        let button = Rect::new(r.x + r.w - button_w, r.cy() - 15.0, button_w, 30.0);
+        g.fill_rrect(button, 10., PANEL_FIELD);
         self.draw_hit(action, button, hits, true, accent, false);
-        g.fill_rrect(button, 7.0, HOVER);
         g.icon('\u{E70D}', Rect::new(button.x + button.w - 21.0, button.y, 19.0, button.h), &f.icon14, MUTED);
         let value = Choice::ActivatePage.label(Choice::ActivatePage.value(cfg, self));
         g.text(&value, Rect::new(button.x + 7.0, button.y, button.w - 31.0, button.h), &f.small, TEXT, Align::Left);
-        g.text("鼠标点击激活时显示", Rect::new(r.x + 1.0, r.y + 7.0, r.w - 150.0, 23.0), &f.small, TEXT, Align::Left);
-        g.text("点击刘海或托盘图标打开时切换；媒体仅在播放或暂停时生效", Rect::new(r.x + 1.0, r.y + 29.0, r.w - 150.0, 18.0), &f.tiny, MUTED, Align::Left);
+        let label_w = r.w - button_w - 10.;
+        let label = if label_w < 120. { "默认标签" } else { "鼠标点击激活时显示" };
+        g.text(label, Rect::new(r.x + 1.0, r.y + 7.0, label_w, 23.0), &f.tab, TEXT, Align::Left);
+        g.text("点击刘海或托盘图标时切换，媒体仅在播放或暂停时生效", Rect::new(r.x + 1.0, r.y + 29.0, label_w, 18.0), &f.small, MUTED, Align::Left);
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
@@ -826,8 +835,8 @@ fn group_height(group: &Group) -> f32 {
 
 fn paint_switch(g: &Gfx, r: Rect, accent: Color, on: bool) {
     let r = Rect::new(r.x + r.w - 34.0, r.cy() - 9.0, 34.0, 18.0);
-    g.fill_rrect(r, 9.0, if on { accent } else { Color::rgb(77, 73, 64) });
-    g.fill_circle(r.x + if on { 25.0 } else { 9.0 }, r.cy(), 5.5, if on { BG } else { TEXT });
+    g.fill_rrect(r, 9.0, if on { accent } else { ui::SWITCH_OFF });
+    g.fill_circle(r.x + if on { 25.0 } else { 9.0 }, r.cy(), 6., Color::white(1.));
 }
 
 fn monitor_count() -> u8 { sys::monitors().len().clamp(1, 16) as u8 }
@@ -842,6 +851,7 @@ pub(crate) fn visible_window(app: &App) -> Option<HWND> {
 }
 
 pub(crate) fn open(app: &mut App) {
+    let accent = app.theme_color();
     if app.launcher_open() {
         app.close_launcher();
     }
@@ -855,7 +865,7 @@ pub(crate) fn open(app: &mut App) {
         options.key_error = None;
         options.status = "";
         options.reflow(options.bounds(), None);
-        if options.paint(&app.cfg, app.accent).is_ok() {
+        if options.paint(&app.cfg, accent).is_ok() {
             unsafe {
                 let _ = ShowWindow(options.hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(options.hwnd);
@@ -871,9 +881,10 @@ pub(crate) fn display_changed(app: &App) {
 }
 
 
-fn redraw(app: &mut App) {
+pub(crate) fn redraw(app: &mut App) {
+    let accent = app.theme_color();
     if let Some(options) = &mut app.options {
-        let _ = options.paint(&app.cfg, app.accent);
+        let _ = options.paint(&app.cfg, accent);
     }
 }
 
@@ -1237,6 +1248,48 @@ mod tests {
 
     #[test]
     #[ignore = "Windows drawing surface and isolated NOCK_TEST_APPDATA"]
+    fn options_categories_at_each_scale() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut o = Options::new(sys::pick_monitor(0)).unwrap();
+        let mut app = App::new(HWND::default(), 1.).unwrap();
+        crate::app::panel_layout_tests::theme_playback(&mut app, Some([225, 135, 80]), true);
+        let accent = app.theme_color();
+        assert_ne!(accent, crate::app::DEFAULT_ACCENT);
+        for scale in [1., 1.25, 1.5, 2.] {
+            o.scale = scale;
+            o.width = WIDTH;
+            o.height = HEIGHT;
+            let (w, h) = ((WIDTH * scale).round() as i32, (HEIGHT * scale).round() as i32);
+            o.gfx = Gfx::new(w, h, scale).unwrap();
+            for (i, &(category, label, _)) in CATEGORIES.iter().enumerate() {
+                o.category = category;
+                o.scroll = 0.;
+                o.paint(&app.cfg, accent).unwrap();
+                let tab = o.hits.iter().find(|hit| hit.action == Action::Category(category)).unwrap();
+                crate::app::panel_layout_tests::check_pixel(&o.gfx, scale, tab.rect.x + 1.5, tab.rect.cy(), accent);
+                crate::app::panel_layout_tests::check_pixel(&o.gfx, scale, tab.rect.x + 6., tab.rect.cy(), ui::selection(accent));
+                assert!(o.gfx.text_width(label, &o.gfx.fonts.tab) <= tab.rect.w - 37.);
+                assert!(o.hits.iter().all(|hit| hit.rect.x >= 0. && hit.rect.x + hit.rect.w <= WIDTH));
+                crate::app::panel_layout_tests::snapshot_gfx(&o.gfx, &format!("options-{i}"), scale, w as u32, h as u32);
+            }
+            assert_eq!(o.preview_rows(o.view(), &app.cfg, |_, _| {}), 36.);
+            o.width = 420.;
+            o.category = Category::Tabs;
+            o.paint(&app.cfg, accent).unwrap();
+            let mut tabs = o.hits.iter().filter(|hit| matches!(hit.action, Action::Tab(_)));
+            let first = tabs.next().unwrap().rect;
+            let second = tabs.next().unwrap().rect;
+            assert!(second.y >= first.y + first.h);
+            assert!(first.w - 98. >= o.gfx.text_width("剪贴板", &o.gfx.fonts.tab));
+            crate::app::panel_layout_tests::snapshot_gfx(&o.gfx, "tabs-narrow", scale, (o.width * scale) as u32, h as u32);
+        }
+        unsafe { let _ = DestroyWindow(o.hwnd); }
+    }
+
+    #[test]
+    #[ignore = "Windows drawing surface and isolated NOCK_TEST_APPDATA"]
     fn ai_copy_dpi_option_is_visible_and_persists_validated_values() {
         let profile=std::env::var_os("NOCK_TEST_APPDATA").unwrap();
         assert_eq!(std::env::var_os("APPDATA").as_ref(),Some(&profile));
@@ -1245,7 +1298,7 @@ mod tests {
         app.options=Some(Options::new(sys::pick_monitor(0)).unwrap());
         let options=app.options.as_mut().unwrap();
         options.category=Category::Preview;
-        options.paint(&app.cfg,app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         assert!(options.hits.iter().any(|hit|hit.action==Action::Pick(Choice::AiDpi)));
         assert!(Category::Preview.groups().iter().any(|group|group.title.contains("PDF") && group.title.contains("AI")));
         assert_eq!(app.cfg.ai_copy_dpi,150);
@@ -1276,13 +1329,13 @@ mod tests {
         app.sh.x = EXP_H;
         app.render();
         let gear = app.hits.iter().find(|hit| hit.act == Act::Options).unwrap().r;
-        let last_tab = app.hits.iter().filter(|hit| matches!(hit.act, Act::Tab(_))).last().unwrap().r;
+        let last_tab = app.hits.iter().rfind(|hit| matches!(hit.act, Act::Tab(_))).unwrap().r;
         let collapse = app.hits.iter().find(|hit| hit.act == Act::Collapse).unwrap().r;
         assert!(last_tab.x + last_tab.w <= gear.x && gear.x + gear.w <= collapse.x);
 
         let monitor = sys::pick_monitor(0);
         app.options = Some(Options::new(monitor).unwrap());
-        assert!(app.options.as_mut().unwrap().paint(&app.cfg, app.accent).is_ok());
+        assert!(app.options.as_mut().unwrap().paint(&app.cfg, crate::app::DEFAULT_ACCENT).is_ok());
         let click = |app: &mut App, action: Action| {
             let options = app.options.as_ref().unwrap();
             let hit = options.hits.iter().find(|hit| hit.action == action).copied().unwrap();

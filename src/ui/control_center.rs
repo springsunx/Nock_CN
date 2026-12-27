@@ -10,7 +10,7 @@ fn button(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, act: Act, text: &str, 
         r,
         7.,
         (if enabled && hot(a, act) {
-            HOVER
+            PANEL_HOVER
         } else {
             PANEL_FIELD
         })
@@ -20,7 +20,7 @@ fn button(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, act: Act, text: &str, 
         text,
         r,
         &a.gfx.fonts.small,
-        (if enabled { a.accent } else { T3 }).fade(ca),
+        (if enabled { a.theme_color() } else { MUTED }).fade(ca),
         Align::Center,
     );
 }
@@ -29,13 +29,14 @@ fn title(a: &App, ca: f32, y: f32, text: &str) {
     a.gfx.text(
         text,
         Rect::new(20., y, 320., 20.),
-        &a.gfx.fonts.small,
-        T2.fade(ca),
+        &a.gfx.fonts.menu,
+        T1.fade(ca),
         Align::Left,
     );
 }
 
 fn custom_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard) {
+    let accent = a.theme_color();
     let d = card.definition().unwrap();
     let shown = card.visible(a.cfg.hidden_control_cards);
     let opacity = if shown { ca } else { ca * 0.5 };
@@ -45,18 +46,23 @@ fn custom_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
     a.gfx.fill_rrect(
         r,
         10.,
-        (if hot(a, act) { HOVER } else { PANEL_SURFACE }).fade(opacity),
+        (if hot(a, act) {
+            PANEL_HOVER
+        } else {
+            PANEL_SURFACE
+        })
+        .fade(opacity),
     );
     a.gfx.icon(
         d.glyph,
         Rect::new(r.x + 7., r.y, 24., r.h),
         &a.gfx.fonts.icon14,
-        a.accent.fade(opacity),
+        accent.fade(opacity),
     );
     a.gfx.text(
         &format!("{} {}", if shown { "✓" } else { "○" }, d.title),
         Rect::new(r.x + 34., r.y, r.w - 66., r.h),
-        &a.gfx.fonts.small,
+        &a.gfx.fonts.tab,
         T1.fade(opacity),
         Align::Left,
     );
@@ -68,17 +74,17 @@ fn custom_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
     for x in [-2., 2.] {
         for y in [-4., 0., 4.] {
             a.gfx
-                .fill_circle(grip.cx() + x, grip.cy() + y, 1., T2.fade(ca));
+                .fill_circle(grip.cx() + x, grip.cy() + y, 1., SECONDARY.fade(ca));
         }
     }
     if let Some((source, target)) = a.control_sort_marker() {
         if source == card {
-            a.gfx.stroke_rrect(r, 10., a.accent.fade(ca), 2.);
+            a.gfx.stroke_rrect(r, 10., accent.fade(ca), 2.);
             if target.is_some() {
                 a.gfx.fill_rrect(
                     Rect::new(r.x - 4., r.y + 3., 3., r.h - 6.),
                     1.,
-                    a.accent.fade(ca),
+                    accent.fade(ca),
                 );
             }
         }
@@ -141,6 +147,7 @@ fn detail(a: &App, card: ControlCard) -> String {
 }
 
 fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard) {
+    let accent = a.theme_color();
     if a.control_options {
         custom_card(a, ca, hits, r, card);
         return;
@@ -165,7 +172,7 @@ fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
         r,
         11.,
         (if usable && hot(a, act) {
-            HOVER
+            PANEL_HOVER
         } else {
             PANEL_SURFACE
         })
@@ -175,7 +182,7 @@ fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
         g.text(
             "截图",
             Rect::new(r.x + 7., r.y, 36., r.h),
-            &g.fonts.small,
+            &g.fonts.tab,
             T1.fade(ca),
             Align::Center,
         );
@@ -187,7 +194,12 @@ fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
             g.fill_rrect(
                 b,
                 b.h / 2.,
-                (if hot(a, act) { HOVER } else { PANEL_FIELD }).fade(ca),
+                (if hot(a, act) {
+                    PANEL_HOVER
+                } else {
+                    PANEL_FIELD
+                })
+                .fade(ca),
             );
             let text_width = g.text_width(label, &g.fonts.small);
             let x = b.cx() - (text_width + 19.) / 2.;
@@ -209,16 +221,16 @@ fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
         return;
     }
     let tint = if !usable {
-        T3
+        MUTED
     } else if card == ControlCard::Recycle {
         Color(1., 0.72, 0.3, 1.)
     } else {
-        a.accent
+        accent
     };
     g.icon(
         d.glyph,
         Rect::new(r.x + 7., r.y, 28., r.h),
-        &g.fonts.icon14,
+        &g.fonts.icon18,
         tint.fade(ca),
     );
     let undo = card == ControlCard::Desktop && a.can_undo_desktop();
@@ -233,35 +245,35 @@ fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
     g.text(
         d.title,
         Rect::new(r.x + 39., r.y + 2., r.w - 39. - reserve, 20.),
-        &g.fonts.small,
-        (if usable { T1 } else { T3 }).fade(ca),
+        &g.fonts.tab,
+        (if usable { T1 } else { MUTED }).fade(ca),
         Align::Left,
     );
     g.text(
         &detail(a, card),
         Rect::new(r.x + 39., r.y + 23., r.w - 39. - reserve, 17.),
-        &g.fonts.tiny,
-        T2.fade(ca),
+        &g.fonts.small,
+        SECONDARY.fade(ca),
         Align::Left,
     );
     if recycle_open {
         let hovered = hot(a, Act::RecycleOpen);
         let icon_rect = Rect::new(r.x + r.w - 23., r.y + 4., 18., 18.);
         if hovered {
-            g.fill_rrect(icon_rect, 6., HOVER.fade(ca));
+            g.fill_rrect(icon_rect, 6., PANEL_HOVER.fade(ca));
         }
         g.icon(
             '\u{E8A7}',
             icon_rect,
             &g.fonts.icon14,
-            (if hovered { T1 } else { T3 }).fade(ca),
+            (if hovered { T1 } else { MUTED }).fade(ca),
         );
     } else if external {
         g.icon(
             '\u{E8A7}',
             Rect::new(r.x + r.w - 21., r.y + 6., 15., 15.),
             &g.fonts.icon14,
-            T3.fade(ca),
+            MUTED.fade(ca),
         );
     }
     if undo {
@@ -282,7 +294,7 @@ fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
     if card == ControlCard::Topmost
         && a.controls.window.as_ref().and_then(|w| w.topmost()) == Some(true)
     {
-        g.stroke_rrect(r, 11., a.accent.fade(ca), 1.);
+        g.stroke_rrect(r, 11., accent.fade(ca), 1.);
     }
 }
 
@@ -298,17 +310,27 @@ fn device_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
     g.fill_rrect(
         r,
         11.,
-        (if hot(a, act) { HOVER } else { PANEL_SURFACE }).fade(ca),
+        (if hot(a, act) {
+            PANEL_HOVER
+        } else {
+            PANEL_SURFACE
+        })
+        .fade(ca),
     );
     let tint = if mic {
-        Color(0.43, 0.8, 0.52, 1.)
+        match a.controls.mic {
+            controls::MicState::Live => C_BAT,
+            controls::MicState::Muted => C_PINK,
+            controls::MicState::Mixed => C_MEM,
+            controls::MicState::Unavailable => MUTED,
+        }
     } else {
-        a.accent
+        a.theme_color()
     };
     g.icon(
         d.glyph,
         Rect::new(r.x + 8., r.y, 28., r.h),
-        &g.fonts.icon14,
+        &g.fonts.icon18,
         tint.fade(ca),
     );
     let mute_width = if mic { 66. } else { 0. };
@@ -316,20 +338,29 @@ fn device_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
     g.text(
         d.title,
         Rect::new(r.x + 42., r.y + 3., width, 21.),
-        &g.fonts.small,
+        &g.fonts.tab,
         T1.fade(ca),
         Align::Left,
     );
     let sub = if mic {
-        format!("{} · {}", a.controls.input_name(), a.controls.mic.label())
+        if a.controls.loaded {
+            g.text(
+                a.controls.mic.label(),
+                Rect::new(r.x + 92., r.y + 3., width - 50., 21.),
+                &g.fonts.small,
+                tint.fade(ca),
+                Align::Left,
+            );
+        }
+        a.controls.input_name()
     } else {
-        a.controls.output_name().into()
+        a.controls.output_name()
     };
     g.text(
-        &sub,
+        sub,
         Rect::new(r.x + 42., r.y + 25., width, 17.),
-        &g.fonts.tiny,
-        T2.fade(ca),
+        &g.fonts.small,
+        SECONDARY.fade(ca),
         Align::Left,
     );
     let body_width = r.w - mute_width - 23.;
@@ -345,7 +376,7 @@ fn device_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
         '\u{E76C}',
         Rect::new(r.x + r.w - 22., r.y, 19., r.h),
         &g.fonts.icon14,
-        T2.fade(ca),
+        SECONDARY.fade(ca),
     );
     if mic {
         button(
@@ -380,19 +411,24 @@ fn links(a: &App, ca: f32, hits: &mut Vec<Hit>, y: f32, cards: &[ControlCard]) {
             hits.push(Hit { r, act });
             a.gfx.fill_rrect(
                 r,
-                8.,
-                (if hot(a, act) { HOVER } else { PANEL_SURFACE }).fade(ca),
+                10.,
+                (if hot(a, act) {
+                    PANEL_HOVER
+                } else {
+                    PANEL_SURFACE
+                })
+                .fade(ca),
             );
             a.gfx.icon(
                 d.glyph,
                 Rect::new(r.x + 5., r.y, 25., r.h),
                 &a.gfx.fonts.icon14,
-                T2.fade(ca),
+                a.theme_color().fade(ca),
             );
             a.gfx.text(
                 d.title,
                 Rect::new(r.x + 33., r.y, r.w - 58., r.h),
-                &a.gfx.fonts.small,
+                &a.gfx.fonts.tab,
                 T1.fade(ca),
                 Align::Left,
             );
@@ -400,7 +436,7 @@ fn links(a: &App, ca: f32, hits: &mut Vec<Hit>, y: f32, cards: &[ControlCard]) {
                 '\u{E8A7}',
                 Rect::new(r.x + r.w - 21., r.y, 15., r.h),
                 &a.gfx.fonts.icon14,
-                T3.fade(ca),
+                MUTED.fade(ca),
             );
         }
     }
@@ -446,7 +482,7 @@ pub(super) fn draw(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         a,
         ca,
         hits,
-        Rect::new(487., 0., 93., 22.),
+        Rect::new(487., 3., 93., 24.),
         Act::ControlSettings,
         if a.control_options {
             "完成"
@@ -460,13 +496,13 @@ pub(super) fn draw(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             a,
             ca,
             hits,
-            Rect::new(378., 0., 99., 22.),
+            Rect::new(378., 3., 99., 24.),
             Act::ControlReset,
             "恢复默认",
             true,
         );
     }
-    let mut y = 0.;
+    let mut y = 4.;
     if !audio.is_empty() {
         title(a, ca, y, "声音设备");
         row(a, ca, hits, y + 26., Group::Audio, &audio);
@@ -487,7 +523,7 @@ pub(super) fn draw(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             "当前没有显示的控制项，请点击自定义",
             Rect::new(20., 50., 560., 200.),
             &a.gfx.fonts.small,
-            T2.fade(ca),
+            SECONDARY.fade(ca),
             Align::Center,
         );
     }
@@ -508,21 +544,20 @@ pub(super) fn draw(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         "点击显示/隐藏，拖动右侧把手在组内排序"
     } else if a.controls.changing() {
         "正在操作，请稍候"
-    } else if !a.controls.feedback.is_empty() {
-        &a.controls.feedback
     } else {
-        "就绪"
+        &a.controls.feedback
     };
     a.gfx.text(
         feedback,
-        Rect::new(20., 303., 560., 17.),
+        Rect::new(20., 305., 560., 17.),
         &a.gfx.fonts.tiny,
-        T2.fade(ca),
+        SECONDARY.fade(ca),
         Align::Left,
     );
 }
 
 fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let accent = a.theme_color();
     let (g, f, state) = (&a.gfx, &a.gfx.fonts, &a.controls);
     let mic = state.kind == DeviceKind::Input;
     button(
@@ -541,7 +576,7 @@ fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             "音频输出"
         },
         Rect::new(94., 0., 240., 26.),
-        &f.body,
+        &f.heading,
         T1.fade(ca),
         Align::Left,
     );
@@ -585,9 +620,9 @@ fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             r,
             10.,
             (if device.selected {
-                a.accent.fade(0.18)
+                selection(accent)
             } else if hot(a, act) {
-                HOVER
+                PANEL_HOVER
             } else {
                 PANEL_SURFACE
             })
@@ -597,7 +632,7 @@ fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             if mic { '\u{E720}' } else { '\u{E767}' },
             Rect::new(28., r.y, 28., r.h),
             &f.icon14,
-            a.accent.fade(ca),
+            accent.fade(ca),
         );
         g.text(
             &device.name,
@@ -615,11 +650,11 @@ fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             Rect::new(491., r.y, 77., r.h),
             &f.small,
             (if device.selected {
-                a.accent
+                accent
             } else if state.changing() {
-                T3
+                MUTED
             } else {
-                T2
+                SECONDARY
             })
             .fade(ca),
             Align::Right,
@@ -634,7 +669,7 @@ fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             },
             Rect::new(20., 36., 560., count as f32 * 46.),
             &f.small,
-            T2.fade(ca),
+            SECONDARY.fade(ca),
             Align::Center,
         );
     }
@@ -652,7 +687,7 @@ fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             state.mic.label(),
             Rect::new(310., r.y, 150., r.h),
             &f.small,
-            T2.fade(ca),
+            SECONDARY.fade(ca),
             Align::Right,
         );
         button(
@@ -682,7 +717,7 @@ fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         label,
         Rect::new(20., 297., 435., 22.),
         &f.tiny,
-        T2.fade(ca),
+        SECONDARY.fade(ca),
         Align::Left,
     );
     if all.len() > count {
@@ -708,7 +743,7 @@ fn devices(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             &format!("{}/{}", state.output_scroll + 1, all.len()),
             Rect::new(496., 297., 54., 22.),
             &f.tiny,
-            T2.fade(ca),
+            SECONDARY.fade(ca),
             Align::Center,
         );
     }

@@ -96,6 +96,17 @@ impl Bar {
 }
 
 impl App {
+    pub(crate) fn bar_accent(&self) -> Color {
+        let color = self.theme_color();
+        if color == DEFAULT_ACCENT || !self.bar.as_ref().is_some_and(|bar| bar.light) {
+            return color;
+        }
+        // Keep pale artwork visible on the light Windows top bar and its popups.
+        let Color(r, g, b, alpha) = color;
+        let scale = 0.46 / (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.46);
+        Color(r * scale, g * scale, b * scale, alpha)
+    }
+
     pub fn is_bar(&self, h: HWND) -> bool {
         self.bar.as_ref().map(|b| b.hwnd == h).unwrap_or(false)
     }
@@ -234,7 +245,7 @@ impl App {
         let clock24 = self.cfg.clock_24h;
         let clock_style = self.cfg.clock_style;
         let stats = self.stats;
-        let accent = self.accent;
+        let accent = self.bar_accent();
         let active = self.pop_kind();
         // connecting: the icon breathes while a Wi-Fi / Bluetooth attempt is running
         let wifi_busy = sys::WIFI.lock().map(|w| w.busy.is_some()).unwrap_or(false);

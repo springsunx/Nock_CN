@@ -27,6 +27,8 @@ use crate::sys;
 use crate::text_input;
 mod panels;
 mod todo_drag;
+#[cfg(test)]
+pub(crate) mod panel_layout_tests;
 mod actions;
 mod lyrics_ui;
 mod notices;
@@ -68,6 +70,8 @@ pub const EXP_H: f32 = 250.0;
 pub const TALL_EXP_H: f32 = 366.0;
 pub const COL_H: f32 = 34.0;
 pub const AUTO_HIDE_SPACE: f32 = 34.0;
+pub(crate) const TALL_NOTICE_H: f32 = 64.0;
+const NOTICE_MAX_CONTENT_W: f32 = 380.0;
 pub const COL_DATE_W: f32 = 104.0;
 pub const COL_IDLE_W: f32 = COL_DATE_W + 122.0 + AUTO_HIDE_SPACE;
 pub const COL_MEDIA_W: f32 = 296.0 + AUTO_HIDE_SPACE;
@@ -582,14 +586,14 @@ pub struct App {
     // media
     pub media: media::Handle,
     pub mstate: MediaState,
-    media_caption: std::cell::OnceCell<(String, f32)>,
+    media_caption: std::cell::OnceCell<(String, f32, f32)>,
     media_time_measure: std::cell::Cell<(&'static str, f32)>,
     pub(crate) lyrics: crate::lyrics::Lyrics,
     media_paused_at: Option<Instant>,
     pub art: Option<ID2D1Bitmap>,
     art_bytes: Option<Arc<Vec<u8>>>,
     art_gen: u64,
-    pub accent: Color,
+    cover_accent: Color,
 
     // controls
     pub volume: f32,
@@ -794,7 +798,7 @@ pub struct App {
 
 type AlertAct = crate::notice::Action;
 
-pub const DEFAULT_ACCENT: Color = Color(0.40, 0.62, 1.0, 1.0);
+pub const DEFAULT_ACCENT: Color = Color::rgb(105, 163, 255);
 
 impl App {
     pub fn new(hwnd: HWND, scale: f32) -> Result<App> {
@@ -866,7 +870,7 @@ impl App {
             art: None,
             art_bytes: None,
             art_gen: 0,
-            accent: DEFAULT_ACCENT,
+            cover_accent: DEFAULT_ACCENT,
             volume: 0.0,
             muted: false,
             has_volume: false,
@@ -1082,16 +1086,19 @@ impl App {
         self.mstate.has_track() && self.pause_remaining_ms() != Some(0)
     }
 
-    pub(crate) fn media_caption(&self) -> (&str, f32) {
-        let (label, width) = self.media_caption.get_or_init(|| {
+    pub(crate) fn media_caption(&self) -> (&str, f32, f32) {
+        let (label, width, title_width) = self.media_caption.get_or_init(|| {
             let title = self.mstate.title.trim();
             let artist = self.mstate.artist.trim();
             let title = if title.is_empty() { "未知曲目" } else { title };
             let label = if artist.is_empty() { title.to_owned() } else { format!("{title}  ·  {artist}") };
             let width = self.gfx.text_width(&label, &self.gfx.fonts.small).ceil() + 1.;
-            (label, width)
+            let title_width = if artist.is_empty() { width } else {
+                self.gfx.text_width(title, &self.gfx.fonts.small).ceil()
+            };
+            (label, width, title_width)
         });
-        (label, *width)
+        (label, *width, *title_width)
     }
 
     /// Measure one tabular-digit sample per format, never per animation frame.
@@ -1228,9 +1235,9 @@ impl App {
             let width=if n.level.is_some(){230.0}else{
                 let title=self.gfx.text_width(&n.title,&self.gfx.fonts.body);
                 let detail=self.gfx.text_width(&n.detail,&self.gfx.fonts.small);
-                (title.max(detail)+64.0).clamp(220.0,380.0)
+                (title.max(detail)+64.0).clamp(220.0,NOTICE_MAX_CONTENT_W)
             };
-            (width+AUTO_HIDE_SPACE,if n.tall(){64.0}else{self.col_h()})
+            (width+AUTO_HIDE_SPACE,if n.tall(){TALL_NOTICE_H}else{self.col_h()})
         } else if self.call_since.is_some() && !self.timer_running() && !self.clock.active() {
             (COL_TIMER_W + 20.0, self.col_h())
         } else if self.has_media() {
@@ -3084,7 +3091,7 @@ impl App {
             Act::TodoEdit(i) => self.edit_task(Some(i)),
             Act::TodoSchedule => self.edit_task(None),
             Act::TodoExpand => {
-                self.show_done=!self.show_done;
+                self.show_done = !self.show_done;
                 self.todo_row=if self.show_done {self.todos.iter().filter(|t|!t.done).count().min(self.todo_max())}else{0};
             }
             Act::TodoUndo => self.undo_task(),
@@ -3824,6 +3831,7 @@ impl App {
     }
 
     fn apply_media_state(&mut self, st: MediaState) {
+        let previous_accent = self.theme_color();
         let player_changed = self.mstate.source_app_id != st.source_app_id;
         let source_changed = self.mstate.source_gen != st.source_gen || player_changed;
         if source_changed {
@@ -3853,6 +3861,9 @@ impl App {
         }
         self.mstate = st;
         self.sync_lyrics();
+        if previous_accent != self.theme_color() {
+            self.refresh_theme_windows();
+        }
         if previous_pause != self.media_paused_at {
             self.arm_pause_timer();
         }
@@ -3879,13 +3890,32 @@ impl App {
         }
     }
 
+    /// Keep the sampled colour across pauses, but only use it during playback.
+    pub(crate) fn theme_color(&self) -> Color {
+        if self.mstate.playing && self.art.is_some() { self.cover_accent } else { DEFAULT_ACCENT }
+    }
+
+    // The main panel already redraws after a media event. Independent windows
+    // only need another frame when their accent actually changes.
+    fn refresh_theme_windows(&mut self) {
+        if crate::options::visible_window(self).is_some() {
+            crate::options::redraw(self);
+        }
+        if self.launcher_open() {
+            self.render_launcher();
+        }
+        self.render_bar();
+        self.render_pop();
+    }
+
     fn load_art(&mut self) {
         self.art = None;
-        self.accent = DEFAULT_ACCENT;
+        self.cover_accent = DEFAULT_ACCENT;
         if let Some(bytes) = self.art_bytes.clone() {
-            if let Ok((bmp, col)) = self.gfx.decode_image(&bytes) {
+            let edge = (crate::ui::COVER_SIZE * self.scale).round() as u32;
+            if let Ok((bmp, col)) = self.gfx.decode_cover(&bytes, edge) {
                 self.art = Some(bmp);
-                self.accent = boost(col);
+                self.cover_accent = boost(col);
             }
         }
     }
@@ -5121,8 +5151,10 @@ fn boost(c: Color) -> Color {
     }
     let k = 0.92 / m;
     let (r, g, b) = (c.0 * k, c.1 * k, c.2 * k);
-    // pull slightly towards white so very muddy colours still read
-    let lift = 0.12;
+    // Saturated blues and reds can have a bright peak but still disappear
+    // as small labels on charcoal. Lift only as much as the tint needs.
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let lift = ((0.58 - luma) / (1.0 - luma)).max(0.12);
     Color(
         r + (1.0 - r) * lift,
         g + (1.0 - g) * lift,
@@ -5166,6 +5198,16 @@ fn alarm_sound() {
 #[cfg(test)]
 mod smart_tests {
     use super::*;
+
+    #[test]
+    fn cover_accent_is_legible_on_dark_panels() {
+        assert_eq!(boost(Color::rgb(0, 0, 0)), DEFAULT_ACCENT);
+        for sample in [Color::rgb(0, 0, 255), Color::rgb(125, 0, 0), Color::rgb(12, 100, 35)] {
+            let Color(r, g, b, _) = boost(sample);
+            assert!(0.2126 * r + 0.7152 * g + 0.0722 * b >= 0.579);
+            assert!((0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b));
+        }
+    }
 
     #[test]
     fn panel_tips_follow_their_controls_at_both_heights() {
@@ -5291,6 +5333,17 @@ mod preview {
         assert!(!store::load_config().app_small_icons);
         assert!(a.rect_of(Act::Launch(17)).is_some_and(|tile| tile.y + tile.h < add.y));
         assert!(a.rect_of(Act::Launch(18)).is_none());
+
+        let slots = (0..4).map(|i| a.rect_of(Act::Launch(i)).unwrap()).collect::<Vec<_>>();
+        a.on_lbutton_down(slots[0].cx() as i32, slots[0].cy() as i32);
+        for to in [3, 1, 2] {
+            a.on_mouse_move(slots[to].cx() as i32, slots[to].cy() as i32);
+            a.render();
+            for (i, &rect) in slots.iter().enumerate() {
+                assert_eq!(a.rect_of(Act::Launch(i)), Some(rect));
+            }
+        }
+        a.cancel_pointer_drag();
 
         a.picking = true;
         a.app_list = Some((0..21).map(|i| (format!("示例应用 {i}"), format!("sample.{i}"))).collect());

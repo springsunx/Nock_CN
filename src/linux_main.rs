@@ -821,7 +821,7 @@ impl Panel {
             g.text("\u{2039} Games", r, &f.tiny, T1, Align::Center);
         } else {
             let hot_tile = (0..4).find(|i| self.hot(Act::GamePick(*i)));
-            self.hub.draw_hub(g, ox, oy, 1.0, hot_tile);
+            self.hub.draw_hub(g, ox, oy, 1.0, hot_tile, Color(0.55, 0.75, 1.0, 0.8));
             for (i, r) in Hub::tiles(ox, oy).iter().enumerate() {
                 hits.push(Hit { r: *r, act: Act::GamePick(i) });
             }

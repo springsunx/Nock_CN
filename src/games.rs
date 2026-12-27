@@ -1175,15 +1175,20 @@ impl Hub {
         [0, 1, 2, 3].map(|i| Rect::new(x0 + i as f32 * (tw + gap), oy + 22.0, tw, 134.0))
     }
 
-    pub fn draw_hub(&self, g: &Gfx, ox: f32, oy: f32, ca: f32, hot: Option<usize>) {
+    pub fn draw_hub(&self, g: &Gfx, ox: f32, oy: f32, ca: f32, hot: Option<usize>, outline: Color) {
         let f = &g.fonts;
         let hub_t = 0.35; // the hub is still, so the heroes are frozen mid-stride
+        #[cfg(not(windows))]
         g.fill_rrect(Rect::new(ox, oy, W, H), 14.0, Color(0.05, 0.06, 0.11, 0.95 * ca));
         for (i, r) in Self::tiles(ox, oy).iter().enumerate() {
             let on = hot == Some(i);
-            g.fill_rrect(*r, 18.0, Color(0.12, 0.14, 0.24, ca).fade(if on { 1.0 } else { 0.85 }));
+            #[cfg(windows)]
+            let (bg, radius) = (crate::ui::PANEL_SURFACE.fade(ca), 16.);
+            #[cfg(not(windows))]
+            let (bg, radius) = (Color(0.12, 0.14, 0.24, ca).fade(if on { 1.0 } else { 0.85 }), 18.);
+            g.fill_rrect(*r, radius, bg);
             if on {
-                g.stroke_rrect(*r, 18.0, Color(0.55, 0.75, 1.0, 0.8 * ca), 1.5);
+                g.stroke_rrect(*r, radius, outline.fade(ca), 1.5);
             }
             let (cx, cy) = (r.x + r.w / 2.0, r.y + 46.0);
             match i {
@@ -1230,8 +1235,8 @@ impl Hub {
             g.text(
                 &if b > 0 { format!(game_text!("最高纪录 {}", "best {}"), b) } else { game_text!("暂无纪录", "not played").to_string() },
                 Rect::new(r.x, r.y + 106.0, r.w, 20.0),
-                &f.tiny,
-                Color::white(0.5 * ca),
+                if cfg!(windows) { &f.small } else { &f.tiny },
+                Color::white(if cfg!(windows) { 0.70 * ca } else { 0.5 * ca }),
                 Align::Center,
             );
         }
@@ -1331,7 +1336,7 @@ mod tests {
         let frame = |hub: &Hub, name: &str, hubscreen: bool| {
             g.begin((lw * scale) as i32, (lh * scale) as i32).unwrap();
             if hubscreen {
-                hub.draw_hub(&g, 10.0, 10.0, 1.0, Some(1));
+                hub.draw_hub(&g, 10.0, 10.0, 1.0, Some(1), Color::rgb(105, 163, 255));
             } else {
                 hub.draw(&g, 10.0, 10.0, 1.0);
             }

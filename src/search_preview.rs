@@ -35,10 +35,7 @@ const SCROLLBAR_W: f32 = 4.0;
 const SCROLLBAR_HIT: f32 = 5.0;
 
 const BORDER: Color = Color::white(0.12);
-const T1: Color = Color::white(0.96);
-const T2: Color = Color::white(0.62);
-const T3: Color = Color::white(0.38);
-const CANVAS: Color = Color::rgb(13, 13, 13);
+use crate::ui::{MUTED as T3, PANEL_ROW as CANVAS, SECONDARY as T2, T1};
 
 fn fit_rect(area: Rect, iw: f32, ih: f32) -> Rect {
     if iw <= 0.0 || ih <= 0.0 {
@@ -494,7 +491,7 @@ impl Preview {
                 g.text(
                     &self.data.title,
                     Rect::new(cap.x, cap.y, (cap.w - right_w - 8.0).max(10.0), cap.h),
-                    &f.small,
+                    &f.tab,
                     T1,
                     Align::Left,
                 );

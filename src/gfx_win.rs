@@ -38,6 +38,12 @@ pub type Font = IDWriteTextFormat;
 pub type Bitmap = ID2D1Bitmap;
 
 pub struct Fonts {
+    pub tab: IDWriteTextFormat,
+    pub panel_title: IDWriteTextFormat,
+    pub heading: IDWriteTextFormat,
+    pub timer_face: IDWriteTextFormat,
+    pub media_meta: IDWriteTextFormat,
+    pub icon16: IDWriteTextFormat,
     pub title: IDWriteTextFormat,
     pub body: IDWriteTextFormat,
     pub input: IDWriteTextFormat,
@@ -771,8 +777,9 @@ impl Gfx {
         }
     }
 
-    /// Decode artwork and return the average colour for accent tinting.
-    pub fn decode_image(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap, Color)> {
+    /// Filter artwork once at the panel's physical size. Shrinking a full
+    /// resolution cover with the bitmap brush alone aliases fine details.
+    pub fn decode_cover(&self, bytes: &[u8], edge: u32) -> Result<(ID2D1Bitmap, Color)> {
         unsafe {
             let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_FAIL))?;
             let dec = self.wic.CreateDecoderFromStream(
@@ -790,10 +797,18 @@ impl Gfx {
                 0.0,
                 WICBitmapPaletteTypeCustom,
             )?;
-            let bmp = self.rt.CreateBitmapFromWicBitmap(&conv, None)?;
+            let (mut w, mut h) = (0, 0);
+            conv.GetSize(&mut w, &mut h)?;
+            let source: IWICBitmapSource = conv.cast()?;
+            let filtered = if w.max(h) > edge {
+                self.scaler(&source, edge, edge).and_then(|sc| sc.cast()).unwrap_or(source)
+            } else {
+                source
+            };
+            let bmp = self.rt.CreateBitmapFromWicBitmap(&filtered, Some(&preview_bitmap_props()))?;
 
             let sc = self.wic.CreateBitmapScaler()?;
-            sc.Initialize(&conv, 8, 8, WICBitmapInterpolationModeFant)?;
+            sc.Initialize(&filtered, 8, 8, WICBitmapInterpolationModeFant)?;
             let mut px = [0u8; 8 * 8 * 4];
             sc.CopyPixels(std::ptr::null(), 8 * 4, &mut px)?;
             let (mut r, mut g, mut b, mut n) = (0f32, 0f32, 0f32, 0f32);
@@ -810,7 +825,7 @@ impl Gfx {
             let col = if n > 0.0 {
                 Color(r / n, g / n, b / n, 1.0)
             } else {
-                Color(0.4, 0.6, 1.0, 1.0)
+                Color::rgb(0, 0, 0) // fully transparent: boost() falls back to the default accent
             };
             Ok((bmp, col))
         }
@@ -882,6 +897,12 @@ fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
             w!("Segoe UI")
         };
         Ok(Fonts {
+            tab: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?,
+            panel_title: text(ui, DWRITE_FONT_WEIGHT_BOLD, 18.0)?,
+            heading: text(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?,
+            timer_face: text(w!("Segoe UI"), DWRITE_FONT_WEIGHT_SEMI_BOLD, 34.0)?,
+            media_meta: text(w!("Segoe UI"), DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
+            icon16: text(icon_family, DWRITE_FONT_WEIGHT_NORMAL, 16.0)?,
             title: text(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0)?,
             body: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
             input: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 20.0)?,

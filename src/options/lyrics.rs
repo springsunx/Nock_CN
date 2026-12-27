@@ -53,13 +53,13 @@ impl Options {
         g.text(
             "顶部栏歌词",
             Rect::new(view.x, y, view.w, 22.),
-            &f.small,
+            &f.tab,
             MUTED,
             Align::Left,
         );
         let toggle = Rect::new(view.x, y + 24., view.w, 46.);
-        let language = Rect::new(view.x + view.w - 108., y - 3., 108., 25.);
-        g.fill_rrect(language, 6., HOVER);
+        let language = Rect::new(view.x + view.w - 108., y, 108., 22.);
+        g.fill_rrect(language, 9., PANEL_FIELD);
         self.draw_hit(
             Action::Pick(Choice::LyricsScript),
             language,
@@ -81,7 +81,7 @@ impl Options {
             &f.icon14,
             MUTED,
         );
-        g.fill_rrect(toggle, 11., GROUP);
+        g.fill_rrect(toggle, 14., GROUP);
         if cfg.top_bar {
             self.draw_hit(
                 Action::Toggle(Switch::Lyrics),
@@ -96,7 +96,7 @@ impl Options {
         g.text(
             "显示歌词",
             Rect::new(toggle.x + 12., toggle.y + 3., toggle.w - 65., 23.),
-            &f.small,
+            &f.tab,
             ink,
             Align::Left,
         );
@@ -132,7 +132,7 @@ impl Options {
         g.text(
             "歌词来源",
             Rect::new(header.x, header.y, header.w - 118., header.h),
-            &f.small,
+            &f.menu,
             TEXT,
             Align::Left,
         );
@@ -147,14 +147,14 @@ impl Options {
         );
         g.icon('\u{E72C}', reload, &f.icon14, MUTED);
         let add = Rect::new(header.x + header.w - 75., header.y, 75., 25.);
-        g.fill_rrect(add, 6., HOVER);
+        g.fill_rrect(add, 9., PANEL_FIELD);
         if cfg.lyrics_sources.len() < MAX_SOURCES {
             self.draw_hit(Action::SourceAdd, add, hits, true, accent, false);
         }
         g.text(
             "＋ 添加",
             add,
-            &f.small,
+            &f.tab,
             if cfg.lyrics_sources.len() < MAX_SOURCES {
                 TEXT
             } else {
@@ -169,9 +169,9 @@ impl Options {
             view.w,
             cfg.lyrics_sources.len().max(1) as f32 * ROW,
         );
-        g.fill_rrect(card, 11., GROUP);
+        g.fill_rrect(card, 14., GROUP);
         if cfg.lyrics_sources.is_empty() {
-            g.text("暂无来源，点击添加", card, &f.small, MUTED, Align::Center);
+            g.text("暂无来源，点击添加", card, &f.tab, MUTED, Align::Center);
         }
         let order = self
             .source_drag
@@ -622,7 +622,7 @@ mod tests {
         }
         let deferred = std::cell::Cell::new(0usize);
         options.category = Category::Media;
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         let click = |options: &Options, action| {
             let r = options
                 .hits
@@ -803,7 +803,7 @@ mod tests {
         app.options = Some(Options::new(sys::pick_monitor(0)).unwrap());
         let options = app.options.as_mut().unwrap();
         options.category = Category::Media;
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         assert!(options
             .hits
             .iter()
@@ -867,7 +867,7 @@ mod tests {
         app.options = Some(Options::new(sys::pick_monitor(0)).unwrap());
         let options = app.options.as_mut().unwrap();
         options.category = Category::Media;
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         let hit = options
             .hits
             .iter()
@@ -948,7 +948,7 @@ mod tests {
             .unwrap()
             .message
             .contains("1 条"));
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         if let Some(path) = std::env::var_os("NOCK_LYRICS_SHOTS") {
             let root = std::path::PathBuf::from(path);
             std::fs::create_dir_all(&root).unwrap();
@@ -1019,7 +1019,7 @@ mod tests {
             0,
             Rect::new(0., 0., 260., 52.),
             &mut hits,
-            app.accent,
+            crate::app::DEFAULT_ACCENT,
             false,
         );
         let button = hits
@@ -1053,7 +1053,7 @@ mod tests {
         app.options = Some(Options::new(sys::pick_monitor(0)).unwrap());
         let options = app.options.as_mut().unwrap();
         options.category = Category::Media;
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         assert!(options.hits.iter().any(|h| h.action == Action::SourceAdd));
         assert!(options
             .hits
@@ -1076,7 +1076,7 @@ mod tests {
         let proxy = Source::new(Kind::Online, "代理", "http://127.0.0.1:1/proxy").unwrap();
         assert!(upsert(&mut app, None, proxy));
         let options = app.options.as_mut().unwrap();
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         let hit = options
             .hits
             .iter()
@@ -1087,7 +1087,7 @@ mod tests {
         options.move_source_drag(hit.rect.cy() + ROW * 2.);
         assert_eq!(options.source_drag.unwrap().order(), [1, 2, 0]);
         assert_eq!(app.cfg.lyrics_sources[0], Source::lrclib());
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         assert!(!options
             .hits
             .iter()
@@ -1097,7 +1097,7 @@ mod tests {
         assert_eq!(app.cfg.lyrics_sources[0], local);
         assert_eq!(store::load_config().lyrics_sources, app.cfg.lyrics_sources);
         let options = app.options.as_mut().unwrap();
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         let edit = options
             .hits
             .iter()
@@ -1179,7 +1179,7 @@ mod tests {
             .iter()
             .any(|h| h.act == crate::app::Act::LyricsToggle));
         let options = app.options.as_mut().unwrap();
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         assert!(!options
             .hits
             .iter()
@@ -1195,7 +1195,7 @@ mod tests {
         ));
         assert_eq!(store::load_config().lyrics_sources[0].name, "改名目录");
         let options = app.options.as_mut().unwrap();
-        options.paint(&app.cfg, app.accent).unwrap();
+        options.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
         if let Some(path) = std::env::var_os("NOCK_LYRICS_SHOTS") {
             let root = std::path::PathBuf::from(path);
             std::fs::create_dir_all(&root).unwrap();

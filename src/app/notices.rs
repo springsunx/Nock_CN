@@ -69,7 +69,7 @@ impl App {
         }
         if !self.expanded {
             let height = if self.alarm.started.is_some() || self.notice().is_some_and(|s| s.notice.tall()) {
-                64.0
+                TALL_NOTICE_H
             } else {
                 self.col_h()
             };

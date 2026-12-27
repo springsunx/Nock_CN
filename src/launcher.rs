@@ -47,7 +47,7 @@ const ROW_H: f32 = 52.0;
 const PAD: f32 = 8.0;
 const FOOT_H: f32 = 34.0;
 const MAX_ROWS: usize = 7;
-const RADIUS: f32 = 14.0;
+const RADIUS: f32 = 20.0;
 const HISTORY_ROW_H: f32 = 28.0;
 const MAX_H: f32 = INPUT_H + PAD + ROW_H * MAX_ROWS as f32 + FOOT_H;
 const SLIDE: f32 = 16.0;
@@ -60,15 +60,12 @@ const T_PDF: usize = 5;
 const T_TIP: usize = 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const BG: Color = Color(0.098, 0.094, 0.082, 0.97);
+use crate::ui::{
+    BLACK as BG, MUTED as T3, PANEL_FIELD as BTN, PANEL_HOVER as BTN_HOT,
+    PANEL_ROW, PANEL_SURFACE, SECONDARY as T2, T1,
+};
 const BORDER: Color = Color::white(0.12);
-const T1: Color = Color::white(0.96);
-const T2: Color = Color::white(0.62);
-const T3: Color = Color::white(0.38);
-const SEL: Color = Color::white(0.10);
-const BTN: Color = Color::white(0.08);
-const BTN_HOT: Color = Color::white(0.15);
-const TIP_BG: Color = Color::rgb(45, 43, 37);
+const TIP_BG: Color = BTN_HOT;
 /// Header icon buttons: 32×32 squares, 6px apart, 16px from the card's right edge.
 const HEADER_BTN: f32 = 32.0;
 const HEADER_GAP: f32 = 6.0;
@@ -3396,10 +3393,11 @@ impl App {
         }
     }
 
-    fn render_launcher(&mut self) {
+    pub(crate) fn render_launcher(&mut self) {
         self.ensure_run_suggestions();
         self.ensure_icons();
-        let accent = self.accent;
+        let accent = self.theme_color();
+        let selected = crate::ui::selection(accent);
         let preview_on = self.cfg.search_preview;
         let Some(l) = self.launcher.as_mut() else { return };
         if l.gfx.is_none() {
@@ -3531,8 +3529,10 @@ impl App {
             let preview = l.preview.as_mut();
             g.clipped_rrect(card, radius, || {
                 let mid = INPUT_H / 2.0;
-                let (glyph, gc) = if run { ('\u{E756}', accent) } else { ('\u{E721}', T2) };
-                g.icon(glyph, Rect::new(22.0, mid - 14.0, 30.0, 28.0), &g.fonts.icon18, gc);
+                let field = Rect::new(PAD, PAD, col_w - 2. * PAD, INPUT_H - 2. * PAD);
+                g.fill_rrect(field, 14., PANEL_SURFACE);
+                let glyph = if run { '\u{E756}' } else { '\u{E721}' };
+                g.icon(glyph, Rect::new(22.0, mid - 14.0, 30.0, 28.0), &g.fonts.icon18, accent);
                 let area = input_area(run, col_w);
                 let shown = String::from_utf16_lossy(&input.units);
                 if shown.is_empty() {
@@ -3540,7 +3540,7 @@ impl App {
                     g.text(hint, area, &g.fonts.body, T3, Align::Left);
                 } else if all {
                     let w = g.text_width(&shown, &g.fonts.input).min(area.w);
-                    g.fill_rrect(Rect::new(area.x, mid - 11.0, w, 22.0), 4.0, Color::white(0.16));
+                    g.fill_rrect(Rect::new(area.x, mid - 11.0, w, 22.0), 5.0, accent.fade(0.30));
                 }
                 g.edit_text_at(&shown, "", area, &g.fonts.input, T1, Some(input.cursor.min(input.units.len())));
                 for b in [Button::Clear, Button::History, Button::Preview, Button::Fullscreen] {
@@ -3555,13 +3555,13 @@ impl App {
                         Button::Clear => false,
                     };
                     let bg = if active {
-                        SEL
+                        selected
                     } else if hover_btn == Some(b) {
                         BTN_HOT
                     } else {
                         BTN
                     };
-                    g.fill_rrect(r, 6.0, bg);
+                    g.fill_rrect(r, 9.0, bg);
                     let glyph = match b {
                         Button::Clear => '\u{E711}',
                         Button::History => {
@@ -3581,15 +3581,11 @@ impl App {
                         }
                     };
                     let ink = match b {
-                        Button::Preview if preview_on => accent,
-                        Button::Fullscreen if fullscreen => accent,
+                        _ if active => accent,
                         Button::Clear if shown.is_empty() => T3,
                         _ => T1,
                     };
                     g.icon(glyph, r, &g.fonts.icon18, ink);
-                }
-                if !shown.is_empty() || history_open || results_len > 0 {
-                    g.fill_rrect(Rect::new(PAD + 6.0, INPUT_H - 1.0, col_w - 2.0 * (PAD + 6.0), 1.0), 0.0, BORDER);
                 }
                 let rows_top = INPUT_H + PAD;
                 if let Some((entries, hot)) = &history {
@@ -3599,7 +3595,7 @@ impl App {
                     for (i, entry) in entries.iter().enumerate() {
                         let r = history_row_rect(i, col_w);
                         if i == *hot {
-                            g.fill_rrect(r, 8.0, SEL);
+                            g.fill_rrect(r, 8.0, selected);
                         }
                         let del = history_delete_rect(r);
                         g.fill_rrect(del, 6.0, if i == *hot { BTN_HOT } else { BTN });
@@ -3609,14 +3605,19 @@ impl App {
                             &g.fonts.icon14,
                             if i == *hot { T1 } else { T3 },
                         );
-                        let label = Rect::new(r.x + 12.0, r.y, r.w - 12.0 - 40.0, r.h);
-                        g.text(entry, label, &g.fonts.small, T1, Align::Left);
+                        g.icon('\u{E81C}', Rect::new(r.x + 9., r.y, 18., r.h), &g.fonts.icon14, if i == *hot { accent } else { T3 });
+                        let label = Rect::new(r.x + 35., r.y, r.w - 75., r.h);
+                        g.text(entry, label, &g.fonts.tab, T1, Align::Left);
                     }
                 } else {
                     let nrows = results_len.min(rows_visible);
-                    if nrows > 0 && !history_open && selected_visible {
+                    for i in 0..nrows {
+                        let row_y = rows_top + i as f32 * ROW_H;
+                        g.fill_rrect(Rect::new(PAD, row_y + 2., col_w - 2. * PAD, ROW_H - 4.), 10., PANEL_ROW);
+                    }
+                    if nrows > 0 && selected_visible {
                         let sel_y = rows_top + sel_f * ROW_H;
-                        g.fill_rrect(Rect::new(PAD, sel_y + 2.0, col_w - 2.0 * PAD, ROW_H - 4.0), 10.0, SEL);
+                        g.fill_rrect(Rect::new(PAD, sel_y + 2.0, col_w - 2.0 * PAD, ROW_H - 4.0), 10.0, selected);
                         g.fill_rrect(Rect::new(PAD + 4.0, sel_y + ROW_H / 2.0 - 10.0, 3.0, 20.0), 1.5, accent);
                     }
                     if nrows == 0 {
@@ -3651,10 +3652,10 @@ impl App {
                             let name_w = if row.details.is_some() { (width - 198.).max(1.) } else { width };
                             g.text(&row.name, Rect::new(left, y0 + 7.0, name_w, 22.0), &g.fonts.body, T1, Align::Left);
                             if let Some(details) = &row.details {
-                                g.text(&details.modified, Rect::new(left + name_w + 10., y0 + 7., 112., 22.), &g.fonts.tiny, T2, Align::Right);
-                                g.text(&details.size, Rect::new(left + width - 66., y0 + 7., 66., 22.), &g.fonts.tiny, T2, Align::Right);
+                                g.text(&details.modified, Rect::new(left + name_w + 10., y0 + 7., 112., 22.), &g.fonts.media_meta, T2, Align::Right);
+                                g.text(&details.size, Rect::new(left + width - 66., y0 + 7., 66., 22.), &g.fonts.media_meta, T2, Align::Right);
                             }
-                            g.text(&row.sub, Rect::new(left, y0 + 29.0, width, 18.0), &g.fonts.tiny, T2, Align::Left);
+                            g.text(&row.sub, Rect::new(left, y0 + 29.0, width, 18.0), &g.fonts.small, T2, Align::Left);
                         }
                         if let Some((track, thumb, _)) = result_scrollbar(
                             col_w,
@@ -3932,6 +3933,85 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Windows drawing surface and isolated NOCK_TEST_APPDATA"]
+    fn launcher_cards_at_each_scale() {
+        use crate::app::panel_layout_tests::{check_pixel, theme_playback};
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA"), Some(profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut app = App::new(HWND::default(), 1.).unwrap();
+        app.cfg.search_preview = false;
+        for scale in [1., 1.25, 1.5, 2.] {
+            for run in [false, true] {
+                let mut l = Launcher::new(HWND::default());
+                l.scale = scale;
+                l.run = run;
+                l.input = InputText::new(if run { "not" } else { "设计" });
+                l.run_query = Some("not".into());
+                l.results = if run {
+                    l.run_src = vec![run::Src::Typed, run::Src::Program, run::Src::History];
+                    vec!["not".into(), "notepad.exe".into(), "notepad.exe README.txt".into()]
+                } else {
+                    vec![r"D:\设计\项目说明.pdf".into(), r"D:\设计\画册\封面设计.psd".into(),
+                        r"D:\设计\交付\这一行有很长的文件名用于检查截断后仍能完整显示修改时间和文件大小.ai".into()]
+                };
+                for path in &l.results {
+                    l.icons.insert(path.clone(), None);
+                    l.file_details.insert(path.clone(), crate::icon_work::Details {
+                        modified: "2026-12-18 16:08".into(), size: "123.45 MB".into(),
+                    });
+                }
+                l.sel = 1;
+                l.sel_f = 1.;
+                l.width_px = (W * scale).round() as i32;
+                l.height = l.target_height().round();
+                let (w, h) = (l.width_px, l.height as i32);
+                l.gfx = Some(Gfx::new(w, h, scale).unwrap());
+                app.launcher = Some(l);
+                app.render_launcher();
+                app.launcher.as_mut().unwrap().open = true;
+                let cursor = app.launcher.as_ref().unwrap().input.cursor;
+                for (cover, playing) in [(Some([40, 200, 130]), true), (None, false), (Some([225, 135, 80]), true)] {
+                    theme_playback(&mut app, cover, playing);
+                    let l = app.launcher.as_ref().unwrap();
+                    assert_eq!(l.input.cursor, cursor);
+                    assert_eq!(l.sel, 1);
+                    let accent = app.theme_color();
+                    assert_eq!(accent == crate::app::DEFAULT_ACCENT, !playing);
+                    let g = l.gfx.as_ref().unwrap();
+                    let y = INPUT_H + PAD + ROW_H * 1.5;
+                    check_pixel(g, scale, PAD + 5.5, y, accent);
+                    check_pixel(g, scale, PAD + 10., y, crate::ui::selection(accent));
+                }
+                app.launcher.as_mut().unwrap().open = false;
+                let l = app.launcher.as_ref().unwrap();
+                let g = l.gfx.as_ref().unwrap();
+                assert_eq!(l.sel, 1);
+                assert!(g.text_width("2026-12-18 16:08", &g.fonts.media_meta) <= 112.);
+                assert!(g.text_width("123.45 MB", &g.fonts.media_meta) <= 66.);
+                crate::app::panel_layout_tests::snapshot_gfx(g, if run { "run" } else { "search" }, scale, w as u32, h as u32);
+                let l = app.launcher.as_mut().unwrap();
+                l.input = InputText::new(&r"D:\项目文件\设计稿\最终交付\".repeat(8));
+                app.render_launcher();
+                let l = app.launcher.as_mut().unwrap();
+                let caret = l.gfx.as_ref().unwrap().caret_rect().unwrap();
+                let area = input_area(run, W);
+                assert!(caret.x >= area.x && caret.x + caret.w <= area.x + area.w);
+                if !run {
+                    l.history = SearchHistory::from_file(None);
+                    l.history.insert("项目说明");
+                    l.history.insert("封面设计");
+                    l.history_hot = Some(0);
+                    l.height = l.target_height().round();
+                    app.render_launcher();
+                    let l = app.launcher.as_ref().unwrap();
+                    crate::app::panel_layout_tests::snapshot_gfx(l.gfx.as_ref().unwrap(), "history", scale, w as u32, l.height as u32);
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires isolated NOCK_TEST_APPDATA and native drawing; reads temporary file metadata only"]
     fn file_result_details_load_in_background_and_preserve_selection() {
