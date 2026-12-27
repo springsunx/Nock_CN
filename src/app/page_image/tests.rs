@@ -323,7 +323,9 @@ fn scanned_pdf() -> Vec<u8> {
 #[ignore = "Windows PDF/WIC; shared DPI and scanned rotated pages identified by content without clipboard writes"]
 fn pdf_scanned_pages_use_shared_dpi_and_content_detection() {
     let _com = Com::new();
-    let g = crate::gfx::Gfx::new(16, 16, 1.).unwrap();
+    let wic: IWICImagingFactory = unsafe {
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
     for extension in ["pdf", "data"] {
         let file = Fixture::with_extension(extension);
         std::fs::write(&file.0, scanned_pdf()).unwrap();
@@ -338,7 +340,7 @@ fn pdf_scanned_pages_use_shared_dpi_and_content_detection() {
             let target = dimensions(pdf.size, dpi).unwrap();
             let (blocks, size) = copy(
                 &source,
-                &g.wic,
+                &wic,
                 Orientation {
                     turns: 1,
                     mirror: true,
@@ -348,7 +350,7 @@ fn pdf_scanned_pages_use_shared_dpi_and_content_detection() {
             .unwrap();
             assert_eq!(size, (target.1, target.0));
             let png = unsafe { block_bytes(&blocks.0[0]) };
-            let (decoded, pixels, _) = png_pixels(&g.wic, &png);
+            let (decoded, pixels, _) = png_pixels(&wic, &png);
             assert_eq!(decoded, size);
             assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
             assert!(
