@@ -190,11 +190,20 @@ fn draw_collapsed(a: &App, w: f32, ch: f32, ca: f32, hits: &mut Vec<Hit>) {
     let f = &g.fonts;
     let timer = a.timer_running();
     if a.alarm.started.is_some() {
-        let locked=a.alarm.lock_seconds();
-        g.icon(a.alarm.glyph(),Rect::new(15.,6.,25.,47.),&f.icon22,Color(0.35,0.68,1.,ca));
-        g.text(&a.alarm.headline(),Rect::new(49.,5.,w-59.,27.),&f.body,T1.fade(ca),Align::Left);
-        let detail=if locked>0 {format!("{locked} 秒后可停止")}else{"任意操作可停止".into()};
-        g.text(&detail,Rect::new(49.,32.,w-59.,24.),&f.small,T2.fade(ca),Align::Left);
+        let cy = ch * 0.5;
+        let reveal = ((ch - a.col_h()) / (TALL_NOTICE_H - a.col_h())).clamp(0., 1.);
+        let badge = Rect::new(12., cy - 18., 36., 36.);
+        g.fill_circle(badge.cx(), cy, 12. + 6. * reveal, accent.fade(0.16 * ca));
+        g.icon(a.alarm.glyph(), badge, &f.icon22, accent.fade(ca));
+        let text_w = (w - ALARM_TEXT_X - ALARM_TEXT_GAP).max(1.);
+        let title = Rect::new(ALARM_TEXT_X, cy - 12. - 11. * reveal, text_w, 24.);
+        g.text(a.alarm.headline(), title, &f.title, T1.fade(ca), Align::Left);
+        if reveal > 0.5 {
+            let locked = a.alarm.lock_seconds();
+            let detail = if locked > 0 { format!("{locked} 秒后可停止") } else { "任意操作可停止".into() };
+            let row = Rect::new(ALARM_TEXT_X, cy + 2., text_w, 20.);
+            g.text(&detail, row, &f.tab, SECONDARY.fade(ca * (2. * reveal - 1.)), Align::Left);
+        }
         return;
     }
     if let Some(showing)=a.notice() { draw_notice(a,w,ca,showing); return; }
@@ -625,7 +634,7 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     if a.alarm.started.is_some() && a.page!=Page::Todo {
         let y=a.page.expanded_height()-49.;
         g.fill_rrect(Rect::new(18.,y,564.,38.),11.,PANEL_FIELD);
-        g.text(&a.alarm.headline(),Rect::new(31.,y,440.,38.),&f.body,accent,Align::Left);
+        g.text(a.alarm.headline(),Rect::new(31.,y,440.,38.),&f.body,accent,Align::Left);
         let locked=a.alarm.lock_seconds();
         let label=if locked>0 {format!("{locked} 秒")}else{"停止".into()};
         g.text(&label,Rect::new(490.,y,80.,38.),&f.body,if locked>0 {T3}else{T1},Align::Center);
@@ -2529,7 +2538,7 @@ fn draw_countdown(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         accent.fade(ca),
     );
     let title = if a.alarm.started.is_some() {
-        if a.alarm.todo_text().is_some() { "待办到期" } else { "时间到" }
+        if a.alarm.is_todo() { "待办到期" } else { "时间到" }
     } else if c.editing.is_some() {
         "自定义"
     } else if c.active() && c.since.is_none() {

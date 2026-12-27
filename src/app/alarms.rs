@@ -99,6 +99,8 @@ impl Queue {
 pub struct Alarm {
     pub started: Option<Instant>,
     current: Option<Event>,
+    // The active batch is immutable. Only a new event or display scale needs a layout.
+    todo_label: Option<(String, f32)>,
     pending: Queue,
     pub(super) dismiss_click: Option<Instant>,
     pub(super) registered: bool,
@@ -109,6 +111,36 @@ pub struct Alarm {
     visual_started: Option<Instant>,
 }
 impl Alarm {
+    fn set_current(&mut self, event: Option<Event>, gfx: &Gfx) {
+        self.current = event;
+        self.measure_todo(gfx);
+    }
+
+    pub(super) fn measure_todo(&mut self, gfx: &Gfx) {
+        self.todo_label = match &self.current {
+            Some(Event::Todos(items)) if !items.is_empty() => {
+                let title = if items.len() > 1 {
+                    format!("{} 项待办到期 · {}", items.len(), items[0].title)
+                } else {
+                    format!("待办到期 · {}", items[0].title)
+                };
+                let width = gfx.text_width(&title, &gfx.fonts.title).ceil() + 1.;
+                Some((title, width))
+            }
+            _ => None,
+        };
+    }
+
+    pub(super) fn notch_width(&self) -> f32 {
+        // Reserve enough room for both countdown labels even for a one-letter task.
+        let title_w = self.todo_label.as_ref().map_or(0., |(_, width)| *width);
+        (ALARM_TEXT_X + title_w + ALARM_TEXT_GAP).clamp(166., NOTICE_MAX_CONTENT_W) + AUTO_HIDE_SPACE
+    }
+
+    pub fn is_todo(&self) -> bool {
+        matches!(self.current, Some(Event::Todos(_)))
+    }
+
     pub fn min_seconds(&self) -> u64 {
         store::countdown_hold_secs(self.hold_secs).into()
     }
@@ -136,17 +168,11 @@ impl Alarm {
             _ => None,
         }
     }
-    pub fn headline(&self) -> String {
-        match &self.current {
-            Some(Event::Todos(items)) if items.len() > 1 => {
-                format!("{} 项待办到期 · {}", items.len(), items[0].title)
-            }
-            Some(Event::Todos(items)) => format!("待办到期 · {}", items[0].title),
-            _ => "计时器结束".into(),
-        }
+    pub fn headline(&self) -> &str {
+        self.todo_label.as_ref().map_or("计时器结束", |(title, _)| title.as_str())
     }
     pub fn glyph(&self) -> char {
-        if matches!(self.current, Some(Event::Todos(_))) {
+        if self.is_todo() {
             '\u{E73A}'
         } else {
             '\u{E916}'
@@ -200,7 +226,7 @@ impl App {
             self.alarm.visuals = Some(crate::alarm_visual::Visuals::new());
             self.alarm.visual_started = Some(Instant::now());
         }
-        self.alarm.current = Some(event);
+        self.alarm.set_current(Some(event), &self.gfx);
         // Each queued reminder receives a fresh protected period after setup.
         self.alarm.started = Some(Instant::now());
         self.alarm.started_tick =
@@ -283,7 +309,7 @@ impl App {
     pub(crate) fn clear_alarm_effects(&mut self) {
         // Shutdown discards the queue; never starts a new reminder while exiting.
         self.alarm.started = None;
-        self.alarm.current = None;
+        self.alarm.set_current(None, &self.gfx);
         self.alarm.pending.0.clear();
         self.release_alarm_effects();
     }
@@ -291,7 +317,7 @@ impl App {
         if self.alarm.started.take().is_none() {
             return;
         }
-        self.alarm.current = None;
+        self.alarm.set_current(None, &self.gfx);
         // Consecutive batches keep the edge flow continuous; each gets a fresh
         // cursor recovery timeout and protected period.
         if self.start_next_alarm() {

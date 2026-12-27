@@ -71,6 +71,8 @@ pub const TALL_EXP_H: f32 = 366.0;
 pub const COL_H: f32 = 34.0;
 pub const AUTO_HIDE_SPACE: f32 = 34.0;
 pub(crate) const TALL_NOTICE_H: f32 = 64.0;
+pub(crate) const ALARM_TEXT_X: f32 = 58.0;
+pub(crate) const ALARM_TEXT_GAP: f32 = 8.0;
 const NOTICE_MAX_CONTENT_W: f32 = 380.0;
 pub const COL_DATE_W: f32 = 104.0;
 pub const COL_IDLE_W: f32 = COL_DATE_W + 122.0 + AUTO_HIDE_SPACE;
@@ -1073,6 +1075,7 @@ impl App {
             self.scale = scale;
             self.media_caption.take();
             self.media_time_measure.set(("", 0.));
+            self.alarm.measure_todo(&self.gfx);
             self.load_art();
             self.load_app_icons();
             self.load_shelf_icons();
@@ -1227,7 +1230,7 @@ impl App {
         if self.expanded {
             (EXP_W, self.page.expanded_height())
         } else if self.alarm.started.is_some() {
-            (264.+AUTO_HIDE_SPACE,64.)
+            (self.alarm.notch_width(), TALL_NOTICE_H)
         } else if self.clock.active() && !self.alerting() && !self.has_media() {
             (COL_TIMER_W+18.,self.col_h())
         } else if let Some(showing) = self.notice() {

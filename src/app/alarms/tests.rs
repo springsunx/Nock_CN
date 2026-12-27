@@ -20,6 +20,86 @@ fn task(item: &DueTodo) -> Todo {
 }
 
 #[test]
+#[ignore = "requires isolated NOCK_TEST_APPDATA and Windows drawing surfaces"]
+fn alarm_notch_layout_at_each_scale() {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+    assert_eq!(std::env::var_os("APPDATA"), Some(profile));
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let mut a = App::new(HWND::default(), 1.).unwrap();
+    a.expanded = false;
+    a.cfg.auto_hide = true;
+    a.alarm.hold_secs = 15;
+    for scale in [1., 1.25, 1.5, 2.] {
+        a.rebuild_gfx(scale);
+        for top_bar in [false, true] {
+            a.cfg.top_bar = top_bar;
+            let mut timer_size = None;
+            let mut todo_size = None;
+            let mut narrow_width = 0.;
+            for (name, event, elapsed) in [
+                ("timer-ended", Event::Timer, 0),
+                ("timer-ready", Event::Timer, 16),
+                ("todo-short", Event::Todos(vec![due("开会", 100)]), 0),
+                ("todo-narrow", Event::Todos(vec![due("iiiiiiii", 100)]), 0),
+                ("todo-wide", Event::Todos(vec![due("WWWWWWWW", 100)]), 0),
+                ("todo-ended", Event::Todos(vec![due("确认包装尺寸和印刷要求", 100)]), 0),
+                ("todo-ready", Event::Todos(vec![due("确认包装尺寸和印刷要求", 100)]), 16),
+                ("todo-batch", Event::Todos(vec![due("提交设计稿", 100), due("开会", 101)]), 0),
+                ("todo-long", Event::Todos(vec![due("这是一条很长的待办，用于验证标题超过可用宽度后不会挤压右侧开关", 100)]), 0),
+                ("timer-after-todo", Event::Timer, 0),
+            ] {
+                a.alarm.set_current(Some(event), &a.gfx);
+                a.alarm.started = Some(Instant::now() - Duration::from_secs(elapsed));
+                let (w, h) = a.target_size();
+                a.sw = Spring::new(w);
+                a.sh = Spring::new(h);
+                a.refresh_notices();
+                let (pw, ph) = ((w * scale).round() as i32, (h * scale).round() as i32);
+                a.gfx.begin(pw, ph).unwrap();
+                let mut hits = Vec::new();
+                crate::ui::draw(&a, w, h, &mut hits);
+                a.gfx.end().unwrap();
+                if top_bar {
+                    crate::app::panel_layout_tests::snapshot_gfx(&a.gfx, name, scale, pw as u32, ph as u32);
+                }
+                assert_eq!(a.t_expand(), 0.);
+                let toggle = hits.iter().find(|hit| hit.act == Act::AutoHide).unwrap().r;
+                assert!(toggle.x + toggle.w <= w);
+                assert_eq!(toggle.cy(), h / 2.);
+                let text_w = toggle.x - ALARM_TEXT_X - ALARM_TEXT_GAP;
+                let title_w = a.gfx.text_width(a.alarm.headline(), &a.gfx.fonts.title);
+                assert_eq!(h, 64.);
+                assert!((200.0..=414.0).contains(&w));
+                if !a.alarm.is_todo() {
+                    assert_eq!(a.alarm.headline(), "计时器结束");
+                    assert_eq!(w, 200.);
+                    assert_eq!(*timer_size.get_or_insert((w, h)), (w, h));
+                    assert!(title_w <= text_w);
+                    for label in ["60 秒后可停止", "任意操作可停止"] {
+                        let width = a.gfx.text_width(label, &a.gfx.fonts.tab);
+                        assert!(width <= text_w && text_w - width < 25.);
+                    }
+                } else if name == "todo-long" {
+                    assert_eq!(w, 414.);
+                    assert!(title_w > text_w);
+                } else {
+                    assert!(title_w <= text_w && (w == 200. || text_w - title_w <= 2.));
+                    match name {
+                        "todo-short" => assert!(w < 240.),
+                        "todo-narrow" => narrow_width = w,
+                        "todo-wide" => assert!(w > narrow_width),
+                        "todo-ended" | "todo-ready" => assert_eq!(*todo_size.get_or_insert((w, h)), (w, h)),
+                        "todo-batch" => assert_eq!(a.alarm.headline(), "2 项待办到期 · 提交设计稿"),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn reminders_respect_selected_hold_and_never_replay_early_input() {
     let start = 12_345;
     for hold in [5, 10, 15, 30, 60] {
