@@ -775,6 +775,10 @@ mod tests {
         app.render();
         assert_eq!(app.lyrics.text, "简体第二");
         assert_eq!(app.lyrics.choice_position(), Some((2, 2)));
+        let toggle_rect = |a: &App| a.hits.iter()
+            .find(|h| h.act == crate::app::Act::LyricsToggle).unwrap().r;
+        let initial = toggle_rect(&app);
+        assert_eq!((initial.x, initial.w, initial.h), (32., 60., 30.));
         let next = app
             .hits
             .iter()
@@ -788,7 +792,31 @@ mod tests {
             .unwrap()
             .r;
         assert!(next.x + next.w < prev.x);
-        app.do_act(crate::app::Act::LyricsNext, 0.);
+        app.mstate.audiobook = Some(crate::media::AudiobookControls { previous: true, next: true });
+        app.mstate.can_prev = true;
+        app.mstate.can_next = true;
+        app.hot = Some(crate::app::Act::LyricsNext);
+        for scale in [1.25, 1.5, 2., 1.] {
+            use crate::app::Act;
+            app.rebuild_gfx(scale);
+            app.render();
+            let rect = |act| app.hits.iter().find(|h| h.act == act).unwrap().r;
+            let toggle = rect(Act::LyricsToggle);
+            let choice = rect(Act::LyricsNext);
+            let prev = rect(Act::Prev);
+            assert_eq!(toggle, initial);
+            assert_eq!(choice, next);
+            assert!(toggle.x >= 18. && toggle.x + toggle.w < choice.x);
+            assert!(choice.x + choice.w + 10. <= prev.x);
+            assert!(prev.x + prev.w <= rect(Act::JumpBackward).x);
+            crate::app::panel_layout_tests::snapshot(&app, "lyrics-chapters");
+        }
+        app.mstate.audiobook = None;
+        app.hot = None;
+        app.render();
+        app.on_lbutton_down(next.cx() as i32, next.cy() as i32);
+        app.on_lbutton_up(next.cx() as i32, next.cy() as i32);
+        assert!(app.cfg.lyrics_enabled);
         wait(&mut app);
         assert_eq!(app.lyrics.text, "繁体第一");
         assert_eq!(app.lyrics.choice_position(), Some((1, 2)));
@@ -817,6 +845,7 @@ mod tests {
         wait(&mut app);
         app.render();
         assert_eq!(app.lyrics.text, "单条歌词");
+        assert_eq!(toggle_rect(&app), initial);
         assert_eq!(app.lyrics.choice_position(), None);
         assert!(!app
             .hits
@@ -1140,17 +1169,22 @@ mod tests {
             .find(|h| h.act == crate::app::Act::LyricsToggle)
             .unwrap()
             .r;
-        assert_eq!(toggle.x, 44.);
-        assert_eq!(toggle.w, 104.);
+        assert_eq!((toggle.x, toggle.w, toggle.h), (32., 60., 30.));
         app.mstate.playing = false;
         app.render();
         assert!(app
             .hits
             .iter()
             .any(|h| h.act == crate::app::Act::LyricsToggle));
-        app.do_act(crate::app::Act::LyricsToggle, 0.);
+        let click_toggle = |a: &mut App| {
+            a.on_lbutton_down(toggle.cx() as i32, toggle.cy() as i32);
+            a.on_lbutton_up(toggle.cx() as i32, toggle.cy() as i32);
+        };
+        click_toggle(&mut app);
         assert!(!app.cfg.lyrics_enabled);
-        app.do_act(crate::app::Act::LyricsToggle, 0.);
+        assert!(app.hits.iter().any(|h| h.act == crate::app::Act::LyricsToggle && h.r == toggle));
+        assert!(!app.hits.iter().any(|h| h.act == crate::app::Act::LyricsNext));
+        click_toggle(&mut app);
         assert!(app.cfg.lyrics_enabled);
         app.mstate.title.clear();
         app.sync_lyrics();

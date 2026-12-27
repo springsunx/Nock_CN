@@ -133,7 +133,11 @@ fn cover_color_follows_playback_on_black_notch_and_media_controls() {
                 let top = crate::ui::CONTENT_Y as i32;
                 color_at(100, top + 129); // seek
                 color_at(284, top + 170); // play/pause
-                color_at(118, top + 170);
+                // Sample the tinted capsule outside the text bounds.
+                let tint = [expected.2, expected.1, expected.0]
+                    .map(|v| (v * 0.17 * 255.).round() as u8);
+                assert!(pixel(40, top + 170)[..3].iter().zip(tint)
+                    .all(|(actual, target)| actual.abs_diff(target) <= 1));
                 color_at(460, top + 170); // volume
             } else {
                 let right = (w - AUTO_HIDE_SPACE) as i32;

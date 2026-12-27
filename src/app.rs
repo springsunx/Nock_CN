@@ -2414,6 +2414,8 @@ impl App {
             Some(Act::Capture(true))=>Some("截取鼠标所在屏幕并复制到剪贴板"),
             Some(Act::ClipItem(_)) => Some("单击粘贴 · 按住拖出"),
             Some(Act::ClipLimit) => Some("设置历史上限及退出后是否保留普通记录"),
+            Some(Act::LyricsToggle) if self.cfg.lyrics_enabled => Some("隐藏歌词"),
+            Some(Act::LyricsToggle) => Some("显示歌词"),
             Some(Act::LyricsNext) => Some("下一条匹配歌词"),
             Some(Act::ClipSave(_)) => Some("另存为 PNG 图片"),
             Some(Act::ClipLocate(_)) => Some("在资源管理器中选中第一个文件"),

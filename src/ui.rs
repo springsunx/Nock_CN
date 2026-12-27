@@ -699,23 +699,7 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let prev = Rect::new(cx - outer - 19.0, cy - 19.0, 38.0, 38.0);
     // A paused session may still need the lyrics toggle while its title is missing.
     if a.mstate.has_session && a.players.picker.is_none() {
-        let r=Rect::new(44.,155.,104.,30.);
-        let enabled=a.cfg.top_bar;
-        let on=enabled && a.cfg.lyrics_enabled;
-        if enabled {hits.push(Hit{r,act:Act::LyricsToggle});}
-        g.text("显示歌词",Rect::new(r.x,r.y,58.,r.h),&f.small,
-            (if enabled {T2}else{T3}).fade(ca),Align::Left);
-        let switch=Rect::new(r.x+64.,r.cy()-9.,34.,18.);
-        g.fill_rrect(switch,9.,(if on {accent}else{Color::rgb(77,73,64)}).fade(ca*if enabled{1.}else{0.45}));
-        g.fill_circle(switch.x+if on{25.}else{9.},switch.cy(),5.5,Color::white(ca*if enabled{1.}else{0.35}));
-        if on {
-            if let Some((index,count))=a.lyrics.choice_position() {
-                let next=Rect::new(155.,155.,51.,30.);
-                hits.push(Hit{r:next,act:Act::LyricsNext});
-                if hot(a,Act::LyricsNext){g.fill_rrect(next,8.,HOVER.fade(ca));}
-                g.text(&format!("{index}/{count} ›"),next,&f.tiny,T2.fade(ca),Align::Center);
-            }
-        }
+        draw_media_lyrics(a, cy, accent, ca, hits);
     }
 
     if !a.mstate.show_player() {
@@ -809,6 +793,43 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.fill_circle(play.cx(), play.cy(), 24.0, Color::white(0.16 * ca));
     }
     g.icon(if m.button_playing() { '\u{E769}' } else { '\u{E768}' }, play, &f.icon22, BLACK.fade(ca));
+}
+
+fn draw_media_lyrics(a: &App, cy: f32, accent: Color, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let enabled = a.cfg.top_bar;
+    let on = enabled && a.cfg.lyrics_enabled;
+    let hover = enabled && hot(a, Act::LyricsToggle);
+    // Keep this target fixed even when candidates arrive or chapter controls appear.
+    let toggle = Rect::new(32., cy - 15., 60., 30.);
+    if enabled {
+        hits.push(Hit { r: toggle, act: Act::LyricsToggle });
+    }
+    if on {
+        g.fill_rrect(toggle, 15., accent.fade(ca * if hover { 0.25 } else { 0.17 }));
+    } else if hover {
+        g.fill_rrect(toggle, 15., HOVER.fade(ca));
+    }
+    let text = if on { accent } else if !enabled { T3 } else if hover { T1 } else { MUTED };
+    g.text("歌词", toggle, &g.fonts.tab, text.fade(ca), Align::Center);
+
+    let Some((index, count)) = a.lyrics.choice_position().filter(|_| on) else { return };
+    // Size for the largest index so the arrow stays put when cycling 9 → 10.
+    let label_w = if count < 10 { 28. } else { 42. };
+    let next = Rect::new(toggle.x + toggle.w + 4., toggle.y, label_w + 22., toggle.h);
+    hits.push(Hit { r: next, act: Act::LyricsNext });
+    let color = if hot(a, Act::LyricsNext) {
+        g.fill_rrect(next, 15., HOVER.fade(ca));
+        T1
+    } else {
+        SECONDARY
+    }.fade(ca);
+    let label = Rect::new(next.x + 5., next.y, label_w, next.h);
+    g.text(&format!("{index}/{count}"), label, &g.fonts.media_meta, color, Align::Center);
+    let x = label.x + label.w + 4.;
+    for dy in [-3.5, 3.5] {
+        g.line((x, cy + dy), (x + 3.5, cy), 1.35, color);
+    }
 }
 
 fn draw_media_volume(a: &App, accent: Color, ca: f32, hits: &mut Vec<Hit>) {
