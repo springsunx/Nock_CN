@@ -32,9 +32,23 @@ impl App {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
+    fn player_icon_keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.players.order.iter().copied()
+            .chain(self.players.picker.iter().flat_map(|p| p.visible()))
+            .map(|i| Key::app(&self.apps[i]))
+    }
+    pub(super) fn ensure_player_icons(&mut self) {
+        let missing = self.player_icon_keys().any(|key| !self.app_all_icons.contains_key(&key));
+        if missing {
+            self.submit_app_icons();
+        }
+    }
     pub(super) fn load_app_icons(&mut self) {
         self.app_all_icons.clear();
-        let keys: Vec<_> = if self.app_grouped() {
+        self.submit_app_icons();
+    }
+    fn submit_app_icons(&mut self) {
+        let mut keys: Vec<_> = if self.app_grouped() {
             self.apps.iter().map(Key::app).collect()
         } else {
             let (cols, rows) = self.app_grid_shape();
@@ -44,7 +58,14 @@ impl App {
                 .map(|(_, a)| Key::app(a))
                 .collect()
         };
-        self.app_icons = vec![None; keys.len()];
+        // Only the grid prefix is addressed by slot. Media uses the key map.
+        self.app_icons = keys.iter().map(|k| self.app_all_icons.get(k).cloned().flatten()).collect();
+        if !self.app_grouped() {
+            for key in self.player_icon_keys() {
+                if !keys.contains(&key) { keys.push(key); }
+            }
+            self.app_all_icons.retain(|k, _| keys.contains(k));
+        }
         if self.icon_jobs.apps.is_none() {
             self.icon_jobs.apps = icon_work::worker(self.hwnd, WM_READY);
         }
@@ -138,7 +159,7 @@ impl App {
                     }
                 } else { self.icon_jobs.warned.remove(&tile.key); }
             }
-            let bitmaps: Vec<_> = tiles
+            let mut bitmaps: Vec<_> = tiles
                 .iter()
                 .map(|t| {
                     t.image
@@ -149,6 +170,7 @@ impl App {
             for (tile, bmp) in tiles.iter().zip(bitmaps.iter()) {
                 self.app_all_icons.insert(tile.key.clone(), bmp.clone());
             }
+            bitmaps.truncate(self.app_icons.len());
             self.app_icons = bitmaps;
             if let Some(first) = warnings.first() {
                 self.buddy_say(&format!("{} 个自定义图标不可用，已回退默认图标。{first}",warnings.len()),5000);
@@ -204,7 +226,8 @@ impl App {
             }
             changed = true;
         }
-        if changed && self.expanded && matches!(self.page, Page::Apps | Page::Shelf) {
+        if changed && self.expanded && (matches!(self.page, Page::Apps | Page::Shelf)
+            || self.page == Page::Media && !self.mstate.has_track()) {
             self.render();
         }
     }

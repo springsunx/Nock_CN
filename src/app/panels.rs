@@ -264,6 +264,7 @@ impl App {
     }
     pub(super) fn reorder(&mut self, from: Act, to: Option<Act>) {
         match (from, to) {
+            (Act::Player(i), Some(Act::Player(j))) => self.move_player(i, j),
             (Act::Launch(i), Some(Act::Launch(j) | Act::AppUnpin(j))) if i != j && i.max(j) < self.apps.len() => {
                 let mut apps = self.apps.clone();
                 move_entry(&mut apps, i, j);
@@ -436,6 +437,12 @@ impl App {
         let act = self.hit_at(x as f32 / self.scale, y as f32 / self.scale);
         let h = self.hwnd;
         match act {
+            Some(Act::Player(slot)) => {
+                self.modal_open = true;
+                let cmd = forms::menu(h, &[(1, "从常用播放器移除")]);
+                self.modal_open = false;
+                if cmd == 1 { self.remove_player(slot); }
+            }
             Some(Act::Launch(i) | Act::AppUnpin(i)) => {
                 self.modal_open = true;
                 let cmd = forms::menu(h, &[(1, "编辑应用…"), (2, "移除固定")]);

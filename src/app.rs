@@ -27,6 +27,7 @@ use crate::sys;
 use crate::text_input;
 mod panels;
 mod todo_drag;
+mod favorite_players;
 #[cfg(test)]
 pub(crate) mod panel_layout_tests;
 mod actions;
@@ -315,6 +316,11 @@ pub enum Act {
     MediaMute,
     LyricsToggle,
     LyricsNext,
+    Player(usize),
+    PlayerManage,
+    PlayerPick(usize),
+    PlayerDone(bool),
+    PlayerClear,
     Quick(u8),
     ClipItem(usize),
     ClipCategory(ClipCategory),
@@ -651,6 +657,7 @@ pub struct App {
 
     // launcher
     pub apps: Vec<AppEntry>,
+    pub players: favorite_players::Players,
     /// Tag names in tab order (also kept in apps.txt as `[tag]` sections).
     pub app_tags: Vec<String>,
     /// Selected tag tab: None = 无标签, Some(index) = app_tags[index].
@@ -923,6 +930,7 @@ impl App {
             app_tag_scroll: 0.0,
             app_all_icons: std::collections::HashMap::new(),
             app_icons: Vec::new(),
+            players: Default::default(),
             icon_jobs: Default::default(),
             timer_total_s: 25 * 60,
             cycle: 0,
@@ -1028,6 +1036,7 @@ impl App {
         a.update_monitor();
         sys::watch_mic(hwnd.0 as isize);
         sys::watch_mic_sessions(hwnd.0 as isize);
+        a.resolve_players();
         a.load_app_icons();
         a.update_shelf_matches();
         a.load_shelf_icons();
@@ -1813,6 +1822,7 @@ impl App {
             }
         } else {
             self.close_preview();
+            self.dismiss_player_picker(false);
             self.controls.output_open = false;
             self.status_options = false;
             self.page_t = 1.0;
@@ -2369,7 +2379,11 @@ impl App {
                     self.show_panel_tip(&text, anchor.x, anchor.y);
                 }
             } else {
-                let detail = self.control_tip(act);
+                let detail = match act {
+                    Act::Player(slot) => self.players.order.get(slot).and_then(|&i| self.apps.get(i)).map(|e| e.name.clone()),
+                    Act::PlayerPick(i) => self.apps.get(i).map(|e| e.name.clone()),
+                    _ => self.control_tip(act),
+                };
                 self.show_panel_tip(detail.as_deref().unwrap_or(label), anchor.x, anchor.y);
             }
         }
@@ -2410,6 +2424,8 @@ impl App {
             Some(Act::ShelfClear) => Some("清空未固定的暂存记录"),
             Some(Act::ShelfSort) => Some("更改排序方式"),
             Some(Act::Launch(_)) => Some("拖动排序 · 右键编辑"),
+            Some(Act::Player(_) | Act::PlayerPick(_)) => Some("常用播放器"),
+            Some(Act::PlayerManage) => Some("从应用中选择"),
             Some(Act::TodoEdit(_)) => Some("点击编辑或设置提醒 · 拖动排序"),
             Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
             Some(Act::Options) if self.expanded => Some("选项"),
@@ -2495,7 +2511,7 @@ impl App {
             } else if matches!(act, Act::Launch(_)) && self.app_grouped() {
                 // Grouped overview tiles launch directly; no drag reorder there.
                 self.do_act(act, x);
-            } else if matches!(act, Act::Launch(_) | Act::TodoEdit(_))
+            } else if matches!(act, Act::Launch(_) | Act::TodoEdit(_) | Act::Player(_))
                 || matches!(act, Act::AppTagTab(tab) if tab > 0)
             {
                 if self.entry_search { self.finish_entry(true,false); }
@@ -2777,6 +2793,8 @@ impl App {
                 self.scroll_outputs(next);
                 self.render();
             }
+        } else if self.page == Page::Media && self.players.picker.is_some() {
+            self.scroll_player_picker(delta);
         } else if self.page == Page::Apps && self.picking {
             let row = if delta < 0 { self.app_scroll.saturating_add(1) } else { self.app_scroll.saturating_sub(1) };
             if delta != 0 && self.scroll_app_picker_to(row) {
@@ -2963,6 +2981,7 @@ impl App {
             return;
         }
         self.cancel_panel_tip();
+        self.dismiss_player_picker(false);
         self.finish_entry(false, false);
         self.clock.editing=None;
         // A tab change is inside the panel. Restoring the previous app here
@@ -3013,6 +3032,8 @@ impl App {
                 if self.mstate.has_session {self.toggle_lyrics();}
             },
             Act::LyricsNext => self.next_lyrics(),
+            Act::Player(_) | Act::PlayerManage | Act::PlayerPick(_) | Act::PlayerDone(_) | Act::PlayerClear =>
+                self.player_action(act),
             Act::TextEntry => {
                 if self.is_entering() && self.hotkey_editor.is_none() && self.clock.editing.is_none() {
                     let hit = self.rect_of(Act::TextEntry);
@@ -3147,7 +3168,9 @@ impl App {
                 self.start_entry();
                 if self.entering.is_some() {
                     self.entry_search = true;
-                    self.entering = Some((if self.picking {&self.app_filter}else{&self.grid_filter}).encode_utf16().collect());
+                    let query = if let Some(p) = &self.players.picker { &p.filter }
+                        else if self.picking { &self.app_filter } else { &self.grid_filter };
+                    self.entering = Some(query.encode_utf16().collect());
                 }
             }
             Act::ClipScroll | Act::TodoScroll | Act::AppGridScroll | Act::AppPickerScroll | Act::ShelfScroll | Act::StatusScroll => {
@@ -3658,7 +3681,9 @@ impl App {
         let search = std::mem::take(&mut self.entry_search);
         if search && !commit {
             // Esc drops the filter; Enter keeps it
-            if self.page == Page::Apps {
+            if self.page == Page::Media {
+                self.filter_players(String::new());
+            } else if self.page == Page::Apps {
                 if !self.picking {self.grid_filter.clear();self.app_grid_row=0;self.load_app_icons();}
                 self.app_filter.clear();
             } else if self.page == Page::Shelf {
@@ -3756,6 +3781,7 @@ impl App {
         let Some(buf) = self.entering.as_ref().filter(|_| self.entry_search) else { return };
         let text = String::from_utf16_lossy(buf);
         match self.page {
+            Page::Media => self.filter_players(text),
             Page::Apps if !self.picking => {
                 self.grid_filter = text;
                 self.app_grid_row = 0;
@@ -3835,6 +3861,10 @@ impl App {
 
     fn apply_media_state(&mut self, st: MediaState) {
         let previous_accent = self.theme_color();
+        if st.show_player() {
+            self.dismiss_player_picker(true);
+            self.cancel_player_drag();
+        }
         let player_changed = self.mstate.source_app_id != st.source_app_id;
         let source_changed = self.mstate.source_gen != st.source_gen || player_changed;
         if source_changed {
@@ -3976,6 +4006,8 @@ impl App {
             self.buddy_say(&format!("无法保存固定应用：{error}"), 5000);
             return false;
         }
+        self.dismiss_player_picker(true);
+        self.cancel_player_drag();
         let old_apps = std::mem::replace(&mut self.apps, apps);
         // A removed (or renamed) pinned app must not linger in the Run history.
         for old in &old_apps {
@@ -3989,6 +4021,7 @@ impl App {
         // reload so in-memory order and tag order always match what is on disk.
         let (loaded, tags) = store::load_apps_with_tags();
         self.apps = loaded;
+        self.resolve_players();
         self.app_tags = tags;
         self.app_tag = if self.app_all {
             None
@@ -4628,6 +4661,11 @@ impl App {
     }
 
     pub fn on_shelf_key(&mut self, vk: u16) -> bool {
+        if self.players.picker.is_some() && vk == VK_ESCAPE.0 {
+            self.player_action(Act::PlayerDone(false));
+            self.render();
+            return true;
+        }
         if self.expanded && self.page == Page::Controls && self.controls.output_open && vk == VK_ESCAPE.0 {
             self.controls.output_open = false;
             self.hot = None;
@@ -4779,7 +4817,10 @@ impl App {
 
     pub fn reload_apps(&mut self) {
         let (apps, tags) = store::load_apps_with_tags();
+        self.dismiss_player_picker(true);
+        self.cancel_player_drag();
         self.apps = apps;
+        self.resolve_players();
         self.app_tags = tags;
         if self.app_tag.is_some_and(|i| i >= self.app_tags.len()) {
             self.app_tag = None;

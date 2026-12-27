@@ -8,6 +8,7 @@ use crate::notice::indicators::{Icon, Strip};
 use crate::store::{clip_kind_of, preview, AppEntry, ClipKind};
 use crate::sys;
 mod control_center;
+mod favorite_players;
 pub const COVER_SIZE: f32 = 86.0;
 const EXPANDED_RADIUS: f32 = 26.0;
 
@@ -697,7 +698,7 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let outer = if m.audiobook.is_some() { 89.0 } else { 63.0 };
     let prev = Rect::new(cx - outer - 19.0, cy - 19.0, 38.0, 38.0);
     // A paused session may still need the lyrics toggle while its title is missing.
-    if a.mstate.has_session {
+    if a.mstate.has_session && a.players.picker.is_none() {
         let r=Rect::new(44.,155.,104.,30.);
         let enabled=a.cfg.top_bar;
         let on=enabled && a.cfg.lyrics_enabled;
@@ -718,10 +719,7 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
 
     if !a.mstate.show_player() {
-        g.icon('\u{E768}', Rect::new(0.0, 48.0, EXP_W, 40.0), &f.icon22, T3.fade(ca));
-        g.text("暂无播放", Rect::new(0.0, 92.0, EXP_W, 24.0), &f.body, T2.fade(ca), Align::Center);
-        g.text("播放音乐或视频后，就会显示在这里",
-            Rect::new(0.0, 116.0, EXP_W, 20.0), &f.small, T3.fade(ca), Align::Center);
+        favorite_players::draw(a, ca, hits);
         return;
     }
     draw_media_volume(a, accent, ca, hits);

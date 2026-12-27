@@ -381,6 +381,7 @@ fn expanded_pages_keep_controls_in_bounds_at_each_scale() {
         tags: vec![],
     })
     .collect();
+    a.resolve_players();
     for scale in [1., 1.25, 1.5, 2.] {
         a.rebuild_gfx(scale);
         a.wait_for_icons();

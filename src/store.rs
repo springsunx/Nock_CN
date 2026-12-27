@@ -131,6 +131,8 @@ pub struct Config {
     #[cfg(windows)]
     pub media_pause_seconds: u16,
     #[cfg(windows)]
+    pub media_favorites: Vec<u64>,
+    #[cfg(windows)]
     pub lyrics_enabled: bool,
     #[cfg(windows)]
     pub lyrics_sources: Vec<crate::lyrics::Source>,
@@ -305,6 +307,8 @@ pub fn load_config() -> Config {
         sync_date: false,
         #[cfg(windows)]
         media_pause_seconds: 5,
+        #[cfg(windows)]
+        media_favorites: Vec::new(),
         #[cfg(windows)]
         lyrics_enabled: false,
         #[cfg(windows)]
@@ -498,6 +502,9 @@ pub fn load_config() -> Config {
                 #[cfg(windows)]
                 "lyrics_enabled" => cfg.lyrics_enabled=on,
                 #[cfg(windows)]
+                "media_favorites" => cfg.media_favorites = v.split(',')
+                    .filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).take(4).collect(),
+                #[cfg(windows)]
                 "lyrics_script" => cfg.lyrics_script=v.trim().parse::<u8>().ok().filter(|v|*v<=2).unwrap_or(1),
                 #[cfg(windows)]
                 "notch_date_format" => cfg.notch_date_format = crate::cal::NotchDateFormat::from_id(v.trim().parse().unwrap_or_default()),
@@ -640,6 +647,9 @@ pub fn save_config(c: &Config) {
     #[cfg(windows)]
     let text=text+&format!("# 歌词来源按列表顺序查找，本地目录可不添加\nlyrics_enabled={}\nlyrics_script={}\n{}",
         b(c.lyrics_enabled && c.top_bar),c.lyrics_script.min(2),crate::lyrics::serialize_sources(&c.lyrics_sources));
+    #[cfg(windows)]
+    let text = text + &format!("media_favorites={}\n", c.media_favorites.iter()
+        .map(|id| format!("{id:016x}")).collect::<Vec<_>>().join(","));
     files::save(&data_dir().join("config.ini"), text);
 }
 
