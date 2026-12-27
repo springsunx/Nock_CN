@@ -28,6 +28,7 @@ if ((Get-FileHash -LiteralPath $component -Algorithm SHA256).Hash -ne $component
 }
 function Get-BundleEntryName([string]$file) {
     $name = [IO.Path]::GetFileName($file)
+    if ($name -eq 'nock.exe') { return 'Nock.exe' }
     if ([IO.Path]::GetDirectoryName($file) -eq $PSScriptRoot) { return "foobar2000/$name" }
     return $name
 }

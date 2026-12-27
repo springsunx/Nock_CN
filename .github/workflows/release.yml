@@ -85,7 +85,7 @@ jobs:
           body: |
             **安装版：下载 `NockSetup-...exe`。** 包含主程序和文件搜索组件，可添加开始菜单入口和开机启动。
 
-            **便携版：下载并解压 `Nock-portable-...zip`。** 保持 `nock.exe` 与 `rs.exe` 在同一目录，再运行 `nock.exe`；文件搜索需在「选项 → 应用与系统」安装搜索服务。单独的便携 EXE 不包含搜索组件。
+            **便携版：下载并解压 `Nock-portable-...zip`。** 保持 `Nock.exe` 与 `rs.exe` 在同一目录，再运行 `Nock.exe`；文件搜索需在「选项 → 应用与系统」安装搜索服务。单独的便携 EXE 不包含搜索组件。
 
             便携 ZIP 附带适用于 32 位和 64 位 foobar2000 的媒体插件 `foobar2000/foo_mediacontrol.fb2k-component`，支持进度拖动、音量和静音。升级时请先移除旧的独立音量插件。
 

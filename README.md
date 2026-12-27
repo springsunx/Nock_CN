@@ -10,7 +10,7 @@
 
 从本仓库的 [Releases](https://github.com/springsunx/Nock_CN/releases) 获取已发布的汉化版。发布页暂无附件时，可以按下文从源码构建。上游原版另有 [安装包和便携版](https://github.com/Akhilesh-Varute/Nock/releases/latest)，文件名分别为 `NockSetup-<版本>.exe` 和 `Nock-portable-<版本>.exe`。
 
-本仓库的完整便携版为 `Nock-portable-<版本>.zip`，包含 `nock.exe`、文件搜索组件 `rs.exe`、说明和许可证。解压后保持两个 EXE 在同一目录。单独的便携 EXE 仅包含主程序。更新已安装的搜索服务时，请在替换程序后重新点击「安装搜索服务」，将新版 `rs.exe` 复制到服务目录。
+本仓库的完整便携版为 `Nock-portable-<版本>.zip`，包含 `Nock.exe`、文件搜索组件 `rs.exe`、说明和许可证。解压后保持两个 EXE 在同一目录。单独的便携 EXE 仅包含主程序。更新已安装的搜索服务时，请在替换程序后重新点击「安装搜索服务」，将新版 `rs.exe` 复制到服务目录。
 
 便携 ZIP 还附带适用于 32 位和 64 位 foobar2000 的媒体插件 `foobar2000/foo_mediacontrol.fb2k-component`。如需控制进度、音量和静音，请按包内的 `foobar2000/foobar2000-安装说明.txt` 安装。仅使用顶栏歌词时可跳过安装。
 
