@@ -4,8 +4,19 @@ use super::*;
 impl App {
     pub(super) fn media_action(&mut self, act: Act, x: f32) {
         match act {
+            Act::PrevSource | Act::NextSource => {
+                if self.mstate.source_count > 1 {
+                    let _ = self.media.tx.send(Cmd::SwitchSource {
+                        forward: act == Act::NextSource,
+                    });
+                }
+            }
             Act::PlayPause => {
-                let _ = self.media.tx.send(Cmd::PlayPause);
+                let _ = self.media.tx.send(Cmd::SetPlaying {
+                    play: !self.mstate.button_playing(),
+                    source_gen: self.mstate.source_gen,
+                    track_gen: self.mstate.track_gen,
+                });
             }
             Act::Prev | Act::Next => {
                 let forward = act == Act::Next;
@@ -15,12 +26,10 @@ impl App {
                         forward,
                         track_gen: self.mstate.track_gen,
                     }
+                } else if forward {
+                    Cmd::Next(self.mstate.source_gen)
                 } else {
-                    if forward {
-                        Cmd::Next
-                    } else {
-                        Cmd::Prev
-                    }
+                    Cmd::Prev(self.mstate.source_gen)
                 };
                 let _ = self.media.tx.send(command);
             }

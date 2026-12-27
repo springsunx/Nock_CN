@@ -10,9 +10,21 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(feature = "media", test))]
+mod rechecks;
+#[cfg(any(feature = "media", test))]
+mod sources;
+
 /// Posted to the UI window whenever `MediaState` changed.
 pub const WM_MEDIA: u32 = 0x8000 + 1; // WM_APP + 1
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PlaybackCheck {
+    Wait,
+    Retry,
+    Done,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Timeline {
@@ -38,7 +50,16 @@ pub struct MediaState {
     pub album: String,
     pub app: String,
     pub source_app_id: String,
+    pub source_index: usize,
+    pub source_count: usize,
+    pub source_gen: u64,
     pub playing: bool,
+    // Only the button previews an accepted command. Lyrics, timeline and
+    // pause timers always follow the actual playback status.
+    pending_play: Option<bool>,
+    play_request: u64,
+    /// Windows can retain metadata after Stop, which is distinct from Pause.
+    pub paused: bool,
     /// Timeline position (100ns ticks) at `pos_stamp` (FILETIME ticks).
     pub pos_ticks: i64,
     pub pos_stamp: i64,
@@ -60,6 +81,47 @@ pub struct MediaState {
 }
 
 impl MediaState {
+    pub fn button_playing(&self) -> bool {
+        self.pending_play.unwrap_or(self.playing)
+    }
+
+    fn begin_play_request(&mut self, source: u64, track: u64) -> Option<u64> {
+        if !self.has_session || self.source_gen != source || self.track_gen != track {
+            return None;
+        }
+        self.play_request += 1;
+        self.pending_play = None;
+        Some(self.play_request)
+    }
+
+    fn request_current(&self, track: u64, request: u64) -> bool {
+        self.track_gen == track && self.play_request == request
+    }
+
+    fn confirmed(&self, play: bool) -> bool {
+        if play { self.playing } else { self.paused }
+    }
+
+    fn check_playback(&mut self, play: bool, accepted: bool, at_ms: u64) -> PlaybackCheck {
+        if self.confirmed(play) || at_ms >= 1000 {
+            self.pending_play = None;
+            return PlaybackCheck::Done;
+        }
+        self.pending_play = accepted.then_some(play);
+        if !accepted && at_ms == 120 { PlaybackCheck::Retry } else { PlaybackCheck::Wait }
+    }
+
+    fn accept_art(&mut self, track: u64, bytes: Vec<u8>) -> bool {
+        if self.track_gen != track || self.art.as_deref() == Some(&bytes) { return false; }
+        self.art = Some(Arc::new(bytes));
+        self.art_gen += 1;
+        true
+    }
+
+    pub fn show_player(&self) -> bool {
+        self.has_track() || self.playing || self.source_count > 1
+    }
+
     pub fn has_track(&self) -> bool {
         self.has_session && !(self.title.is_empty() && self.artist.is_empty())
     }
@@ -119,31 +181,27 @@ impl MediaState {
 }
 
 pub enum Cmd {
-    PlayPause,
-    Next,
-    Prev,
+    SwitchSource { forward: bool },
+    SetPlaying { play: bool, source_gen: u64, track_gen: u64 },
+    Next(u64),
+    Prev(u64),
     Jump { forward: bool, track_gen: u64 },
     Chapter { forward: bool, track_gen: u64 },
     #[cfg(feature = "media")]
-    DetectAudiobook(Arc<AtomicBool>),
+    DetectAudiobook,
     Seek { fraction: f32, track_gen: u64 },
 }
 
 pub struct Handle {
     pub state: Arc<Mutex<MediaState>>,
     pub tx: Sender<Cmd>,
-    #[cfg(feature = "media")]
-    detecting_audiobook: Arc<AtomicBool>,
 }
 
 impl Handle {
     pub fn detect_audiobook(&self, _source: &str) {
         #[cfg(feature = "media")]
-        if crate::audiobookshelf::browser_exe(_source).is_some()
-            && !self.detecting_audiobook.swap(true, Ordering::AcqRel)
-            && self.tx.send(Cmd::DetectAudiobook(self.detecting_audiobook.clone())).is_err()
-        {
-            self.detecting_audiobook.store(false, Ordering::Release);
+        if crate::audiobookshelf::browser_exe(_source).is_some() {
+            let _ = self.tx.send(Cmd::DetectAudiobook);
         }
     }
 }
@@ -156,11 +214,7 @@ pub fn start(hwnd: isize) -> Handle {
         .name("media".into())
         .spawn(move || imp::run(hwnd, st, rx))
         .ok();
-    Handle {
-        state, tx,
-        #[cfg(feature = "media")]
-        detecting_audiobook: Arc::new(AtomicBool::new(false)),
-    }
+    Handle { state, tx }
 }
 
 // ===================================================================== real
@@ -168,12 +222,12 @@ pub fn start(hwnd: isize) -> Handle {
 #[cfg(feature = "media")]
 mod imp {
     use super::*;
-    use std::collections::HashSet;
-    use windows::core::Interface;
+    use super::sources::Sources;
     use windows::Foundation::TypedEventHandler;
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession as Session,
         GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
     };
     use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
@@ -185,9 +239,9 @@ mod imp {
         hwnd: isize,
         st: Arc<Mutex<MediaState>>,
         mgr: Manager,
-        hooked: Mutex<HashSet<usize>>,
-        /// Serialises refreshes coming from different WinRT threads.
-        lock: Mutex<()>,
+        /// Serialises selection, metadata and playback updates from WinRT.
+        sessions: Mutex<Sessions>,
+        artwork: Sender<ArtEvent>,
         /// A delayed re-check of the play/pause state is already scheduled.
         verifying: AtomicBool,
     }
@@ -200,53 +254,63 @@ mod imp {
             Ok(m) => m,
             Err(_) => return,
         };
+        let (artwork, images) = channel();
         let ctx = Arc::new(Ctx {
+            artwork,
             hwnd,
             st,
             mgr: mgr.clone(),
-            hooked: Mutex::new(HashSet::new()),
-            lock: Mutex::new(()),
+            sessions: Mutex::new(Sessions { sources: Sources::new(), watch: None }),
             verifying: AtomicBool::new(false),
         });
 
-        hook_sessions(&ctx);
-        refresh_all(&ctx);
-
-        let c = ctx.clone();
-        let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            hook_sessions(&c);
-            refresh_all(&c);
+        let c = Arc::downgrade(&ctx);
+        std::thread::spawn(move || artwork_worker(c, images));
+        let mut books = None;
+        let c = Arc::downgrade(&ctx);
+        let current = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+            if let Some(c) = c.upgrade() { select_source(&c, None); }
             Ok(())
-        }));
-        let c = ctx.clone();
-        let _ = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            hook_sessions(&c);
+        })).ok();
+        let c = Arc::downgrade(&ctx);
+        let changed = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+            if let Some(c) = c.upgrade() { select_source(&c, None); }
             Ok(())
-        }));
+        })).ok();
+        select_source(&ctx, None);
 
         // Commands from the UI. Blocks (zero CPU) until the user clicks something.
         while let Ok(cmd) = rx.recv() {
-            let Ok(s) = mgr.GetCurrentSession() else {
-                if let Cmd::DetectAudiobook(pending) = cmd {
-                    pending.store(false, Ordering::Release);
-                }
+            if let Cmd::SwitchSource { forward } = cmd {
+                select_source(&ctx, Some(forward));
                 continue;
+            }
+            let (session, displayed_track) = {
+                let sessions = ctx.sessions.lock().unwrap();
+                let st = ctx.st.lock().unwrap();
+                // Ignore input queued for a player that has since disappeared.
+                if let Cmd::Next(gen) | Cmd::Prev(gen) = cmd {
+                    if st.source_gen != gen { continue; }
+                }
+                (sessions.sources.selected().cloned(), st.track_gen)
             };
+            let Some(s) = session else { continue };
             match cmd {
-                Cmd::PlayPause => {
-                    let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
+                Cmd::SwitchSource { .. } => unreachable!(),
+                Cmd::SetPlaying { play, source_gen, track_gen } => {
+                    set_playing(&ctx, &s, play, source_gen, track_gen);
                 }
-                Cmd::Next => {
+                Cmd::Next(_) => {
                     let _ = s.TrySkipNextAsync().and_then(|o| o.join());
-                    recheck_after_skip(&ctx);
+                    recheck_after_skip(&ctx, displayed_track);
                 }
-                Cmd::Prev => {
-                    // some apps (Apple Music) ignore the session request: press the media key instead
+                Cmd::Prev(gen) => {
+                    // A global media key could skip a different player in multi-source mode.
                     let ok = s.TrySkipPreviousAsync().and_then(|o| o.join()).unwrap_or(false);
-                    if !ok {
+                    if !ok && can_send_media_key(&ctx, gen) {
                         crate::sys::media_key(0xB1); // VK_MEDIA_PREV_TRACK
                     }
-                    recheck_after_skip(&ctx);
+                    recheck_after_skip(&ctx, displayed_track);
                 }
                 Cmd::Jump { forward, track_gen } => {
                     let allowed = {
@@ -276,15 +340,25 @@ mod imp {
                         if crate::audiobookshelf::find_player(&source, &title)
                             .is_some_and(|player| player.change_chapter(forward))
                         {
-                            recheck_after_skip(&ctx);
+                            recheck_after_skip(&ctx, track_gen);
                         } else {
                             refresh_audiobook(&ctx);
                         }
                     }
                 }
-                Cmd::DetectAudiobook(pending) => {
-                    refresh_audiobook(&ctx);
-                    pending.store(false, Ordering::Release);
+                Cmd::DetectAudiobook => {
+                    // UI Automation can block for hundreds of milliseconds.
+                    // Keep at most one follow-up scan, only for browser users.
+                    let worker = books.get_or_insert_with(|| {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let c = ctx.clone();
+                        std::thread::spawn(move || {
+                            unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+                            while rx.recv().is_ok() { refresh_audiobook(&c); }
+                        });
+                        tx
+                    });
+                    let _ = worker.try_send(());
                 }
                 Cmd::Seek { fraction, track_gen } => {
                     let target = {
@@ -315,6 +389,70 @@ mod imp {
                 }
             }
         }
+        if let Some(token) = current { let _ = mgr.RemoveCurrentSessionChanged(token); }
+        if let Some(token) = changed { let _ = mgr.RemoveSessionsChanged(token); }
+    }
+
+    fn send_playback(session: &Session, play: bool) -> bool {
+        // Some sessions only expose Toggle. Never repeat a toggle, even if
+        // Windows reports failure, since the player might already have acted.
+        let toggle = session.GetPlaybackInfo().ok().is_some_and(|info| {
+            let Ok(controls) = info.Controls() else { return false };
+            let direct = if play { controls.IsPlayEnabled() } else { controls.IsPauseEnabled() };
+            let playing = info.PlaybackStatus().ok().map(|s| s == Status::Playing);
+            direct == Ok(false) && controls.IsPlayPauseToggleEnabled().unwrap_or(false)
+                && playing == Some(!play)
+        });
+        let command = if toggle {
+            session.TryTogglePlayPauseAsync()
+        } else if play {
+            session.TryPlayAsync()
+        } else {
+            session.TryPauseAsync()
+        };
+        command.and_then(|op| op.join()).unwrap_or(false)
+    }
+
+    fn set_playing(ctx: &Arc<Ctx>, session: &Session, play: bool, source: u64, track: u64) {
+        let Some(request) = ctx.st.lock().unwrap().begin_play_request(source, track) else { return };
+        let mut accepted = send_playback(session, play);
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+            let mut elapsed = 0;
+            for at in [0, 35, 120, 240, 500, 1000] {
+                std::thread::sleep(std::time::Duration::from_millis(at - elapsed));
+                elapsed = at;
+                let sessions = c.sessions.lock().unwrap();
+                let Some(selected) = sessions.sources.selected() else { return };
+                let info = read_playback(selected);
+                let mut st = c.st.lock().unwrap();
+                if !st.request_current(track, request) { return; }
+                info(&mut st);
+                let check = st.check_playback(play, accepted, at);
+                drop(st);
+                let retry = if check == PlaybackCheck::Retry {
+                    // Queue only a directional command while this selection is
+                    // still current. Never hold the state lock while waiting.
+                    Some(if play { selected.TryPlayAsync() } else { selected.TryPauseAsync() })
+                } else {
+                    None
+                };
+                drop(sessions);
+                notify(&c);
+                if check == PlaybackCheck::Done { break; }
+                if let Some(command) = retry {
+                    accepted = command.and_then(|op| op.join()).unwrap_or(false);
+                }
+            }
+        });
+    }
+
+    fn can_send_media_key(ctx: &Ctx, gen: u64) -> bool {
+        let Ok(current) = ctx.mgr.GetCurrentSession() else { return false };
+        let Ok(app) = current.SourceAppUserModelId() else { return false };
+        let st = ctx.st.lock().unwrap();
+        st.source_gen == gen && st.source_count == 1 && app == st.source_app_id.as_str()
     }
 
     fn refresh_audiobook(ctx: &Ctx) {
@@ -340,67 +478,127 @@ mod imp {
     /// Read the title and artist again and do a full refresh if they differ from what
     /// we show. Right after a track change Windows can still hand out the OLD
     /// properties, and the event that carries the new ones may come seconds later.
-    fn recheck_props(ctx: &Arc<Ctx>) {
-        let Ok(session) = ctx.mgr.GetCurrentSession() else {
-            return;
+    fn recheck_props(ctx: &Arc<Ctx>, track: u64) {
+        let session = {
+            let sessions = ctx.sessions.lock().unwrap();
+            if ctx.st.lock().unwrap().track_gen != track { return; }
+            let Some(session) = sessions.sources.selected().cloned() else { return };
+            session
         };
         let Some(p) = session.TryGetMediaPropertiesAsync().and_then(|o| o.join()).ok() else {
             return;
         };
         let title = p.Title().map(|s| s.to_string()).unwrap_or_default();
         let artist = p.Artist().map(|s| s.to_string()).unwrap_or_default();
-        let same = {
-            let st = ctx.st.lock().unwrap();
-            st.title == title && st.artist == artist
-        };
-        if !same {
+        let st = ctx.st.lock().unwrap();
+        if st.track_gen != track { return; }
+        if st.title == title && st.artist == artist {
+            let _ = ctx.artwork.send(ArtEvent::Read { props: Some(p), track, stale: None });
+        } else {
+            drop(st);
             refresh_all(ctx);
         }
     }
 
     /// After Previous / Next, keep asking for the new title for a few seconds until it
     /// changes, instead of waiting for the player to announce it.
-    fn recheck_after_skip(ctx: &Arc<Ctx>) {
+    fn recheck_after_skip(ctx: &Arc<Ctx>, track: u64) {
         verify_later(ctx);
-        let before = ctx.st.lock().unwrap().title.clone();
-        let c = ctx.clone();
-        std::thread::spawn(move || {
-            for ms in [200u64, 300, 500, 700, 1000, 1300] {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-                recheck_props(&c);
-                if c.st.lock().unwrap().title != before {
-                    break;
-                }
-            }
-        });
+        if ctx.st.lock().unwrap().track_gen == track {
+            let _ = ctx.artwork.send(ArtEvent::Skip(track));
+        }
     }
 
-    /// Subscribe to change events on every session we have not seen yet.
-    fn hook_sessions(ctx: &Arc<Ctx>) {
-        let Ok(list) = ctx.mgr.GetSessions() else {
-            return;
-        };
-        for s in list {
-            let key = s.as_raw() as usize;
-            if !ctx.hooked.lock().unwrap().insert(key) {
-                continue;
-            }
-            let c = ctx.clone();
-            let _ = s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                refresh_all(&c);
+    struct Sessions {
+        sources: Sources<Session>,
+        watch: Option<Watch>,
+    }
+
+    // Only the selected session needs to supply metadata and timeline events.
+    // Keep the tokens so switching back never duplicates subscriptions.
+    struct Watch {
+        session: Session,
+        metadata: Option<i64>,
+        playback: Option<i64>,
+        timeline: Option<i64>,
+    }
+
+    impl Watch {
+        fn new(ctx: &Arc<Ctx>, session: &Session) -> Self {
+            let c = Arc::downgrade(ctx);
+            let metadata = session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                if let Some(c) = c.upgrade() { refresh_all(&c); }
                 Ok(())
-            }));
-            let c = ctx.clone();
-            let _ = s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                refresh_playback(&c);
+            })).ok();
+            let c = Arc::downgrade(ctx);
+            let playback = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                if let Some(c) = c.upgrade() { refresh_playback(&c); }
                 Ok(())
-            }));
-            let c = ctx.clone();
-            let _ = s.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                refresh_playback(&c);
+            })).ok();
+            let c = Arc::downgrade(ctx);
+            let timeline = session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                if let Some(c) = c.upgrade() { refresh_playback(&c); }
                 Ok(())
-            }));
+            })).ok();
+            Self { session: session.clone(), metadata, playback, timeline }
         }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            if let Some(t) = self.metadata { let _ = self.session.RemoveMediaPropertiesChanged(t); }
+            if let Some(t) = self.playback { let _ = self.session.RemovePlaybackInfoChanged(t); }
+            if let Some(t) = self.timeline { let _ = self.session.RemoveTimelinePropertiesChanged(t); }
+        }
+    }
+
+    fn session_track(session: &Session) -> Option<(windows::core::HSTRING, windows::core::HSTRING)> {
+        let p = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+        Some((p.Title().ok()?, p.Artist().ok()?))
+    }
+
+    fn select_source(ctx: &Arc<Ctx>, step: Option<bool>) {
+        let mut sessions = ctx.sessions.lock().unwrap();
+        let sources = &mut sessions.sources;
+        let previous = sources.selected().cloned();
+        let changed = if let Some(forward) = step {
+            sources.step(forward);
+            sources.selected() != previous.as_ref()
+        } else {
+            let Ok(list) = ctx.mgr.GetSessions() else { return };
+            let current = ctx.mgr.GetCurrentSession().ok();
+            sources.update_by(list.into_iter().collect(), current.as_ref(),
+                |s| s.SourceAppUserModelId().ok(), session_track)
+        };
+        let (index, count) = (sources.index, sources.len());
+        if sources.selected() == previous.as_ref() {
+            let mut st = ctx.st.lock().unwrap();
+            if (st.source_index, st.source_count) != (index, count) {
+                st.source_index = index;
+                st.source_count = count;
+                drop(st);
+                notify(ctx);
+            }
+            return;
+        }
+
+        let watch = sources.selected().map(|s| Watch::new(ctx, s));
+        let old = std::mem::replace(&mut sessions.watch, watch);
+        if let Some(session) = sessions.sources.selected() {
+            load_track(ctx, session, Some((index, count, changed)));
+        } else {
+            let mut st = ctx.st.lock().unwrap();
+            *st = MediaState {
+                source_gen: st.source_gen + 1,
+                track_gen: st.track_gen + 1,
+                art_gen: st.art_gen + 1,
+                ..Default::default()
+            };
+            drop(st);
+            notify(ctx);
+        }
+        drop(sessions);
+        drop(old);
     }
 
     fn notify(ctx: &Ctx) {
@@ -414,26 +612,14 @@ mod imp {
         }
     }
 
-    /// Track info + artwork + playback.
     fn refresh_all(ctx: &Arc<Ctx>) {
-        let _g = ctx.lock.lock().unwrap();
-        let session = match ctx.mgr.GetCurrentSession() {
-            Ok(s) => s,
-            Err(_) => {
-                let mut st = ctx.st.lock().unwrap();
-                if st.has_session {
-                    let gen = st.art_gen + 1;
-                    let track_gen = st.track_gen + 1;
-                    *st = MediaState::default();
-                    st.art_gen = gen;
-                    st.track_gen = track_gen;
-                }
-                drop(st);
-                notify(ctx);
-                return;
-            }
-        };
+        let sessions = ctx.sessions.lock().unwrap();
+        if let Some(session) = sessions.sources.selected() {
+            load_track(ctx, session, None);
+        }
+    }
 
+    fn load_track(ctx: &Arc<Ctx>, session: &Session, selection: Option<(usize, usize, bool)>) {
         let props = session
             .TryGetMediaPropertiesAsync()
             .and_then(|o| o.join())
@@ -449,22 +635,19 @@ mod imp {
         let source_app_id = session.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
         let app = friendly_app(&source_app_id);
 
-        // Always re-read the thumbnail: Apple Music and browsers often publish the
-        // new track's title first and its artwork a moment later (browsers even
-        // start with their own app icon), and no further "track changed" event
-        // follows. Comparing bytes avoids needless redraws.
-        let read_art = props
-            .as_ref()
-            .and_then(|p| p.Thumbnail().ok())
-            .and_then(|t| read_thumb(&t))
-            .map(Arc::new);
-
-        let changed_track;
+        // The controls and timeline should be usable before the thumbnail arrives.
+        let playback = read_playback(session);
         {
             let mut st = ctx.st.lock().unwrap();
-            let was_same = st.has_session && st.title == title && st.artist == artist
+            let switched = selection.is_some_and(|(_, _, changed)| changed);
+            if let Some((index, count, _)) = selection {
+                if switched { st.source_gen += 1; }
+                st.source_index = index;
+                st.source_count = count;
+            }
+            let was_same = !switched && st.has_session && st.title == title && st.artist == artist
                 && st.album == album && st.source_app_id == source_app_id;
-            if !was_same {
+            let stale = if !was_same {
                 st.track_gen += 1;
                 st.audiobook = None;
                 st.reported_timeline = None;
@@ -472,96 +655,88 @@ mod imp {
                 st.pos_stamp = 0;
                 st.dur_ticks = 0;
                 st.start_ticks = 0;
-            }
-            let album_changed = st.album != album;
-            let old = st.art.clone();
+                st.pending_play = None;
+                let old = st.art.take();
+                if old.is_some() { st.art_gen += 1; }
+                old.filter(|_| !switched && st.album != album)
+            } else {
+                None
+            };
             st.has_session = true;
-            st.title = title.clone();
+            st.title = title;
             st.artist = artist;
             st.album = album;
             st.app = app;
             st.source_app_id = source_app_id;
-            let next = if was_same {
-                // keep what we have unless a different image arrived
-                read_art.or(old.clone())
-            } else {
-                // New track. If the image is byte-identical to the previous track's
-                // but the album changed, it is the stale old cover: show none until
-                // the real one arrives (the delayed re-reads below pick it up).
-                let stale = matches!((&old, &read_art), (Some(o), Some(n)) if **o == **n)
-                    && album_changed;
-                if stale {
-                    None
-                } else {
-                    read_art
-                }
-            };
-            let differs = match (&old, &next) {
-                (Some(o), Some(n)) => **o != **n,
-                (None, None) => false,
-                _ => true,
-            };
-            st.art = next;
-            if differs {
-                st.art_gen += 1;
+            if props.is_some() || !was_same {
+                let _ = ctx.artwork.send(ArtEvent::Read { props, track: st.track_gen, stale });
             }
-            changed_track = !was_same;
+            playback(&mut st);
         }
-        if changed_track {
-            // Artwork often lands a little after the title; look again a few times.
-            let c = ctx.clone();
-            std::thread::spawn(move || {
-                for ms in [700u64, 1500, 2500, 4000] {
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                    recheck_props(&c); // the title itself can lag too
-                    refresh_art(&c, &title);
-                }
-            });
-        }
-        fill_playback(ctx, &session);
         notify(ctx);
-        drop(_g);
         verify_later(ctx);
     }
 
-    /// Re-read just the artwork for the track called `expect`.
-    fn refresh_art(ctx: &Ctx, expect: &str) {
-        let _g = ctx.lock.lock().unwrap();
-        let Ok(session) = ctx.mgr.GetCurrentSession() else {
-            return;
-        };
-        let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|o| o.join()) else {
-            return;
-        };
-        if props.Title().map(|s| s.to_string()).unwrap_or_default() != expect {
-            return; // the track moved on
+    enum ArtEvent {
+        Read { props: Option<Properties>, track: u64, stale: Option<Arc<Vec<u8>>> },
+        Skip(u64),
+    }
+
+    fn artwork_worker(ctx: std::sync::Weak<Ctx>, rx: Receiver<ArtEvent>) {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Instant;
+
+        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        let mut checks = super::rechecks::Rechecks::default();
+        loop {
+            let now = Instant::now();
+            if let Some(track) = checks.take_due(now) {
+                let Some(c) = ctx.upgrade() else { break };
+                recheck_props(&c, track);
+                continue;
+            }
+            let first = match checks.wait(now) {
+                Some(wait) => match rx.recv_timeout(wait) {
+                    Ok(event) => event,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+                None => match rx.recv() {
+                    Ok(event) => event,
+                    Err(_) => break,
+                },
+            };
+            let Some(c) = ctx.upgrade() else { break };
+            let mut latest = None;
+            for event in std::iter::once(first).chain(rx.try_iter()) {
+                let track = match &event {
+                    ArtEvent::Read { track, .. } | ArtEvent::Skip(track) => *track,
+                };
+                if c.st.lock().unwrap().track_gen != track { continue; }
+                checks.schedule(track, matches!(event, ArtEvent::Skip(_)), Instant::now());
+                if let ArtEvent::Read { props: Some(props), stale, .. } = event {
+                    latest = Some((track, props, stale));
+                }
+            }
+            let Some((track, props, stale)) = latest else { continue };
+            let Some(bytes) = props.Thumbnail().ok().and_then(|t| read_thumb(&t)) else { continue };
+            if stale.as_deref() == Some(&bytes) { continue; }
+            if c.st.lock().unwrap().accept_art(track, bytes) { notify(&c); }
         }
-        let Some(new) = props
-            .Thumbnail()
-            .ok()
-            .and_then(|t| read_thumb(&t))
-        else {
-            return;
-        };
-        let mut st = ctx.st.lock().unwrap();
-        if st.art.as_ref().map(|a| **a == new).unwrap_or(false) {
-            return;
-        }
-        st.art = Some(Arc::new(new));
-        st.art_gen += 1;
-        drop(st);
-        notify(ctx);
     }
 
     fn refresh_playback(ctx: &Arc<Ctx>) {
-        {
-            let _g = ctx.lock.lock().unwrap();
-            if let Ok(session) = ctx.mgr.GetCurrentSession() {
-                fill_playback(ctx, &session);
-                notify(ctx);
-            }
-        }
+        update_playback(ctx);
         verify_later(ctx);
+    }
+
+    fn update_playback(ctx: &Ctx) {
+        let sessions = ctx.sessions.lock().unwrap();
+        if let Some(session) = sessions.sources.selected() {
+            let playback = read_playback(session);
+            playback(&mut ctx.st.lock().unwrap());
+            notify(ctx);
+        }
     }
 
     /// Browsers (YouTube especially) can fire the "playback changed" event a moment
@@ -577,25 +752,18 @@ mod imp {
             for at in [250u64, 700, 1500] {
                 std::thread::sleep(std::time::Duration::from_millis(at - waited));
                 waited = at;
-                let _g = c.lock.lock().unwrap();
-                if let Ok(session) = c.mgr.GetCurrentSession() {
-                    fill_playback(&c, &session);
-                    notify(&c);
-                }
+                update_playback(&c);
             }
             c.verifying.store(false, Ordering::Release);
         });
     }
 
-    fn fill_playback(ctx: &Ctx, s: &Session) {
-        let mut playing = false;
+    fn read_playback(s: &Session) -> impl FnOnce(&mut MediaState) {
+        let mut status = None;
         let mut rate = 1.0f64;
         let (mut can_seek, mut can_prev, mut can_next) = (false, true, true);
         if let Ok(info) = s.GetPlaybackInfo() {
-            playing = info
-                .PlaybackStatus()
-                .map(|x| x == Status::Playing)
-                .unwrap_or(false);
+            status = info.PlaybackStatus().ok();
             rate = info.PlaybackRate().and_then(|r| r.Value()).unwrap_or(1.0);
             if let Ok(c) = info.Controls() {
                 can_seek = c.IsPlaybackPositionEnabled().unwrap_or(false);
@@ -611,11 +779,16 @@ mod imp {
             min_seek: tl.MinSeekTime().map(|t| t.Duration).unwrap_or(0),
             max_seek: tl.MaxSeekTime().map(|t| t.Duration).unwrap_or(0),
         });
-        let mut st = ctx.st.lock().unwrap();
-        st.sync_timeline(timeline, playing, rate, filetime_now());
-        st.can_seek = can_seek;
-        st.can_prev = can_prev;
-        st.can_next = can_next;
+        move |st| {
+            st.paused = status == Some(Status::Paused);
+            st.sync_timeline(timeline, status == Some(Status::Playing), rate, filetime_now());
+            if st.pending_play.is_some_and(|play| st.confirmed(play)) {
+                st.pending_play = None;
+            }
+            st.can_seek = can_seek;
+            st.can_prev = can_prev;
+            st.can_next = can_next;
+        }
     }
 
     fn read_thumb(r: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
@@ -673,6 +846,52 @@ mod tests {
             rate: 1.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn accepted_pause_previews_only_button_and_expires_without_confirmation() {
+        let mut m = st(true);
+        for at in [0, 35, 120, 240, 500] {
+            assert_eq!(m.check_playback(false, true, at), PlaybackCheck::Wait);
+            assert!(!m.button_playing());
+            assert!(m.playing && !m.paused);
+        }
+        assert_eq!(m.check_playback(false, true, 1000), PlaybackCheck::Done);
+        assert!(m.button_playing());
+    }
+
+    #[test]
+    fn refusal_retries_once_and_confirmation_prevents_replay() {
+        let mut m = st(true);
+        let retries = [0, 35, 120, 240, 500, 1000].into_iter()
+            .filter(|&at| m.check_playback(false, false, at) == PlaybackCheck::Retry)
+            .count();
+        assert_eq!(retries, 1);
+        m.playing = false;
+        m.paused = true;
+        assert_eq!(m.check_playback(false, false, 120), PlaybackCheck::Done);
+        assert_eq!(m.check_playback(true, true, 35), PlaybackCheck::Wait);
+        assert!(m.button_playing() && !m.playing);
+    }
+
+    #[test]
+    fn late_pause_or_cover_cannot_cross_requests_tracks_or_sources() {
+        let mut m = st(true);
+        m.source_gen = 2;
+        m.track_gen = 5;
+        assert_eq!(m.begin_play_request(1, 5), None);
+        assert_eq!(m.begin_play_request(2, 4), None);
+        let first = m.begin_play_request(2, 5).unwrap();
+        let latest = m.begin_play_request(2, 5).unwrap();
+        assert!(!m.request_current(5, first));
+        assert!(m.request_current(5, latest));
+        m.track_gen += 1;
+        assert!(!m.request_current(5, latest));
+        assert!(m.accept_art(6, vec![2]));
+        assert!(!m.accept_art(5, vec![1]));
+        assert!(!m.accept_art(6, vec![2]));
+        assert_eq!(m.art_gen, 1);
+        assert_eq!(m.art.unwrap().as_slice(), &[2]);
     }
 
     #[test]

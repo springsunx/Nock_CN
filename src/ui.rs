@@ -621,6 +621,40 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 
 // ----------------------------------------------------------------- media ----
 
+fn source_pager(a: &App, ca: f32, hits: &mut Vec<Hit>) -> f32 {
+    let g = &a.gfx;
+    let font = &g.fonts.small;
+    let accent = a.accent;
+    let count = a.mstate.source_count;
+    let digits = count.ilog10() as f32;
+    let half = 12.0 + digits * 7.0;
+    let width = 68.0 + 2.0 * half;
+    let pill = Rect::new(EXP_W - 30.0 - width, 15.0, width, 29.0);
+    g.fill_rrect(pill, 14.5, Color::rgb(43, 46, 52).fade(ca));
+    for (act, x, dir) in [
+        (Act::PrevSource, pill.x, -1.0),
+        (Act::NextSource, pill.x + width - 29.0, 1.0),
+    ] {
+        let r = Rect::new(x, pill.y, 29.0, pill.h);
+        hits.push(Hit { r, act });
+        let color = if hot(a, act) {
+            g.fill_circle(r.cx(), r.cy(), 12.0, accent.fade(0.17 * ca));
+            accent
+        } else {
+            T1
+        };
+        for dy in [-5.0, 5.0] {
+            g.line((r.cx() - dir * 2.0, r.cy() + dy), (r.cx() + dir * 2.5, r.cy()), 1.7, color.fade(ca));
+        }
+    }
+    let label = |offset, w| Rect::new(pill.cx() + offset - w / 2.0, pill.y, w, pill.h);
+    let dx = (half + 9.0) / 2.0;
+    g.text(&(a.mstate.source_index + 1).to_string(), label(-dx, half), font, accent.fade(ca), Align::Center);
+    g.text("/", label(0.0, 9.0), font, T3.fade(ca), Align::Center);
+    g.text(&count.to_string(), label(dx, half), font, T2.fade(ca), Align::Center);
+    pill.x
+}
+
 fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
@@ -649,7 +683,7 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         }
     }
 
-    if !m.has_track() {
+    if !a.mstate.show_player() {
         g.icon('\u{E768}', Rect::new(0.0, 48.0, EXP_W, 40.0), &f.icon22, T3.fade(ca));
         g.text("暂无播放", Rect::new(0.0, 92.0, EXP_W, 24.0), &f.body, T2.fade(ca), Align::Center);
         g.text("播放音乐或视频后，就会显示在这里",
@@ -674,7 +708,11 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     }
 
     let tx = 132.0;
-    let tw = 430.0;
+    let tw = if a.mstate.source_count > 1 {
+        source_pager(a, ca, hits) - tx - 10.0
+    } else {
+        430.0
+    };
     let title = if m.title.is_empty() { "未知标题" } else { &m.title };
     let sub = match loading {
         Some(s) if s.snap.audiobook.is_some() && s.next => "正在切换下一项…",
@@ -740,7 +778,7 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     if hot(a, Act::PlayPause) {
         g.fill_circle(play.cx(), play.cy(), 24.0, Color::white(0.16 * ca));
     }
-    g.icon(if m.playing { '\u{E769}' } else { '\u{E768}' }, play, &f.icon22, BLACK.fade(ca));
+    g.icon(if m.button_playing() { '\u{E769}' } else { '\u{E768}' }, play, &f.icon22, BLACK.fade(ca));
 }
 
 fn draw_media_volume(a: &App, ca: f32, hits: &mut Vec<Hit>) {

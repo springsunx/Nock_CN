@@ -296,6 +296,8 @@ pub enum Act {
     Pin,
     AutoHide,
     Tab(Page),
+    PrevSource,
+    NextSource,
     Prev,
     PlayPause,
     Next,
@@ -2165,9 +2167,9 @@ impl App {
     /// 0 or a hidden tab keeps the previous (last used) tab.
     pub fn apply_activate_page(&mut self) {
         let Some(page) = Page::from_code(self.cfg.activate_page) else { return };
-        // The Media tab is only forced when there is a track (playing or paused);
-        // otherwise fall back to the last used tab instead of an empty page.
-        if page == Page::Media && !self.mstate.has_track() {
+        // Favorites are launch shortcuts. Only a playing or paused track may
+        // override the last tab, even if a stopped session still has metadata.
+        if page == Page::Media && !(self.mstate.has_track() && (self.mstate.playing || self.mstate.paused)) {
             return;
         }
         if page.visible(self.cfg.hidden_tabs) && self.page != page {
@@ -2402,13 +2404,15 @@ impl App {
             Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
             Some(Act::Options) if self.expanded => Some("选项"),
             Some(act) if self.expanded && self.page == Page::Media => match act {
+                Act::PrevSource => Some("上一个播放源"),
+                Act::NextSource => Some("下一个播放源"),
                 Act::Prev if self.mstate.audiobook.is_some() => Some("上一项"),
                 Act::Next if self.mstate.audiobook.is_some() => Some("下一项"),
                 Act::Prev => Some("上一首"),
                 Act::Next => Some("下一首"),
                 Act::JumpBackward => Some("向后跳转"),
                 Act::JumpForward => Some("向前跳转"),
-                Act::PlayPause if self.mstate.playing => Some("暂停"),
+                Act::PlayPause if self.mstate.button_playing() => Some("暂停"),
                 Act::PlayPause => Some("播放"),
                 Act::SeekUnavailable => Some("此播放器暂不支持拖动进度"),
                 Act::MediaMute if self.native_media_volume().map(|v| v.muted)
@@ -3034,7 +3038,7 @@ impl App {
                     self.focus_panel();
                 }
             }
-            Act::PlayPause | Act::Prev | Act::Next | Act::JumpBackward | Act::JumpForward | Act::Seek | Act::SeekUnavailable | Act::MediaVolume | Act::MediaMute => self.media_action(act, x),
+            Act::PrevSource | Act::NextSource | Act::PlayPause | Act::Prev | Act::Next | Act::JumpBackward | Act::JumpForward | Act::Seek | Act::SeekUnavailable | Act::MediaVolume | Act::MediaMute => self.media_action(act, x),
             Act::Quick(i) => match i {
                 0 => match self.radios.wifi {
                     Some(on) => {
@@ -3820,7 +3824,11 @@ impl App {
     }
 
     fn apply_media_state(&mut self, st: MediaState) {
-        let source_changed = self.mstate.source_app_id != st.source_app_id;
+        let player_changed = self.mstate.source_app_id != st.source_app_id;
+        let source_changed = self.mstate.source_gen != st.source_gen || player_changed;
+        if source_changed {
+            self.skip = None;
+        }
         if self.mstate.track_gen != st.track_gen && matches!(self.drag, Some(Drag::Seek { .. })) {
             self.cancel_pointer_drag();
         }
@@ -3851,7 +3859,9 @@ impl App {
         if source_changed {
             self.media_audio = None;
             self.media_volume = None;
-            self.native_volume = None;
+            if player_changed {
+                self.native_volume = None;
+            }
             if self.expanded && self.page == Page::Media {
                 self.read_media_volume();
             }
@@ -6532,6 +6542,44 @@ mod preview {
         assert!(a.rect_of(Act::StatusOpenDisk(2)).is_none());
         assert!(a.rect_of(Act::StatusOpenDisk(3)).is_some());
         assert!(sys::fixed_disks().iter().all(|disk| disk.available <= disk.total));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows drawing surface and isolated APPDATA"]
+    fn media_source_clicks_only_select_and_controls_use_displayed_source() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let mut app = App::new(HWND::default(), 1.0).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.media.tx = tx;
+        app.page = Page::Media;
+        app.prev_page = app.page;
+        app.expanded = true;
+        app.sw = Spring::new(EXP_W);
+        app.sh = Spring::new(EXP_H);
+        app.mstate.has_session = true;
+        app.mstate.title = "同名曲目".into();
+        app.mstate.source_count = 3;
+        app.mstate.source_gen = 7;
+        app.render();
+        for (act, direction) in [(Act::NextSource, true), (Act::PrevSource, false)] {
+            let r = app.rect_of(act).unwrap();
+            app.on_lbutton_down(r.cx() as i32, r.cy() as i32);
+            app.on_lbutton_up(r.cx() as i32, r.cy() as i32);
+            assert!(matches!(rx.try_recv(), Ok(Cmd::SwitchSource { forward }) if forward == direction));
+            assert!(app.skip.is_none() && rx.try_recv().is_err());
+        }
+        app.do_act(Act::Next, 0.);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Next(7))));
+        let mut next = app.mstate.clone();
+        next.source_gen += 1;
+        next.track_gen += 1;
+        next.source_count = 1;
+        app.apply_media_state(next);
+        assert!(app.skip.is_none());
+        app.do_act(Act::PrevSource, 0.);
+        app.do_act(Act::PlayPause, 0.);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::SetPlaying { source_gen: 8, play: true, .. })));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
