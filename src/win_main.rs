@@ -564,7 +564,8 @@ fn open_app_menu(hwnd: HWND) {
             }
         }
         9 => {
-            unsafe { let _ = DestroyWindow(hwnd); }
+            let layout = app().and_then(|a| a.desktop_on_exit());
+            desktop_layout::close_with_layout(layout, || unsafe { let _ = DestroyWindow(hwnd); });
             quit_now(hwnd);
         }
         _ => {

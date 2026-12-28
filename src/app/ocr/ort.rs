@@ -125,7 +125,7 @@ impl Runtime {
         w: usize,
         h: usize,
         classes: usize,
-        read: impl FnOnce(&[f32]) -> T,
+        read: impl FnOnce(&[f32], &[f32]) -> T,
     ) -> Result<T, ()> {
         let shape = [1i64, 3, h as i64, w as i64];
         let float = ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
@@ -192,7 +192,10 @@ impl Runtime {
                 return Err(());
             }
             // Decode the large recognition tensor while its OrtValue is alive.
-            Ok(read(std::slice::from_raw_parts(data.cast::<f32>(), len)))
+            Ok(read(
+                std::slice::from_raw_parts(data.cast::<f32>(), len),
+                &pixels,
+            ))
         }
     }
 }

@@ -57,8 +57,15 @@ fn repair_lines(boxes: &mut Vec<Region>, sideways: bool, extent: usize) {
 
 fn is_fragmented_line(full: Region, boxes: &[Region]) -> bool {
     let (width, height) = full.read_size();
-    if !(2..=6).contains(&boxes.len()) || width < 2 * height || width > 6 * height {
+    if !(1..=6).contains(&boxes.len()) || width < 2 * height || width > 6 * height {
         return false;
+    }
+    // A tightly cropped short value can leave just its middle digits
+    // detected as a square. Keep the sign and unit when the axis is clear.
+    if let [only] = boxes {
+        if only.w.max(only.h) * 2 >= only.w.min(only.h) * 3 {
+            return false;
+        }
     }
     let mut spans_height = false;
     let (mut start, mut end) = (width, 0);
@@ -263,6 +270,7 @@ pub(super) struct Engine {
     runtime: Runtime,
     dict: Vec<String>,
     celsius: Option<usize>,
+    jing: Option<(usize, usize)>,
 }
 
 impl Engine {
@@ -277,10 +285,15 @@ impl Engine {
         dict.push(" ".into());
         let runtime = Runtime::load(paths).map_err(|_| "无法加载 OCR 运行库或模型")?;
         let celsius = dict.iter().position(|s| s == "℃");
+        let jing = dict
+            .iter()
+            .position(|s| s == "净")
+            .zip(dict.iter().position(|s| s == "凈"));
         Ok(Self {
             runtime,
             dict,
             celsius,
+            jing,
         })
     }
 
@@ -298,7 +311,7 @@ impl Engine {
         let pixels = resize(frame, full, w, h, w, Input::Detection);
         let prob = self
             .runtime
-            .infer(true, pixels, w, h, 0, <[f32]>::to_vec)
+            .infer(true, pixels, w, h, 0, |prob, _| prob.to_vec())
             .map_err(|_| "检测模型与 PP-OCRv6 不匹配")?;
         if job.sequence.is_none() {
             // Even a blank test image must exercise the recognizer and dictionary.
@@ -400,29 +413,49 @@ impl Engine {
         let stride = w.max(320);
         let pixels = resize(frame, area, w, 48, stride, direction);
         self.runtime
-            .infer(false, pixels, stride, 48, self.dict.len(), |scores| {
-                self.decode(scores, width, height)
-            })
+            .infer(
+                false,
+                pixels,
+                stride,
+                48,
+                self.dict.len(),
+                |scores, input| self.decode(scores, width, height, input, stride),
+            )
             .map_err(|_| "识别模型与字典不匹配")
     }
 
-    fn decode(&self, scores: &[f32], width: usize, height: usize) -> Prediction {
+    fn decode(
+        &self,
+        scores: &[f32],
+        width: usize,
+        height: usize,
+        input: &[f32],
+        stride: usize,
+    ) -> Prediction {
         let mut text = String::new();
         let (mut prev, mut count, mut confidence) = (0, 0, 0.);
-        for row in scores.chunks_exact(self.dict.len()) {
+        let steps = scores.chunks_exact(self.dict.len());
+        let count_steps = steps.len();
+        for (step, row) in steps.enumerate() {
             let mut best = 0;
             for (i, &p) in row.iter().enumerate() {
                 if p > row[best] {
                     best = i;
                 }
             }
+            let (best, score) = resolve_jing(row, best, self.jing);
             if best != 0 && best != prev {
+                let symbol = &self.dict[best];
+                let degree = symbol == "C"
+                    && text.ends_with(|c: char| c.is_ascii_digit())
+                    && has_degree_mark(input, stride, (2 * step + 1) * stride / (2 * count_steps));
                 append_symbol(
                     &mut text,
-                    &self.dict[best],
+                    symbol,
                     self.celsius.map_or(0., |id| row[id]),
+                    degree,
                 );
-                confidence += row[best];
+                confidence += score;
                 count += 1;
             }
             prev = best;
@@ -442,10 +475,83 @@ impl Engine {
     }
 }
 
-fn append_symbol(text: &mut String, symbol: &str, celsius_score: f32) {
-    // A tiny degree mark may look like noise. Require a near-tied model
-    // prediction and a signed number, not just the letter after a digit.
-    if symbol == "C" && celsius_score >= 0.4 && ends_with_signed_number(text) {
+// PP-OCR can split one glyph's probability between 净 and 凈. Resolve the
+// competing forms before CTC repeat suppression, leaving 淨 and 浄 alone.
+fn resolve_jing(row: &[f32], best: usize, pair: Option<(usize, usize)>) -> (usize, f32) {
+    if let Some((standard, variant)) = pair {
+        let combined = row[standard] + row[variant];
+        // Prefer the common form only if the pair dominates the alternatives
+        // and the standard form has support of its own.
+        if (best == standard || best == variant) && combined >= 0.90 && row[standard] >= 0.05 {
+            return (standard, combined);
+        }
+    }
+    (best, row[best])
+}
+
+// Check the upright 48-pixel recognition input immediately before a C.
+// A degree sign is a separate, hollow, roughly square superscript. A full
+// height digit, baseline punctuation or the two dots of a colon must not match.
+fn has_degree_mark(input: &[f32], stride: usize, center: usize) -> bool {
+    let left = center.saturating_sub(38);
+    let right = (center + 4).min(stride);
+    let plane = stride * 48;
+    let gray = |x, y| {
+        let i: usize = y * stride + x;
+        (input[i] + 2. * input[plane + i] + input[2 * plane + i]) * 0.25
+    };
+    let (mut lo, mut hi) = (1f32, -1f32);
+    let mut bg = 0.;
+    for x in left..right {
+        bg += gray(x, 1);
+        for y in 2..45 {
+            let v = gray(x, y);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    if hi - lo < 0.2 {
+        return false;
+    }
+    let mid = (hi + lo) * 0.5;
+    let dark = bg > mid * (right - left) as f32;
+    let ink = |x, y| (gray(x, y) < mid) == dark;
+    let (mut start, mut top, mut bottom) = (left, 48, 0);
+    for x in left..right {
+        let mut blank = true;
+        for y in 2..45 {
+            if ink(x, y) {
+                top = top.min(y);
+                bottom = bottom.max(y);
+                blank = false;
+            }
+        }
+        if !blank {
+            continue;
+        }
+        let w = x - start;
+        if start > left && (5..=18).contains(&w) && bottom <= 26 && top < bottom {
+            let h = bottom + 1 - top;
+            let (cx, cy) = (start + w / 2, top + h / 2);
+            if w.abs_diff(h) <= w / 3
+                && !ink(cx, cy)
+                && (top..cy).any(|y| ink(cx, y))
+                && (cy + 1..=bottom).any(|y| ink(cx, y))
+                && (start..cx).any(|u| ink(u, cy))
+                && (cx + 1..x).any(|u| ink(u, cy))
+            {
+                return true;
+            }
+        }
+        (start, top, bottom) = (x + 1, 48, 0);
+    }
+    false
+}
+
+fn append_symbol(text: &mut String, symbol: &str, celsius_score: f32, degree: bool) {
+    // Without a visible ring, only accept a near-tied model prediction
+    // for a signed number. Leave ordinary alphanumeric codes intact.
+    if symbol == "C" && (degree || (celsius_score >= 0.4 && ends_with_signed_number(text))) {
         text.push('℃');
         return;
     }
@@ -529,6 +635,44 @@ fn separator(layout: u16, last: Region, next: Region, text: &str, line: &str) ->
 }
 
 #[test]
+fn ocr_competing_jing_forms_share_one_ctc_label() {
+    let pair = Some((1, 2));
+    let ambiguous = [0., 0.31, 0.69, 0.];
+    assert_eq!(resolve_jing(&ambiguous, 2, pair), (1, 1.));
+    assert_eq!(resolve_jing(&[0., 0.08, 0.92, 0.], 2, pair), (1, 1.));
+    assert_eq!(resolve_jing(&[0., 0.1, 0.6, 0.3], 2, pair), (2, 0.6));
+    assert_eq!(resolve_jing(&[0., 0.69, 0.31, 0.], 1, pair), (1, 1.));
+    assert_eq!(resolve_jing(&[0., 0.01, 0.99, 0.], 2, pair), (2, 0.99));
+    assert_eq!(resolve_jing(&[0., 0.2, 0.1, 0.7], 3, pair), (3, 0.7));
+    assert_eq!(resolve_jing(&ambiguous, 2, None), (2, 0.69));
+}
+
+#[test]
+fn ocr_degree_mark_distinguishes_rings_from_digits_and_punctuation() {
+    let stride = 96;
+    let sample = |y: i32, filled: bool, inverted: bool| {
+        let mut input = vec![0.; 3 * 48 * stride];
+        for (i, v) in input.iter_mut().enumerate() {
+            let col = (i % stride) as i32;
+            let row = ((i / stride) % 48) as i32;
+            let radius = (col - 42).pow(2) + (row - y).pow(2);
+            let mark = radius <= 36 && (filled || radius >= 12);
+            let stroke = (col == 28 || col == 54) && (6..=38).contains(&row);
+            *v = if (mark || stroke) ^ inverted { -1. } else { 1. };
+        }
+        has_degree_mark(&input, stride, 60)
+    };
+    for inverted in [false, true] {
+        assert!(sample(12, false, inverted));
+        assert!(!sample(12, true, inverted));
+        assert!(!sample(30, false, inverted));
+    }
+    let mut value = String::from("25");
+    append_symbol(&mut value, "C", 0.12, true);
+    assert_eq!(value, "25℃");
+}
+
+#[test]
 fn ocr_temperature_uses_model_evidence_and_preserves_codes() {
     for (prefix, symbol, score, expected) in [
         ("温度-12.5", "C", 0.45, "温度-12.5℃"),
@@ -540,7 +684,7 @@ fn ocr_temperature_uses_model_evidence_and_preserves_codes() {
         ("12°", "℉", 0., "12℉"),
     ] {
         let mut text = prefix.to_owned();
-        append_symbol(&mut text, symbol, score);
+        append_symbol(&mut text, symbol, score, false);
         assert_eq!(text, expected);
     }
 }
@@ -568,6 +712,14 @@ fn ocr_fragmented_short_line_must_fill_the_selection() {
         },
     ];
     assert!(is_fragmented_line(full, &parts));
+    let middle = Region {
+        x: 1,
+        y: 24,
+        w: 48,
+        h: 65,
+    };
+    assert!(is_fragmented_line(full, &[middle]));
+    assert!(!is_fragmented_line(full, &[Region { h: 93, ..middle }]));
     parts[1].h = 20;
     assert!(!is_fragmented_line(full, &parts));
     parts[1] = Region {

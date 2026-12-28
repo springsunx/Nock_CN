@@ -646,11 +646,13 @@ fn window_on_screen(window: RECT, screen: RECT) -> Option<RECT> {
         bottom: r.bottom - screen.top,
     })
 }
-fn screen_picker(monitor: &sys::Monitor) -> Option<Picker> {
+fn screen_picker(monitor: &sys::Monitor, mode: CaptureMode) -> Option<Picker> {
     let bounds = monitor.rect;
     let frame = Frame::desktop(bounds)?;
     let mut windows = Vec::<RECT>::new();
-    unsafe { let _ = EnumWindows(Some(windows_above), LPARAM(&mut windows as *mut _ as isize)); }
+    if mode == CaptureMode::Region {
+        unsafe { let _ = EnumWindows(Some(windows_above), LPARAM(&mut windows as *mut _ as isize)); }
+    }
     let windows = windows.into_iter().filter_map(|r| window_on_screen(r, bounds)).collect();
     Some(Picker::new(frame, windows, monitor.scale))
 }
@@ -658,7 +660,7 @@ fn capture(keys: Option<&picker::PickerKeys>, monitor: sys::Monitor) -> std::res
     let Some(keys) = keys else {
         return Frame::desktop(monitor.rect).map(Some).ok_or(());
     };
-    let picker = screen_picker(&monitor).ok_or(())?;
+    let picker = screen_picker(&monitor, keys.mode).ok_or(())?;
     Ok(unsafe { picker.pick(monitor.rect, keys) })
 }
 

@@ -3,15 +3,19 @@
 //! The selection/placement rules are reused with Nock's Direct2D renderer.
 use super::*;
 
+#[path = "capture_cursor.rs"]
+mod cursor;
+use cursor::Crosshair;
+
 const HINT: &str = "移动鼠标切换屏幕 · 拖动框选或单击窗口 · Enter 截取本屏 · Esc";
-const OCR_HINT: &str = "移动鼠标切换屏幕 · 拖动框选或单击窗口 · Esc 取消";
+const OCR_HINT: &str = "移动鼠标切换屏幕 · 拖动框选 · Esc 或右键取消";
 
 // A topmost window with mouse capture is not necessarily the foreground
 // keyboard window. Bind only these two keys to the short-lived picker thread.
 const CANCEL_KEY: i32 = 0x4E01;
 const SCREEN_KEY: i32 = 0x4E02;
 pub(super) struct PickerKeys {
-    mode: CaptureMode,
+    pub(super) mode: CaptureMode,
     cancel: bool,
     screen: bool,
 }
@@ -56,6 +60,7 @@ impl Drop for PickerKeys {
 
 pub(super) struct Picker {
     mode: CaptureMode,
+    crosshair: Option<Crosshair>,
     canvas: Option<Canvas>,
     frame: Frame,
     windows: Vec<RECT>,
@@ -81,6 +86,7 @@ impl Picker {
     pub(super) fn new(frame: Frame, windows: Vec<RECT>, scale: f32) -> Self {
         Self {
             mode: CaptureMode::Region,
+            crosshair: None,
             canvas: None,
             frame,
             windows,
@@ -100,6 +106,13 @@ impl Picker {
             bottom: self.frame.h,
         }
     }
+    fn set_crosshair(&mut self, fallback: HCURSOR) {
+        // The class is reused between captures. Keep the DPI-specific cursor
+        // on this picker, and deselect the previous cursor before dropping it.
+        let next = Crosshair::new(self.scale);
+        unsafe { SetCursor(Some(next.as_ref().map_or(fallback, |c| c.0))); }
+        self.crosshair = next;
+    }
     pub(super) fn at(&mut self, p: POINT) -> Option<RECT> {
         // Until the drag threshold is crossed, keep the same hover target and
         // shade. Once crossed, moving back to the origin must not select a window.
@@ -112,6 +125,10 @@ impl Picker {
             r.right += 1;
             r.bottom += 1;
             return bounded(r, self.bounds());
+        }
+        // OCR waits for a drag. Neither hovering nor a click selects pixels.
+        if self.mode == CaptureMode::Ocr {
+            return None;
         }
         let p = self.origin.unwrap_or(p);
         self.windows
@@ -149,8 +166,8 @@ impl Picker {
         g.begin(self.frame.w, self.frame.h)?;
         g.draw_bitmap(&canvas.picture, full, 0., 1.);
         g.fill_rrect(full, 0., Color(0., 0., 0., 0.46));
+        let scale = self.scale;
         if let Some(area) = self.area {
-            let scale = self.scale;
             let selected = Rect::new(
                 area.left as f32,
                 area.top as f32,
@@ -183,26 +200,25 @@ impl Picker {
                 self.bounds(),
             );
             smooth_pill(g, &size, label, scale);
-            if !self.dragging {
-                let screen = self.bounds();
-                let hint = if self.mode == CaptureMode::Ocr { OCR_HINT } else { HINT };
-                let width =
-                    (g.text_width(hint, &g.fonts.small) * scale + 36. * scale).ceil() as i32;
-                let width = width.min((screen.right - screen.left - 16).max(1));
-                let left = screen.left + (screen.right - screen.left - width) / 2;
-                let top = screen.top + ((screen.bottom - screen.top) as f32 * 0.82) as i32;
-                smooth_pill(
-                    g,
-                    hint,
-                    RECT {
-                        left,
-                        top,
-                        right: left + width,
-                        bottom: (top + (32. * scale) as i32).min(screen.bottom),
-                    },
-                    scale,
-                );
-            }
+        }
+        if !self.dragging {
+            let screen = self.bounds();
+            let hint = if self.mode == CaptureMode::Ocr { OCR_HINT } else { HINT };
+            let width = (g.text_width(hint, &g.fonts.small) * scale + 36. * scale).ceil() as i32;
+            let width = width.min((screen.right - screen.left - 16).max(1));
+            let left = screen.left + (screen.right - screen.left - width) / 2;
+            let top = screen.top + ((screen.bottom - screen.top) as f32 * 0.82) as i32;
+            smooth_pill(
+                g,
+                hint,
+                RECT {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: (top + (32. * scale) as i32).min(screen.bottom),
+                },
+                scale,
+            );
         }
         g.end()?;
         g.blit(dc, self.frame.w, self.frame.h);
@@ -211,9 +227,10 @@ impl Picker {
     // Only one overlay exists. Capture the destination while the overlay is
     // still on the old screen, so the mask cannot enter the new image.
     fn follow_cursor(&mut self, bounds: &mut RECT, pt: POINT) -> Option<bool> {
+        let mode = self.mode;
         self.follow_with(bounds, pt, || {
             let monitor = sys::monitor_at_point(pt.x, pt.y)?;
-            Some((monitor.rect, screen_picker(&monitor)?))
+            Some((monitor.rect, screen_picker(&monitor, mode)?))
         })
     }
 
@@ -234,6 +251,7 @@ impl Picker {
         self.canvas = None;
         next.mode = self.mode;
         next.canvas = Some(Canvas::new(&next.frame).ok()?);
+        next.crosshair = self.crosshair.take();
         *bounds = rect;
         next.area = next.at(local_point(pt, *bounds));
         *self = next;
@@ -286,7 +304,7 @@ impl Picker {
         let _ = SetFocus(Some(hwnd));
         // Receive moves over other monitors without a global hook or polling.
         SetCapture(hwnd);
-        SetCursor(Some(wc.hCursor));
+        self.set_crosshair(wc.hCursor);
         let mut msg = MSG::default();
         while !self.finished && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             // A synchronous focus/capture change can cancel us inside GetMessage.
@@ -300,6 +318,7 @@ impl Picker {
                 }
                 match self.follow_cursor(&mut bounds, pt) {
                     Some(true) => {
+                        self.set_crosshair(wc.hCursor);
                         if SetWindowPos(hwnd, None, bounds.left, bounds.top, self.frame.w, self.frame.h,
                             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS).is_err() {
                             self.cancel();
@@ -407,6 +426,13 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM)
     };
     match m {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_SETCURSOR => {
+            if let Some(cursor) = &picker.crosshair {
+                SetCursor(Some(cursor.0));
+                return LRESULT(1);
+            }
+            return DefWindowProcW(h, m, w, l);
+        }
         WM_PAINT => picker.paint(h),
         WM_MOUSEMOVE | WM_LBUTTONDOWN => {
             if m == WM_LBUTTONDOWN {
@@ -543,6 +569,21 @@ mod tests {
         assert!(p.brighten(p.bounds()));
     }
     #[test]
+    fn ocr_waits_for_a_drag_over_windows_and_desktop() {
+        let mut p = picker();
+        p.mode = CaptureMode::Ocr;
+        for point in [POINT { x: 150, y: 150 }, POINT { x: 600, y: 40 }] {
+            assert_eq!(p.at(point), None);
+            p.origin = Some(point);
+            assert_eq!(p.at(point), None);
+            assert_eq!(p.at(POINT { x: point.x + 3, y: point.y - 2 }), None);
+            p.origin = None;
+        }
+        p.origin = Some(POINT { x: 150, y: 150 });
+        assert_eq!(p.at(POINT { x: 130, y: 140 }),
+            Some(RECT { left: 130, top: 140, right: 151, bottom: 151 }));
+    }
+    #[test]
     fn pixelperch_click_drag_edges_and_size_label_rules() {
         let mut p = picker();
         assert_eq!(p.at(POINT { x: 150, y: 150 }), Some(p.windows[0]));
@@ -600,7 +641,7 @@ mod tests {
         assert_eq!(p.follow_with(&mut bounds, b, || {
             Some((left, Picker::new(Frame::new(600, 400)?, vec![], 1.5)))
         }), Some(true));
-        assert_eq!((bounds, p.scale, p.area), (left, 1.5, Some(p.bounds())));
+        assert_eq!((bounds, p.scale, p.area), (left, 1.5, None));
         assert!(p.mode == CaptureMode::Ocr);
         p.origin = Some(local_point(b, bounds));
         assert_eq!(p.follow_with(&mut bounds, a, || panic!("drag in progress")), Some(false));
@@ -622,7 +663,7 @@ mod tests {
             assert!(monitors.len() >= 2, "requires two displays");
             let (a, b) = (&monitors[0], &monitors[1]);
             let mut bounds = a.rect;
-            let mut p = screen_picker(a).unwrap();
+            let mut p = screen_picker(a, CaptureMode::Region).unwrap();
             let pt_a = POINT { x: a.rect.left + 20, y: a.rect.top + 30 };
             let pt_b = POINT { x: b.rect.left + 60, y: b.rect.top + 70 };
             assert_eq!(p.follow_cursor(&mut bounds, pt_a), Some(false));
@@ -771,6 +812,18 @@ mod tests {
             proc(hwnd, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
             assert!(!p.finished);
             assert_eq!(p.area, previous);
+            let point = |x: isize, y: isize| LPARAM(x | (y << 16));
+            for pos in [point(50, 50), point(400, 350)] {
+                proc(hwnd, WM_LBUTTONDOWN, WPARAM(0), pos);
+                proc(hwnd, WM_LBUTTONUP, WPARAM(0), pos);
+                assert!(!p.finished && p.area.is_none() && p.origin.is_none());
+            }
+            proc(hwnd, WM_LBUTTONDOWN, WPARAM(0), point(50, 50));
+            proc(hwnd, WM_LBUTTONUP, WPARAM(0), point(100, 90));
+            assert!(p.finished);
+            assert_eq!(p.area, Some(RECT { left: 50, top: 50, right: 101, bottom: 91 }));
+            p.finished = false;
+            p.dragging = false;
             p.mode = CaptureMode::Region;
             proc(hwnd, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
             assert!(p.finished);

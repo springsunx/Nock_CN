@@ -767,6 +767,7 @@ pub struct App {
     pub desktop_feedback: String,
     desktop_undo: Vec<desktop_layout::Undo>,
     desktop_layouts: Vec<desktop_layout::Undo>,
+    desktop_exit: Option<desktop_layout::Display>,
     desktop_watch: Option<desktop_layout::RefreshWatch>,
     desktop_job: Option<Receiver<desktop_layout::Finished>>,
     pub status_options: bool,
@@ -1007,6 +1008,7 @@ impl App {
             desktop_feedback: String::new(),
             desktop_undo: Vec::new(),
             desktop_layouts: Vec::new(),
+            desktop_exit: None,
             desktop_watch: None,
             desktop_job: None,
             status_options: false,
@@ -2939,13 +2941,22 @@ impl App {
         let Some(job) = self.desktop_job.take() else { return };
         self.desktop_feedback = match job.try_recv() {
             Ok(desktop_layout::Finished::Arranged(count, undo)) => {
+                self.desktop_exit = Some(undo.display.clone());
                 self.desktop_undo.retain(|saved| !saved.display.same_device(&undo.display));
                 self.remember_desktop_layout(undo.clone());
                 self.desktop_undo.push(undo);
                 if count == 0 { "已切换为手动排列".into() } else { format!("已整理 {count} 个图标") }
             }
+            Ok(desktop_layout::Finished::Confirmed(layout)) => {
+                self.desktop_exit = Some(layout.display.clone());
+                if !self.desktop_layouts.iter().any(|old| old.same_target(&layout)) {
+                    self.remember_desktop_layout(layout);
+                }
+                "当前屏幕图标已在目标位置".into()
+            }
             Ok(desktop_layout::Finished::Unchanged) => "当前屏幕图标已在目标位置".into(),
             Ok(desktop_layout::Finished::Restored(layout)) => {
+                self.desktop_exit = None;
                 self.desktop_undo.retain(|saved| !saved.display.same_device(&layout.display));
                 self.remember_desktop_layout(layout);
                 "已恢复整理前的位置".into()
@@ -2967,6 +2978,15 @@ impl App {
             self.desktop_watch = desktop_layout::RefreshWatch::new(layout.view, self.hwnd);
         }
         self.desktop_layouts.push(layout);
+    }
+
+    pub(crate) fn desktop_on_exit(&self) -> Option<desktop_layout::Undo> {
+        if self.desktop_busy() || self.fs_hidden || !(self.cfg.top_bar || self.cfg.reserve_space) {
+            return None;
+        }
+        let display = desktop_layout::Display::at_window(self.hwnd)?;
+        if self.desktop_exit.as_ref() != Some(&display) { return None; }
+        self.desktop_layouts.iter().find(|saved| saved.display == display).cloned()
     }
 
     pub(crate) fn on_desktop_view_refresh(&self) {

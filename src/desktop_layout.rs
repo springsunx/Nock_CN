@@ -129,6 +129,17 @@ pub(crate) struct Undo {
 }
 
 impl Undo {
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        self.display == other.display && self.view == other.view && self.origin == other.origin
+            && self.spacing == other.spacing && self.after == other.after
+    }
+
+    fn matches_before_exit(&self, current: &Snapshot) -> bool {
+        current.flags & FWF_AUTOARRANGE.0 as u32 == 0 && current.sort.is_empty()
+            && self.origin == current.origin && self.spacing == current.spacing
+            && current.matches_positions(&self.after)
+    }
+
     // The appbar can change both the top margin and Explorer's row height.
     // Only project known grid cells when the monitor and other edges match.
     fn align_to(&mut self, display: &Display, current: &Snapshot) -> bool {
@@ -196,8 +207,86 @@ impl Undo {
     }
 }
 
+// Explorer can present a different layout after the appbar is removed. Only
+// bridge that transition for a layout explicitly requested in this session.
+// Never keep a persisted list of desktop paths or reapply positions at startup.
+struct ExitLayout {
+    layout: Undo,
+    flags: u32,
+}
+
+impl ExitLayout {
+    fn capture(mut layout: Undo) -> LayoutResult<Self> {
+        let desktop = Desktop::open()?;
+        let current = desktop.read(false)?;
+        if layout.view == 0 || desktop.view_id() != layout.view || !layout.display.unchanged()
+            || !layout.matches_before_exit(&current) {
+            return Err(CHANGED);
+        }
+        // Only the current layout needs to fit the new grid, not the undo positions.
+        layout.before.clear();
+        Ok(Self { layout, flags: current.flags })
+    }
+
+    fn target(&self, display: &Display, current: &Snapshot) -> LayoutResult<Positions> {
+        let old = &self.layout;
+        if !display.same_except_top(&old.display) || display.work.top >= old.display.work.top
+            || current.origin != old.origin {
+            return Err(CHANGED);
+        }
+        if current.flags != self.flags || !current.sort.is_empty() {
+            return Err(CHANGED);
+        }
+        if current.icons.len() != old.after.len() { return Err(CHANGED); }
+        for icon in &current.icons {
+            let &p = old.after.get(&icon.id).ok_or(CHANGED)?;
+            let here = contains(display.bounds, current.screen(p));
+            if here != contains(display.bounds, current.screen(icon.position))
+                || (!here && icon.position != p) { return Err(CHANGED); }
+        }
+        let mut mapped = old.clone();
+        if current.flags & FWF_SNAPTOGRID.0 as u32 != 0 {
+            if !mapped.align_to(display, current) { return Err(CHANGED); }
+        } else if current.spacing != old.spacing {
+            return Err(CHANGED);
+        }
+        Ok(mapped.after)
+    }
+
+    fn finish(self) -> LayoutResult<()> {
+        // Work area and icon positions are published separately. Wait for two
+        // matching samples, then use the normal verified write and rollback.
+        let desktop = Desktop::open()?;
+        let mut previous: Option<(Display, Snapshot)> = None;
+        for wait in [200, 180, 240, 300] {
+            std::thread::sleep(Duration::from_millis(wait));
+            if desktop.view_id() != self.layout.view { return Err(CHANGED); }
+            let display = self.layout.display.current().ok_or(CHANGED)?;
+            if display == self.layout.display { previous = None; continue; }
+            let current = desktop.read(false)?;
+            let before = current.positions();
+            if !previous.as_ref().is_some_and(|(last, snapshot)| {
+                last == &display && same_view(snapshot, &current) && snapshot.matches_positions(&before)
+            }) {
+                previous = Some((display, current));
+                continue;
+            }
+            let target = self.target(&display, &current)?;
+            return commit_positions(&desktop, &current, &before, &target, &[], || display.unchanged());
+        }
+        Err(CHANGED)
+    }
+}
+
+pub(crate) fn close_with_layout(layout: Option<Undo>, close: impl FnOnce()) {
+    let pending = layout.and_then(|layout| ExitLayout::capture(layout).ok());
+    close();
+    if let Some(plan) = pending { let _ = plan.finish(); }
+}
+
 pub(crate) enum Finished {
     Arranged(usize, Undo),
+    Confirmed(Undo),
     Unchanged,
     Restored(Undo),
     RefreshChecked,
@@ -283,6 +372,11 @@ struct Snapshot {
 impl Snapshot {
     fn positions(&self) -> Positions {
         self.icons.iter().map(|icon| (icon.id.clone(), icon.position)).collect()
+    }
+
+    fn matches_positions(&self, positions: &Positions) -> bool {
+        self.icons.len() == positions.len()
+            && self.icons.iter().all(|icon| positions.get(&icon.id) == Some(&icon.position))
     }
 
     fn screen(&self, local: POINT) -> POINT {
@@ -454,11 +548,15 @@ fn run(display: &Display, mut undo: Option<Undo>) -> LayoutResult<Finished> {
         saved.view = desktop.view_id();
         return Ok(Finished::Restored(saved));
     }
-    if changed == 0 && initial.sort.is_empty() { return Ok(Finished::Unchanged); }
-    Ok(Finished::Arranged(changed, Undo {
+    let layout = Undo {
         display: display.clone(), view: desktop.view_id(), sort_before: initial.sort, before, after: desired,
         origin: initial.origin, spacing: initial.spacing,
-    }))
+    };
+    if changed == 0 && layout.sort_before.is_empty() {
+        Ok(Finished::Confirmed(layout))
+    } else {
+        Ok(Finished::Arranged(changed, layout))
+    }
 }
 
 fn commit_positions(
@@ -466,7 +564,7 @@ fn commit_positions(
     target_sort: &[SORTCOLUMN], unchanged: impl Fn() -> bool,
 ) -> LayoutResult<()> {
     let checked = desktop.read(false)?;
-    if !unchanged() || !same_view(initial, &checked) || checked.positions() != *before { return Err(CHANGED); }
+    if !unchanged() || !same_view(initial, &checked) || !checked.matches_positions(before) { return Err(CHANGED); }
     let sort_changed = initial.sort != target_sort;
     if before == desired && !sort_changed { return desktop.save(); }
 
@@ -518,7 +616,7 @@ fn verified(desktop: &Desktop, original: &Snapshot, desired: &Positions) -> bool
     let mut matched = false;
     for wait in [0, 240, 120] {
         if wait != 0 { std::thread::sleep(Duration::from_millis(wait)); }
-        let correct = desktop.read(false).is_ok_and(|after| same_view(original, &after) && after.positions() == *desired);
+        let correct = desktop.read(false).is_ok_and(|after| same_view(original, &after) && after.matches_positions(desired));
         if matched && correct { return true; }
         matched = correct;
     }
@@ -680,6 +778,67 @@ mod tests {
             assert_eq!(grid_spacing(point(76, logical), 120, 96, &icons), point(76, logical));
             assert_eq!(grid_spacing(point(95, reported), 120, 96, &icons[..1]), point(95, reported));
         }
+    }
+
+    #[test]
+    fn exit_projects_the_confirmed_layout_onto_the_larger_work_area() {
+        let (mut display, mut snapshot) = fixture(400, 4, vec![
+            sample("link", Kind::Shortcut, point(0, 32)),
+            sample("folder", Kind::Folder, point(300, 130)),
+            sample("other", Kind::System, point(470, 100)),
+        ]);
+        display.work.top = 30;
+        snapshot.spacing = point(100, 98);
+        snapshot.flags = FWF_SNAPTOGRID.0 as u32;
+        let layout = Undo {
+            display: display.clone(), view: 1, sort_before: vec![], before: Positions::new(),
+            after: snapshot.positions(), origin: snapshot.origin, spacing: snapshot.spacing,
+        };
+        assert!(layout.matches_before_exit(&snapshot));
+        snapshot.icons[0].position.x = 100;
+        assert!(!layout.matches_before_exit(&snapshot));
+        snapshot.icons[0].position.x = 0;
+        snapshot.flags |= FWF_AUTOARRANGE.0 as u32;
+        assert!(!layout.matches_before_exit(&snapshot));
+        snapshot.flags = FWF_SNAPTOGRID.0 as u32;
+        let pending = ExitLayout { layout, flags: snapshot.flags };
+        assert!(pending.target(&display, &snapshot).is_err());
+        display.work.top = 0;
+        snapshot.spacing.y = 100;
+        snapshot.icons[0].position = point(0, 102);
+        snapshot.icons[1].position = point(0, 2);
+        let target = pending.target(&display, &snapshot).unwrap();
+        assert_eq!(target["link"], point(0, 2));
+        assert_eq!(target["folder"], point(300, 102));
+        assert_eq!(target["other"], point(470, 100));
+        snapshot.sort.push(SORTCOLUMN::default());
+        assert!(pending.target(&display, &snapshot).is_err());
+        snapshot.sort.clear();
+        snapshot.icons[2].position.x += 20;
+        assert!(pending.target(&display, &snapshot).is_err());
+        snapshot.icons.pop();
+        assert!(pending.target(&display, &snapshot).is_err());
+    }
+
+    #[test]
+    fn exit_preserves_free_positions_and_rejects_changed_geometry() {
+        let (mut display, mut snapshot) = fixture(400, 4, vec![
+            sample("link", Kind::Shortcut, point(7, 78)),
+        ]);
+        display.work.top = 30;
+        let layout = Undo {
+            display: display.clone(), view: 1, sort_before: vec![], before: Positions::new(),
+            after: snapshot.positions(), origin: snapshot.origin, spacing: snapshot.spacing,
+        };
+        let pending = ExitLayout { layout, flags: snapshot.flags };
+        display.work.top = 0;
+        snapshot.icons[0].position = point(0, 0);
+        assert_eq!(pending.target(&display, &snapshot).unwrap()["link"], point(7, 78));
+        display.work.bottom -= 1;
+        assert!(pending.target(&display, &snapshot).is_err());
+        display.work.bottom += 1;
+        snapshot.spacing.x += 1;
+        assert!(pending.target(&display, &snapshot).is_err());
     }
 
     #[test]
