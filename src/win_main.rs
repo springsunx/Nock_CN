@@ -207,7 +207,8 @@ fn main() -> Result<()> {
             a.sync_preview_hook();
             a.start_usage();
             a.sync_notice_sources();
-            a.cfg.shortcuts.register(hwnd);
+            a.cfg.shortcuts.register(hwnd, a.cfg.ocr_ready);
+            options::resume_ocr(a);
         }
         let _ = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -440,6 +441,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == app::WM_PREVIEW_COPY => a.on_preview_copy_ready(),
         m if m == app::WM_PREVIEW_NAV => a.on_preview_nav_ready(),
         m if m == app::WM_RICH_CLIPBOARD => a.on_rich_clipboard_ready(),
+        m if m == app::WM_OCR_READY => a.on_ocr_ready(),
         m if m == app::WM_PICTURE_PASTE => a.on_picture_paste_ready(),
         m if m == app::WM_CONTROLS_READY => a.on_controls_ready(),
         m if m == desktop_layout::WM_FINISHED => a.on_desktop_layout(),
@@ -629,6 +631,8 @@ mod tests {
             ("preview copy", app::WM_PREVIEW_COPY),
             ("preview initials", app::WM_PREVIEW_NAV),
             ("rich clipboard", app::WM_RICH_CLIPBOARD),
+            ("ocr", app::WM_OCR_READY),
+            ("ocr download", options::WM_OCR_DOWNLOAD),
             ("picture paste", app::WM_PICTURE_PASTE),
             ("controls", app::WM_CONTROLS_READY),
             ("notices", notice::sources::WM_NOTICE),

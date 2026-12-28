@@ -82,16 +82,6 @@ impl Options {
             MUTED,
         );
         g.fill_rrect(toggle, 14., GROUP);
-        if cfg.top_bar {
-            self.draw_hit(
-                Action::Toggle(Switch::Lyrics),
-                toggle,
-                hits,
-                true,
-                accent,
-                false,
-            );
-        }
         let ink = if cfg.top_bar { TEXT } else { MUTED.fade(0.55) };
         g.text(
             "显示歌词",
@@ -111,19 +101,17 @@ impl Options {
             MUTED.fade(if cfg.top_bar { 1. } else { 0.6 }),
             Align::Left,
         );
+        let row = Rect::new(toggle.x + 12., toggle.y, toggle.w - 24., toggle.h);
         if cfg.top_bar {
-            paint_switch(
-                g,
-                Rect::new(toggle.x + 12., toggle.y, toggle.w - 24., toggle.h),
-                if cfg.top_bar {
-                    accent
-                } else {
-                    accent.fade(0.4)
-                },
+            self.draw_switch(
+                row,
+                Some(Action::Toggle(Switch::Lyrics)),
                 cfg.lyrics_enabled,
+                accent,
+                hits,
             );
         } else {
-            let r = Rect::new(toggle.x + toggle.w - 46., toggle.cy() - 9., 34., 18.);
+            let r = switch_rect(row);
             g.fill_rrect(r, 9., MUTED.fade(0.18));
             g.fill_circle(r.x + 9., r.cy(), 5.5, MUTED.fade(0.4));
         }
@@ -246,17 +234,13 @@ impl Options {
         );
         let compact = r.w < 300.;
         let toggle = Rect::new(r.x + 25., r.y, 36., r.h);
-        if !ghost {
-            self.draw_hit(
-                Action::SourceToggle(index),
-                toggle,
-                hits,
-                true,
-                accent,
-                false,
-            );
-        }
-        paint_switch(g, toggle, accent, source.enabled);
+        self.draw_switch(
+            toggle,
+            (!ghost).then_some(Action::SourceToggle(index)),
+            source.enabled,
+            accent,
+            hits,
+        );
         let left = 70.;
         let text = Rect::new(
             r.x + left,
@@ -754,6 +738,7 @@ mod tests {
         app.mstate.has_session = true;
         app.mstate.title = "Candidates".into();
         app.mstate.artist = "Tester".into();
+        app.media_volume = Some((0.65, false));
         app.mstate.dur_ticks = 1_000_000_000;
         app.mstate.track_gen = 1;
         app.page = Page::Media;
@@ -792,6 +777,10 @@ mod tests {
             .unwrap()
             .r;
         assert!(next.x + next.w < prev.x);
+        let play = app.hits.iter().find(|h| h.act == crate::app::Act::PlayPause).unwrap().r;
+        let mute = app.hits.iter().find(|h| h.act == crate::app::Act::MediaMute).unwrap().r;
+        assert_eq!(play.cx() - (next.x + next.w), mute.x - 4. - play.cx());
+        crate::app::panel_layout_tests::snapshot(&app, "lyrics-playback");
         app.mstate.audiobook = Some(crate::media::AudiobookControls { previous: true, next: true });
         app.mstate.can_prev = true;
         app.mstate.can_next = true;

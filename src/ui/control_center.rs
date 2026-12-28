@@ -30,7 +30,7 @@ fn title(a: &App, ca: f32, y: f32, text: &str) {
         text,
         Rect::new(20., y, 320., 20.),
         &a.gfx.fonts.menu,
-        T1.fade(ca),
+        SECONDARY.fade(ca),
         Align::Left,
     );
 }
@@ -108,201 +108,246 @@ fn enabled(a: &App, card: ControlCard) -> bool {
     }
 }
 
-fn detail(a: &App, card: ControlCard) -> String {
-    if a.controls.feedback_card == Some(card) && !a.controls.feedback.is_empty() {
-        return a.controls.feedback.clone();
-    }
-    match card {
-        ControlCard::ShowDesktop => "最小化所有窗口".into(),
-        ControlCard::Topmost => a
-            .controls
-            .window
-            .as_ref()
-            .and_then(|w| {
-                w.topmost()
-                    .map(|on| format!("{} · {}", w.title, if on { "已置顶" } else { "未置顶" }))
-            })
-            .unwrap_or_else(|| "请先选择工作窗口".into()),
-        ControlCard::Desktop => {
-            if a.desktop_feedback.is_empty() {
-                "整理当前屏幕".into()
-            } else {
-                a.desktop_feedback.clone()
-            }
-        }
-        ControlCard::Recycle => if a.recycle_emptying() {
-            "正在清理，请稍候"
-        } else if a.recycle_busy() {
-            "正在查询回收站"
+fn shortcut(g: &Gfx, ca: f32, key: &str, area: Rect) {
+    let width = g.text_width(key, &g.fonts.tiny).ceil() + 2.;
+    let scale = (area.w / width).min(1.);
+    let bounds = Rect::new(area.cx() - width / 2., area.y, width, area.h);
+    g.scaled(area.cx(), area.cy(), scale, 1., || {
+        g.text(key, bounds, &g.fonts.tiny, MUTED.fade(ca), Align::Center);
+    });
+}
+
+// One track per group of related commands, with a separate target per segment.
+fn segments(
+    a: &App,
+    ca: f32,
+    hits: &mut Vec<Hit>,
+    r: Rect,
+    items: &[(Act, char, &str)],
+    capture: bool,
+) {
+    let g = &a.gfx;
+    let accent = a.theme_color();
+    g.fill_rrect(
+        r,
+        12.,
+        if capture {
+            accent.fade(0.15 * ca)
         } else {
-            match a.recycle_available {
-                Some(true) => "清空前确认",
-                Some(false) => "回收站为空",
-                None => "暂不可用",
+            PANEL_ROW.fade(ca)
+        },
+    );
+    let w = r.w / items.len() as f32;
+    for (i, &(act, glyph, label)) in items.iter().enumerate() {
+        let cell = Rect::new(r.x + i as f32 * w, r.y, w, r.h);
+        hits.push(Hit { r: cell, act });
+        if i > 0 {
+            g.fill_rrect(
+                Rect::new(cell.x - 0.5, cell.cy() - 9., 1., 18.),
+                0.,
+                Color::white(0.10 * ca),
+            );
+        }
+        if hot(a, act) {
+            g.fill_rrect(
+                Rect::new(cell.x + 3., cell.y + 3., w - 6., cell.h - 6.),
+                9.,
+                Color::white(0.09 * ca),
+            );
+        }
+        let width = g.text_width(label, &g.fonts.tab);
+        let left = cell.cx() - (width + 24.) / 2.;
+        let mut title_y = cell.y;
+        if capture {
+            if let Some(key) = a.control_shortcut(act) {
+                title_y -= 8.;
+                shortcut(
+                    g,
+                    ca,
+                    &key,
+                    Rect::new(cell.x + 6., cell.cy() + 2., cell.w - 12., 15.),
+                );
             }
         }
-        .into(),
-        _ => String::new(),
+        let ink = if capture || hot(a, act) {
+            T1
+        } else {
+            SECONDARY
+        };
+        g.icon(
+            glyph,
+            Rect::new(left, title_y, 17., cell.h),
+            &g.fonts.icon16,
+            if capture {
+                accent.fade(ca)
+            } else {
+                ink.fade(ca)
+            },
+        );
+        g.text(
+            label,
+            Rect::new(left + 24., title_y, width + 1., cell.h),
+            &g.fonts.tab,
+            ink.fade(ca),
+            Align::Left,
+        );
     }
 }
 
 fn action_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard) {
-    let accent = a.theme_color();
-    if a.control_options {
-        custom_card(a, ca, hits, r, card);
+    if card == ControlCard::Screenshot {
+        let items = [
+            (Act::Capture(false), '\u{EF20}', "区域截图"),
+            (Act::Capture(true), '\u{E722}', "屏幕截图"),
+            (Act::ExtractText, '\u{E8C1}', "提取文字"),
+        ];
+        segments(
+            a,
+            ca,
+            hits,
+            r,
+            &items[..if a.cfg.ocr_ready { 3 } else { 2 }],
+            true,
+        );
         return;
     }
+    let g = &a.gfx;
     let d = card.definition().unwrap();
     let act = Act::ControlCard(card);
     let usable = enabled(a, card);
-    let recycle_open = card == ControlCard::Recycle;
-    if usable && card != ControlCard::Screenshot {
-        hits.push(Hit { r, act });
-    }
-    if recycle_open {
-        // The corner icon opens the Recycle Bin; clicking the card clears it.
-        // Keep this hit even when the bin is empty or busy.
-        hits.push(Hit {
-            r: Rect::new(r.x + r.w - 26., r.y + 1., 24., 24.),
-            act: Act::RecycleOpen,
-        });
-    }
-    let g = &a.gfx;
-    g.fill_rrect(
-        r,
-        11.,
-        (if usable && hot(a, act) {
-            PANEL_HOVER
+    let recycle = card == ControlCard::Recycle;
+    let undo = card == ControlCard::Desktop && a.can_undo_desktop();
+    let pinned = card == ControlCard::Topmost
+        && a.controls.window.as_ref().and_then(|w| w.topmost()) == Some(true);
+    let compact = r.w < 160.;
+    let reserve = if undo {
+        52.
+    } else if recycle {
+        if compact {
+            30.
         } else {
-            PANEL_SURFACE
-        })
-        .fade(ca),
-    );
-    if card == ControlCard::Screenshot {
-        g.text(
-            "截图",
-            Rect::new(r.x + 7., r.y, 36., r.h),
-            &g.fonts.tab,
-            T1.fade(ca),
-            Align::Center,
-        );
-        for (i, label) in ["区域", "屏幕"].iter().enumerate() {
-            let w = (r.w - 48.) / 2.;
-            let b = Rect::new(r.x + 44. + i as f32 * (w + 2.), r.y + 5., w, r.h - 10.);
-            let act = Act::Capture(i == 1);
-            hits.push(Hit { r: b, act });
-            g.fill_rrect(
-                b,
-                b.h / 2.,
-                (if hot(a, act) {
-                    PANEL_HOVER
-                } else {
-                    PANEL_FIELD
-                })
-                .fade(ca),
-            );
-            let text_width = g.text_width(label, &g.fonts.small);
-            let x = b.cx() - (text_width + 19.) / 2.;
-            let icon = Rect::new(x, b.cy() - 7., 14., 14.);
-            g.icon(
-                if i == 1 { '\u{E7F4}' } else { '\u{EF20}' },
-                icon,
-                &g.fonts.icon14,
-                T1.fade(ca),
-            );
-            g.text(
-                label,
-                Rect::new(x + 19., b.y, text_width + 1., b.h),
-                &g.fonts.small,
-                T1.fade(ca),
-                Align::Left,
-            );
+            34.
         }
-        return;
+    } else {
+        0.
+    };
+    let body = Rect::new(r.x, r.y, r.w - reserve, r.h);
+    if usable {
+        hits.push(Hit { r: body, act });
     }
+    let accent = a.theme_color();
     let tint = if !usable {
         MUTED
-    } else if card == ControlCard::Recycle {
+    } else if recycle {
         Color(1., 0.72, 0.3, 1.)
     } else {
         accent
     };
-    g.icon(
-        d.glyph,
-        Rect::new(r.x + 7., r.y, 28., r.h),
-        &g.fonts.icon18,
-        tint.fade(ca),
-    );
-    let undo = card == ControlCard::Desktop && a.can_undo_desktop();
-    let external = card.opens_window();
-    let reserve = if undo {
-        60.
-    } else if external {
-        24.
+    let background = if usable && hot(a, act) {
+        PANEL_HOVER
     } else {
-        8.
+        PANEL_SURFACE
+    };
+    g.fill_rrect(r, 12., background.fade(ca));
+    if pinned {
+        g.stroke_rrect(r, 12., accent.fade(ca), 1.);
+    }
+    let label = match card {
+        ControlCard::Recycle if a.recycle_emptying() => "正在清空",
+        ControlCard::Recycle if a.recycle_busy() => "正在查询",
+        ControlCard::Recycle if a.recycle_available == Some(false) => "回收站为空",
+        ControlCard::Desktop if undo && compact => "整理",
+        ControlCard::Desktop if undo => "整理图标",
+        ControlCard::Topmost if pinned => "取消置顶",
+        _ => d.title,
+    };
+    let target = if card == ControlCard::Topmost && usable {
+        a.controls
+            .window
+            .as_ref()
+            .map(|w| w.title.as_str())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let ink = if usable { T1 } else { MUTED };
+    let key = if card == ControlCard::Topmost {
+        a.control_shortcut(act)
+    } else {
+        None
+    };
+    let inset = if compact && key.is_some() {
+        // A reordered four-column row needs the icon space for the binding.
+        9.
+    } else {
+        g.icon(
+            d.glyph,
+            Rect::new(r.x + 11., r.y, 22., r.h),
+            &g.fonts.icon18,
+            tint.fade(ca),
+        );
+        if compact {
+            35.
+        } else {
+            42.
+        }
+    };
+    let title_y = if target.is_some() {
+        r.y + 4.
+    } else {
+        r.cy() - 10.
     };
     g.text(
-        d.title,
-        Rect::new(r.x + 39., r.y + 2., r.w - 39. - reserve, 20.),
+        label,
+        Rect::new(r.x + inset, title_y, body.w - inset - 2., 20.),
         &g.fonts.tab,
-        (if usable { T1 } else { MUTED }).fade(ca),
+        ink.fade(ca),
         Align::Left,
     );
-    g.text(
-        &detail(a, card),
-        Rect::new(r.x + 39., r.y + 23., r.w - 39. - reserve, 17.),
-        &g.fonts.small,
-        SECONDARY.fade(ca),
-        Align::Left,
-    );
-    if recycle_open {
+    if let Some(key) = key {
+        let start = inset + g.text_width(label, &g.fonts.tab).ceil() + 6.;
+        let width = (body.w - start - 8.).min(g.text_width(&key, &g.fonts.tiny).ceil() + 2.);
+        shortcut(g, ca, &key, Rect::new(r.x + start, title_y, width, 20.));
+    }
+    if let Some(window) = target {
+        let bounds = Rect::new(r.x + inset, r.y + 25., body.w - inset - 10., 17.);
+        g.text(window, bounds, &g.fonts.small, MUTED.fade(ca), Align::Left);
+    }
+    if recycle {
+        let open = Rect::new(r.x + r.w - reserve, r.y, reserve, r.h);
+        hits.push(Hit {
+            r: open,
+            act: Act::RecycleOpen,
+        });
         let hovered = hot(a, Act::RecycleOpen);
-        let icon_rect = Rect::new(r.x + r.w - 23., r.y + 4., 18., 18.);
         if hovered {
-            g.fill_rrect(icon_rect, 6., PANEL_HOVER.fade(ca));
+            g.fill_rrect(
+                Rect::new(open.cx() - 14., open.cy() - 14., 28., 28.),
+                8.,
+                PANEL_HOVER.fade(ca),
+            );
         }
         g.icon(
             '\u{E8A7}',
-            icon_rect,
+            open,
             &g.fonts.icon14,
             (if hovered { T1 } else { MUTED }).fade(ca),
         );
-    } else if external {
-        g.icon(
-            '\u{E8A7}',
-            Rect::new(r.x + r.w - 21., r.y + 6., 15., 15.),
-            &g.fonts.icon14,
-            MUTED.fade(ca),
-        );
     }
     if undo {
-        // Replace the main card hit area to keep undo an independent action.
-        if let Some(hit) = hits.iter_mut().find(|h| h.act == act) {
-            hit.r.w -= 60.;
-        }
         button(
             a,
             ca,
             hits,
-            Rect::new(r.x + r.w - 58., r.y + 8., 50., 28.),
+            Rect::new(r.x + r.w - 50., r.cy() - 14., 44., 28.),
             Act::DesktopUndo,
             "撤销",
             true,
         );
     }
-    if card == ControlCard::Topmost
-        && a.controls.window.as_ref().and_then(|w| w.topmost()) == Some(true)
-    {
-        g.stroke_rrect(r, 11., accent.fade(ca), 1.);
-    }
 }
 
 fn device_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard) {
-    if a.control_options {
-        custom_card(a, ca, hits, r, card);
-        return;
-    }
     let mic = card == ControlCard::Microphone;
     let d = card.definition().unwrap();
     let act = Act::ControlCard(card);
@@ -327,18 +372,16 @@ fn device_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
     } else {
         a.theme_color()
     };
-    g.icon(
-        d.glyph,
-        Rect::new(r.x + 8., r.y, 28., r.h),
-        &g.fonts.icon18,
-        tint.fade(ca),
-    );
+    let badge = Rect::new(r.x + 12., r.cy() - 17., 34., 34.);
+    g.fill_rrect(badge, 17., tint.fade(0.14 * ca));
+    g.icon(d.glyph, badge, &g.fonts.icon18, tint.fade(ca));
     let mute_width = if mic { 66. } else { 0. };
-    let width = r.w - 66. - mute_width;
+    let width = r.w - 84. - mute_width;
+    let x = r.x + 56.;
     g.text(
         d.title,
-        Rect::new(r.x + 42., r.y + 3., width, 21.),
-        &g.fonts.tab,
+        Rect::new(x, r.y + 7., width, 21.),
+        &g.fonts.menu,
         T1.fade(ca),
         Align::Left,
     );
@@ -346,7 +389,7 @@ fn device_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
         if a.controls.loaded {
             g.text(
                 a.controls.mic.label(),
-                Rect::new(r.x + 92., r.y + 3., width - 50., 21.),
+                Rect::new(x + 49., r.y + 7., width - 49., 21.),
                 &g.fonts.small,
                 tint.fade(ca),
                 Align::Left,
@@ -356,13 +399,30 @@ fn device_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
     } else {
         a.controls.output_name()
     };
+    // Keep the full endpoint names in the device picker.
+    let sub = if mic {
+        sub.strip_prefix("麦克风 (")
+            .and_then(|s| s.strip_suffix(')'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sub)
+    } else {
+        sub
+    };
+    let short;
+    let sub = if sub.contains("High Definition Audio") {
+        short = sub.replace("High Definition Audio", "HD Audio");
+        &short
+    } else {
+        sub
+    };
     g.text(
         sub,
-        Rect::new(r.x + 42., r.y + 25., width, 17.),
+        Rect::new(x, r.y + 29., width, 18.),
         &g.fonts.small,
         SECONDARY.fade(ca),
         Align::Left,
     );
+
     let body_width = r.w - mute_width - 23.;
     hits.push(Hit {
         r: Rect::new(r.x + r.w - 23., r.y, 23., r.h),
@@ -383,7 +443,7 @@ fn device_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
             a,
             ca,
             hits,
-            Rect::new(r.x + r.w - 86., r.y + 9., 60., 28.),
+            Rect::new(r.x + r.w - 86., r.cy() - 14., 60., 28.),
             Act::MicrophoneMute,
             if a.controls.mic == controls::MicState::Muted {
                 "取消静音"
@@ -398,69 +458,69 @@ fn device_card(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, card: ControlCard
 }
 
 fn links(a: &App, ca: f32, hits: &mut Vec<Hit>, y: f32, cards: &[ControlCard]) {
-    for (row, chunk) in cards.chunks(3).enumerate() {
-        let w = (560. - 16.) / 3.;
-        for (i, card) in chunk.iter().copied().enumerate() {
-            let r = Rect::new(20. + i as f32 * (w + 8.), y + row as f32 * 38., w, 32.);
-            if a.control_options {
-                custom_card(a, ca, hits, r, card);
-                continue;
-            }
+    let items = cards
+        .iter()
+        .map(|&card| {
             let d = card.definition().unwrap();
-            let act = Act::ControlCard(card);
-            hits.push(Hit { r, act });
-            a.gfx.fill_rrect(
-                r,
-                10.,
-                (if hot(a, act) {
-                    PANEL_HOVER
-                } else {
-                    PANEL_SURFACE
-                })
-                .fade(ca),
-            );
-            a.gfx.icon(
-                d.glyph,
-                Rect::new(r.x + 5., r.y, 25., r.h),
-                &a.gfx.fonts.icon14,
-                a.theme_color().fade(ca),
-            );
-            a.gfx.text(
-                d.title,
-                Rect::new(r.x + 33., r.y, r.w - 58., r.h),
-                &a.gfx.fonts.tab,
-                T1.fade(ca),
-                Align::Left,
-            );
-            a.gfx.icon(
-                '\u{E8A7}',
-                Rect::new(r.x + r.w - 21., r.y, 15., r.h),
-                &a.gfx.fonts.icon14,
-                MUTED.fade(ca),
-            );
-        }
-    }
+            let label = match card {
+                ControlCard::Display => "显示",
+                ControlCard::Network => "网络",
+                ControlCard::Power => "电源",
+                ControlCard::Installed => "已装应用",
+                _ => d.title,
+            };
+            (Act::ControlCard(card), d.glyph, label)
+        })
+        .collect::<Vec<_>>();
+    segments(a, ca, hits, Rect::new(20., y, 560., 42.), &items, false);
 }
 
-fn row(a: &App, ca: f32, hits: &mut Vec<Hit>, y: f32, group: Group, cards: &[ControlCard]) {
-    if cards.is_empty() {
-        return;
-    }
-    let columns = if group == Group::Audio { 2 } else { 3 };
-    let w = (560. - 8. * (columns - 1) as f32) / columns as f32;
-    for (i, card) in cards.iter().copied().enumerate() {
-        let r = Rect::new(
-            20. + (i % columns) as f32 * (w + 8.),
-            y + (i / columns) as f32 * 50.,
-            w,
-            if group == Group::Audio { 46. } else { 44. },
-        );
-        if group == Group::Audio {
-            device_card(a, ca, hits, r, card);
-        } else {
-            action_card(a, ca, hits, r, card);
+// Keep the capture commands together when cards are hidden or reordered.
+// In edit mode every card has the same weight so the drag targets stay put.
+fn rows(a: &App, ca: f32, hits: &mut Vec<Hit>, y: f32, group: Group, cards: &[ControlCard]) -> f32 {
+    let span =
+        |card: ControlCard| 1 + usize::from(!a.control_options && card == ControlCard::Screenshot);
+    let units = |cards: &[ControlCard]| cards.iter().copied().map(span).sum::<usize>();
+    let total = units(cards);
+    let split = if total <= 3 {
+        cards.len()
+    } else {
+        (1..cards.len())
+            .min_by_key(|&n| {
+                let left = units(&cards[..n]);
+                (left.abs_diff(total - left), std::cmp::Reverse(left))
+            })
+            .unwrap()
+    };
+    let (h, gap) = if a.control_options {
+        (if group == Group::Settings { 32. } else { 42. }, 6.)
+    } else if group == Group::Audio {
+        (56., 8.)
+    } else {
+        (48., 8.)
+    };
+    let mut top = y;
+    for line in [&cards[..split], &cards[split..]] {
+        if line.is_empty() {
+            continue;
         }
+        let pitch = (560. + gap) / units(line) as f32;
+        let mut x = 20.;
+        for &card in line {
+            let width = pitch * span(card) as f32;
+            let r = Rect::new(x, top, width - gap, h);
+            if a.control_options {
+                custom_card(a, ca, hits, r, card);
+            } else if group == Group::Audio {
+                device_card(a, ca, hits, r, card);
+            } else {
+                action_card(a, ca, hits, r, card);
+            }
+            x += width;
+        }
+        top += h + gap;
     }
+    top - gap
 }
 
 pub(super) fn draw(a: &App, ca: f32, hits: &mut Vec<Hit>) {
@@ -478,20 +538,16 @@ pub(super) fn draw(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         group(Group::Window),
         group(Group::Settings),
     );
-    button(
-        a,
-        ca,
-        hits,
-        Rect::new(487., 3., 93., 24.),
-        Act::ControlSettings,
-        if a.control_options {
-            "完成"
-        } else {
-            "自定义"
-        },
-        true,
-    );
     if a.control_options {
+        button(
+            a,
+            ca,
+            hits,
+            Rect::new(487., 3., 93., 24.),
+            Act::ControlSettings,
+            "完成",
+            true,
+        );
         button(
             a,
             ca,
@@ -501,23 +557,49 @@ pub(super) fn draw(a: &App, ca: f32, hits: &mut Vec<Hit>) {
             "恢复默认",
             true,
         );
+    } else {
+        let edit = Rect::new(506., 2., 74., 24.);
+        hits.push(Hit {
+            r: edit,
+            act: Act::ControlSettings,
+        });
+        if hot(a, Act::ControlSettings) {
+            a.gfx.fill_rrect(edit, 8., PANEL_HOVER.fade(ca));
+        }
+        a.gfx.icon(
+            '\u{E70F}',
+            Rect::new(edit.x + 6., edit.y, 17., edit.h),
+            &a.gfx.fonts.icon14,
+            a.theme_color().fade(ca),
+        );
+        a.gfx.text(
+            "自定义",
+            Rect::new(edit.x + 27., edit.y, 44., edit.h),
+            &a.gfx.fonts.small,
+            a.theme_color().fade(ca),
+            Align::Center,
+        );
     }
     let mut y = 4.;
+    let header = if a.control_options { 22. } else { 26. };
+    let space = if a.control_options { 7. } else { 10. };
     if !audio.is_empty() {
         title(a, ca, y, "声音设备");
-        row(a, ca, hits, y + 26., Group::Audio, &audio);
-        y += 80.;
+        y = rows(a, ca, hits, y + 26., Group::Audio, &audio) + space;
     }
     if !windows.is_empty() {
-        title(a, ca, y, "窗口与桌面");
-        y += 22.;
-        row(a, ca, hits, y, Group::Window, &windows);
-        y += windows.len().div_ceil(3) as f32 * 50.;
+        title(a, ca, y, "快捷操作");
+        y = rows(a, ca, hits, y + header, Group::Window, &windows) + space;
     }
     if !settings.is_empty() {
         title(a, ca, y, "Windows 设置");
-        links(a, ca, hits, y + 22., &settings);
+        if a.control_options {
+            rows(a, ca, hits, y + header, Group::Settings, &settings);
+        } else {
+            links(a, ca, hits, y + header, &settings);
+        }
     }
+
     if audio.is_empty() && windows.is_empty() && settings.is_empty() {
         a.gfx.text(
             "当前没有显示的控制项，请点击自定义",
@@ -544,12 +626,17 @@ pub(super) fn draw(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         "点击显示/隐藏，拖动右侧把手在组内排序"
     } else if a.controls.changing() {
         "正在操作，请稍候"
+    } else if !a.desktop_feedback.is_empty()
+        && windows.contains(&ControlCard::Desktop)
+        && a.controls.feedback.is_empty()
+    {
+        &a.desktop_feedback
     } else {
         &a.controls.feedback
     };
     a.gfx.text(
         feedback,
-        Rect::new(20., 305., 560., 17.),
+        Rect::new(20., 307., 560., 17.),
         &a.gfx.fonts.tiny,
         SECONDARY.fade(ca),
         Align::Left,

@@ -293,7 +293,6 @@ pub(crate) struct State {
     pub output_open: bool,
     pub output_scroll: usize,
     pub feedback: String,
-    pub feedback_card: Option<ControlCard>,
     pub last_read: Option<Instant>,
     operation: bool,
 }
@@ -374,13 +373,6 @@ impl State {
         if let Some(worker) = self.worker.as_mut() {
             if !reading {
                 self.feedback.clear();
-                self.feedback_card = Some(match &request {
-                    Request::Microphone | Request::Select(DeviceKind::Input, _) => Card::Microphone,
-                    Request::Select(DeviceKind::Output, _) => Card::AudioOutput,
-                    Request::Topmost(..) => Card::Topmost,
-                    Request::Desktop => Card::ShowDesktop,
-                    Request::Read => unreachable!(),
-                });
             }
             self.operation = !reading;
             worker.submit(request);
@@ -714,6 +706,22 @@ impl App {
         }
         true
     }
+    pub(crate) fn control_shortcut(&self, act: Act) -> Option<String> {
+        use crate::shortcuts::Command;
+        let command = match act {
+            Act::Capture(false) => Command::Region,
+            Act::Capture(true) => Command::Screen,
+            Act::ExtractText if self.cfg.ocr_ready => Command::Ocr,
+            Act::Tab(page) => Command::Tab(page),
+            Act::Options => Command::Options,
+            Act::ControlCard(Card::Topmost) if !self.control_options => Command::Topmost,
+            Act::ControlCard(Card::Desktop) if !self.control_options => Command::ArrangeDesktop,
+            _ => return None,
+        };
+        let binding = self.cfg.shortcuts.get(command);
+        binding.key.as_ref().filter(|_| !binding.inactive()).map(|key| key.label())
+    }
+
     pub(super) fn control_tip(&self, act: Act) -> Option<String> {
         match act {
             Act::ControlCard(Card::Topmost) => self.controls.window.as_ref().map(|w| {
@@ -758,6 +766,11 @@ impl App {
     pub(super) fn toggle_control_microphone(&mut self) {
         self.controls.submit(self.hwnd, Request::Microphone);
     }
+    pub(crate) fn shortcut_topmost(&mut self) {
+        // A global key can arrive before the foreground-change notification.
+        self.remember_control_window(unsafe { GetForegroundWindow() });
+        self.toggle_control_topmost();
+    }
     pub(super) fn toggle_control_topmost(&mut self) {
         if let Some((window, on)) = self
             .controls
@@ -780,7 +793,6 @@ impl App {
     pub(super) fn open_control_devices(&mut self, kind: DeviceKind) {
         if !self.controls.changing() {
             self.controls.feedback.clear();
-            self.controls.feedback_card = None;
         }
         self.controls.kind = kind;
         self.controls.output_open = true;
@@ -868,8 +880,9 @@ mod tests {
         let rect = |a: &App, c| a.rect_of(Act::ControlCard(c)).unwrap();
         assert_eq!(rect(&app, Card::Desktop).w, rect(&app, Card::ShowDesktop).w);
         assert_eq!(rect(&app, Card::Installed).w, rect(&app, Card::Display).w);
-        assert_eq!(rect(&app, Card::Desktop).x, rect(&app, Card::Display).x);
-        assert_eq!(rect(&app, Card::Installed).x, rect(&app, Card::Display).x);
+        assert!(rect(&app, Card::Desktop).x < rect(&app, Card::ShowDesktop).x);
+        assert!(rect(&app, Card::Desktop).y > rect(&app, Card::ShowDesktop).y);
+        assert_eq!(rect(&app, Card::Installed).y, rect(&app, Card::Display).y);
         app.control_options = true;
         app.render();
         store::save_config(&app.cfg);

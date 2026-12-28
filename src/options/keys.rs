@@ -12,8 +12,12 @@ fn step(view: Rect) -> f32 {
         46.
     }
 }
-pub(super) fn height(view: Rect) -> f32 {
-    62. + step(view) * (COMMON.len() + crate::app::PAGES.len()) as f32
+fn common(cfg: &store::Config) -> impl Iterator<Item = Shortcut> + '_ {
+    COMMON.into_iter().filter(|&command| command != Shortcut::Ocr || cfg.ocr_ready)
+}
+
+pub(super) fn height(view: Rect, cfg: &store::Config) -> f32 {
+    62. + step(view) * (common(cfg).count() + crate::app::PAGES.len()) as f32
 }
 
 impl Options {
@@ -29,12 +33,13 @@ impl Options {
         let f = &g.fonts;
         let compact = view.w < 350.;
         let row = step(view);
+        let common_len = common(cfg).count();
         for (idx, command) in
-            COMMON.into_iter().chain(cfg.tab_order.iter().copied().map(Shortcut::Tab)).enumerate()
+            common(cfg).chain(cfg.tab_order.iter().copied().map(Shortcut::Tab)).enumerate()
         {
-            if idx == 0 || idx == COMMON.len() {
+            if idx == 0 || idx == common_len {
                 let (title, len) = if idx == 0 {
-                    ("全局操作", COMMON.len())
+                    ("全局操作", common_len)
                 } else {
                     ("打开标签页", cfg.tab_order.len())
                 };
@@ -184,7 +189,7 @@ fn global_keys_live() {
             app.cfg.shortcuts.load("shortcut_notch", "Ctrl+Alt+Shift+H");
             app.cfg.shortcuts.load("shortcut_todo", "Ctrl+Alt+Shift+T");
         }
-        app.cfg.shortcuts.register(h);
+        app.cfg.shortcuts.register(h, false);
         let opts = app.options.as_mut().unwrap();
         opts.category = Category::Keys;
         opts.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
@@ -197,7 +202,19 @@ fn global_keys_live() {
     keys.load("shortcut_panel", "Ctrl+Shift+F22");
     keys.load("shortcut_notch", "Alt+Shift+F22");
     keys.load("shortcut_todo", "");
-    keys.register(h);
+    keys.load("shortcut_ocr", "Ctrl+Shift+F24");
+    keys.load("shortcut_topmost", "Ctrl+Shift+F20");
+    keys.load("shortcut_arrange_desktop", "Ctrl+Shift+F21");
+    keys.register(h, false);
+    for command in [Shortcut::Topmost, Shortcut::ArrangeDesktop] {
+        let id = COMMON.iter().position(|&key| key == command).unwrap() + 1;
+        assert_eq!(keys.lookup(id), Some(command));
+    }
+    assert!(keys.get(Shortcut::Ocr).inactive());
+    keys.sync_ocr(h, true);
+    assert!(!keys.get(Shortcut::Ocr).inactive());
+    keys.sync_ocr(h, false);
+    assert!(keys.get(Shortcut::Ocr).inactive());
     assert_eq!(keys.lookup(1), Some(Shortcut::Panel));
     assert_eq!(keys.lookup(2), Some(Shortcut::Notch));
     assert_eq!(keys.lookup(3), None);
@@ -205,6 +222,9 @@ fn global_keys_live() {
     opts.category = Category::Keys;
     opts.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
     assert!(opts.scroll_max > 0.);
+    for command in [Shortcut::Topmost, Shortcut::ArrangeDesktop] {
+        assert!(opts.hits.iter().any(|hit| hit.action == Action::Record(command)));
+    }
     let click = |app: &mut App, action: Action| {
         let opts = app.options.as_ref().unwrap();
         let hit = opts.hits.iter().find(|hit| hit.action == action).copied().unwrap();

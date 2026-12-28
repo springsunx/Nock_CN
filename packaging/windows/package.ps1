@@ -15,6 +15,7 @@ $files = @(
     Join-Path $repoRoot 'target\release\rs.exe'
     Join-Path $repoRoot 'LICENSE'
     Join-Path $repoRoot 'README.md'
+    Join-Path $repoRoot 'ocr\README.md'
     $component
     Join-Path $PSScriptRoot 'foobar2000-安装说明.txt'
 )
@@ -27,6 +28,7 @@ if ((Get-FileHash -LiteralPath $component -Algorithm SHA256).Hash -ne $component
     throw "Unexpected foo_mediacontrol component. See plugins/foobar-mediacontrol/README.md."
 }
 function Get-BundleEntryName([string]$file) {
+    if ($file -eq (Join-Path $repoRoot 'ocr\README.md')) { return 'ocr/README.md' }
     $name = [IO.Path]::GetFileName($file)
     if ($name -eq 'nock.exe') { return 'Nock.exe' }
     if ([IO.Path]::GetDirectoryName($file) -eq $PSScriptRoot) { return "foobar2000/$name" }

@@ -17,12 +17,18 @@ pub enum Command {
     Capture,
     Region,
     Screen,
+    Ocr,
+    Topmost,
+    ArrangeDesktop,
     Options,
     Launcher,
     Tab(Page),
 }
 
-pub const COMMON: [Command; 7] = [Command::Panel, Command::Notch, Command::Capture, Command::Options, Command::Region, Command::Screen, Command::Launcher];
+pub const COMMON: [Command; 10] = [
+    Command::Panel, Command::Notch, Command::Capture, Command::Options, Command::Region,
+    Command::Screen, Command::Launcher, Command::Ocr, Command::Topmost, Command::ArrangeDesktop,
+];
 impl Command {
     fn setting(self) -> String {
         match self {
@@ -30,6 +36,9 @@ impl Command {
             Self::Notch => "shortcut_notch".into(),
             Self::Capture => "shortcut_todo".into(),
             Self::Region => "shortcut_region".into(),
+            Self::Ocr => "shortcut_ocr".into(),
+            Self::Topmost => "shortcut_topmost".into(),
+            Self::ArrangeDesktop => "shortcut_arrange_desktop".into(),
             Self::Screen => "shortcut_screen".into(),
             Self::Options => "shortcut_options".into(),
             Self::Launcher => "shortcut_launcher".into(),
@@ -43,6 +52,9 @@ impl Command {
             Self::Capture => "快速添加待办",
             Self::Region => "区域截图",
             Self::Screen => "全屏截图",
+            Self::Ocr => "提取文字",
+            Self::Topmost => "置顶窗口",
+            Self::ArrangeDesktop => "整理桌面图标",
             Self::Options => "打开选项",
             Self::Launcher => "打开搜索启动器",
             Self::Tab(page) => ui::tab_label(page),
@@ -64,6 +76,9 @@ impl Command {
             Self::Capture => app.quick_capture(),
             Self::Region => app.capture_screen(false),
             Self::Screen => app.capture_screen(true),
+            Self::Ocr => app.capture_ocr(),
+            Self::Topmost => app.shortcut_topmost(),
+            Self::ArrangeDesktop => app.arrange_desktop_icons(),
             Self::Options => options::request_open(app.hwnd),
             Self::Launcher => app.toggle_launcher(false),
             Self::Tab(page) => app.open_shortcut_tab(page),
@@ -97,6 +112,18 @@ impl Default for Keys {
 }
 pub const BAD_KEY: &str = "请使用 Ctrl、Alt 或 Win 搭配主键，F12 为系统保留键";
 impl Keys {
+    #[cfg(test)]
+    pub(crate) fn preview(bindings: &[(Command, &str)]) -> Self {
+        // Simulate active bindings for offscreen rendering without taking global keys.
+        let mut keys = Self::default();
+        for &(command, label) in bindings {
+            let b = keys.0.iter_mut().find(|b| b.command == command).unwrap();
+            b.key = Some(Hotkey::parse(label).unwrap());
+            b.id = Some(-1);
+        }
+        keys
+    }
+
     pub fn get(&self, command: Command) -> &Binding {
         self.0.iter().find(|b| b.command == command).expect("known shortcut")
     }
@@ -111,8 +138,11 @@ impl Keys {
     pub fn serialize(&self) -> String {
         self.0.iter().map(|b| format!("{}={}\n", b.command.setting(), b.label())).collect()
     }
-    pub fn register(&mut self, h: HWND) {
+    pub fn register(&mut self, h: HWND, ocr_ready: bool) {
         for (i, b) in self.0.iter_mut().enumerate() {
+            if b.command == Command::Ocr && !ocr_ready {
+                continue;
+            }
             if b.id.is_some() {
                 continue;
             }
@@ -144,7 +174,8 @@ impl Keys {
                 return Ok(());
             }
             let (flags, vk) = k.global_key().ok_or(BAD_KEY)?;
-            if let Some(other) = self.0.iter().find(|b| b.command != command && b.key == key) {
+            if let Some(other) = self.0.iter().find(|b| b.command != command && b.key == key
+                && (b.command != Command::Ocr || b.id.is_some())) {
                 return Err(format!("{} 已分配给「{}」", k.label(), other.command.name()));
             }
             // Acquire the candidate under a spare ID before releasing the working binding.
@@ -170,6 +201,15 @@ impl Keys {
         self.0[i].key = key;
         Ok(())
     }
+    pub fn sync_ocr(&mut self, h: HWND, enabled: bool) {
+        let binding = self.0.iter_mut().find(|b| b.command == Command::Ocr).unwrap();
+        if enabled {
+            let key = binding.key.clone();
+            let _ = self.change(h, Command::Ocr, key);
+        } else if let Some(id) = binding.id.take() {
+            unsafe { let _ = UnregisterHotKey(Some(h), id); }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -191,6 +231,12 @@ mod tests {
         for label in ["A", "Shift+A", "Alt+F12", "Esc", "Ctrl+Ctrl+A"] {
             assert!(Hotkey::parse(label).and_then(|k| k.global_key()).is_none());
         }
+        assert!(keys.get(Command::Ocr).key.is_none());
+        assert!(keys.get(Command::Topmost).key.is_none());
+        assert!(keys.get(Command::ArrangeDesktop).key.is_none());
+        keys.load("shortcut_topmost", "Alt+F20");
+        keys.load("shortcut_arrange_desktop", "Alt+F21");
+        keys.load("shortcut_ocr", "Ctrl+Alt+Q");
         keys.load("shortcut_panel", "");
         keys.load("shortcut_notch", "garbage");
         keys.load(&Command::Tab(Page::Shelf).setting(), "shift+ctrl+F22");
@@ -202,6 +248,9 @@ mod tests {
         assert!(next.get(Command::Panel).key.is_none());
         assert_eq!(next.get(Command::Notch).label(), "Ctrl+Alt+H");
         assert_eq!(next.get(Command::Tab(Page::Shelf)).label(), "Ctrl+Shift+F22");
+        assert_eq!(next.get(Command::Ocr).label(), "Ctrl+Alt+Q");
+        assert_eq!(next.get(Command::Topmost).label(), "Alt+F20");
+        assert_eq!(next.get(Command::ArrangeDesktop).label(), "Alt+F21");
         assert!(next.lookup(999).is_none());
     }
 }

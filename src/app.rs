@@ -56,6 +56,7 @@ mod recycle;
 pub(crate) mod controls;
 mod icon_jobs;
 mod capture;
+pub(crate) use capture::ocr::OcrPaths;
 mod history;
 mod archive;
 pub use history::{ClipCategory, file_paths};
@@ -110,6 +111,7 @@ pub const WM_RECYCLE_READY: u32 = recycle::WM_READY;
 pub const WM_ICONS_READY: u32 = icon_jobs::WM_READY;
 pub const WM_PREVIEW_READY: u32 = preview_input::WM_READY;
 pub const WM_RICH_CLIPBOARD: u32 = capture::WM_RICH_READY;
+pub const WM_OCR_READY: u32 = WM_APP + 59;
 pub const WM_PICTURE_PASTE: u32 = capture::WM_PASTE_READY;
 pub const WM_CONTROLS_READY: u32 = controls::WM_READY;
 pub const WM_PREVIEW_CLOSE: u32 = WM_APP + 39;
@@ -248,9 +250,6 @@ pub const CONTROL_CARDS: [ControlCard; 13] = [
 
 impl ControlCard {
     pub fn visible(self, hidden: u64) -> bool { hidden & (1 << self as u8) == 0 }
-    pub fn opens_window(self) -> bool {
-        matches!(self, Self::Display | Self::Sound | Self::Network | Self::Power | Self::Settings | Self::Installed | Self::Recycle)
-    }
 }
 
 fn move_entry<T>(items: &mut [T], from: usize, to: usize) {
@@ -331,6 +330,7 @@ pub enum Act {
     ClipScroll,
     PicturePreview(usize),
     Capture(bool),
+    ExtractText,
     ClipClear,
     Launch(usize),
     TimerPreset(u32),
@@ -814,7 +814,9 @@ impl App {
         let max_w = ((EXP_W + MARGIN) * scale).ceil() as i32 + 2;
         let max_h = ((TALL_EXP_H + MARGIN) * scale).ceil() as i32 + 2;
         let gfx = Gfx::new(max_w, max_h, scale)?;
-        let cfg = store::load_config();
+        let mut cfg = store::load_config();
+        cfg.ocr_ready = cfg.ocr_enabled && cfg.ocr_ready
+            && OcrPaths::from_config(&cfg).and_then(|p| p.check()).is_ok();
         let (apps, app_tags) = store::load_apps_with_tags();
         let app_all = cfg.app_tag_tab == APP_TAB_ALL;
         let app_tag = if app_all || cfg.app_tag_tab.is_empty() {
@@ -1622,6 +1624,7 @@ impl App {
             crate::lyrics::TIMER => self.update_lyrics(),
             notices::TIMER => self.notice_tick(),
             capture::T_CAPTURE=>self.poll_capture(),
+            capture::ocr::IDLE_TIMER => self.release_idle_ocr(),
             capture::T_CLIP_RETRY => self.retry_clipboard(),
             capture::T_DRAG_CLEANUP => self.clean_drag_images(false),
             usage::T_USAGE=>self.update_usage(),
@@ -2019,7 +2022,7 @@ impl App {
     }
 
     /// Submit a typed notice; priority and suspension are handled centrally.
-    fn pill_alert(&mut self, msg: &'static str, secs: u64) {
+    fn pill_alert(&mut self, msg: &str, secs: u64) {
         self.push_notice(self.message_notice(msg,secs));
     }
 
@@ -2384,23 +2387,38 @@ impl App {
                     Act::PlayerPick(i) => self.apps.get(i).map(|e| e.name.clone()),
                     _ => self.control_tip(act),
                 };
-                self.show_panel_tip(detail.as_deref().unwrap_or(label), anchor.x, anchor.y);
+                let text = detail.as_deref().unwrap_or(label);
+                if let Some(key) = self.panel_tip_shortcut(act) {
+                    self.show_panel_tip(&format!("{text}  ·  {key}"), anchor.x, anchor.y);
+                } else {
+                    self.show_panel_tip(text, anchor.x, anchor.y);
+                }
             }
+        }
+    }
+
+    fn panel_tip_shortcut(&self, act: Act) -> Option<String> {
+        match act {
+            Act::ControlCard(ControlCard::Topmost) => None,
+            _ => self.control_shortcut(act),
         }
     }
 
     fn panel_tip_text(&self) -> Option<&'static str> {
         match self.hot {
             Some(Act::ShelfItem(_)) => Some("文件信息"),
+            Some(Act::ControlCard(_)) if self.control_options => None,
             Some(Act::ControlCard(ControlCard::Topmost)) => Some("切换打开 Nock 前工作窗口的置顶状态，再次点击取消"),
-            Some(Act::ControlCard(ControlCard::ShowDesktop)) => Some("最小化窗口，显示 Windows 桌面"),
+            Some(act @ Act::ControlCard(ControlCard::Desktop)) if self.control_shortcut(act).is_some() => Some("整理桌面图标"),
+            // The desktop action calls MinimizeAll, not the Win+D toggle.
+            Some(Act::ControlCard(ControlCard::ShowDesktop)) => Some("Win+M"),
+            Some(Act::ControlCard(ControlCard::Settings)) => Some("Win+I"),
             Some(Act::ControlCard(ControlCard::Microphone)) => Some("选择默认录音设备，保留通话设备设置"),
             Some(Act::MicrophoneMute) => Some("切换默认输入与默认通话输入的静音状态"),
             Some(Act::OutputPick(_)) => Some("选择音频设备"),
             Some(Act::ControlCard(ControlCard::AudioOutput)) => Some("在当前面板选择耳机或扬声器，不改变通话设备"),
             Some(Act::ControlCard(ControlCard::Recycle)) => Some("点击清空回收站，需确认"),
             Some(Act::RecycleOpen) => Some("打开回收站"),
-            Some(Act::ControlCard(card)) if card.opens_window() => Some("打开 Windows 窗口或系统对话框"),
             Some(Act::ShelfPin(i)) => self.shelf.get(i).map(|path| {
                 if self.shelf_pins.contains(path) { "取消固定" } else { "固定到顶部" }
             }),
@@ -2412,6 +2430,7 @@ impl App {
             Some(Act::PicturePreview(_))=>Some("点击图标或缩略图内置预览 · 右键关闭"),
             Some(Act::Capture(false))=>Some("移动鼠标切换屏幕 · 单击窗口或拖动框选 · Esc 取消"),
             Some(Act::Capture(true))=>Some("截取鼠标所在屏幕并复制到剪贴板"),
+            Some(Act::ExtractText)=>Some("框选文字、二维码或 EAN-13 条码，自动识别并复制"),
             Some(Act::ClipItem(_)) => Some("单击粘贴 · 按住拖出"),
             Some(Act::ClipLimit) => Some("设置历史上限及退出后是否保留普通记录"),
             Some(Act::LyricsToggle) if self.cfg.lyrics_enabled => Some("隐藏歌词"),
@@ -2431,6 +2450,7 @@ impl App {
             Some(Act::TodoEdit(_)) => Some("点击编辑或设置提醒 · 拖动排序"),
             Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
             Some(Act::Options) if self.expanded => Some("选项"),
+            Some(act @ Act::Tab(page)) if self.expanded && self.control_shortcut(act).is_some() => Some(crate::ui::tab_label(page)),
             Some(act) if self.expanded && self.page == Page::Media => match act {
                 Act::PrevSource => Some("上一个播放源"),
                 Act::NextSource => Some("下一个播放源"),
@@ -2889,6 +2909,11 @@ impl App {
     }
     pub(crate) fn desktop_busy(&self) -> bool { self.desktop_job.is_some() }
 
+    pub(crate) fn arrange_desktop_icons(&mut self) {
+        self.controls.feedback.clear();
+        self.run_desktop_layout(false);
+    }
+
     fn run_desktop_layout(&mut self, restore: bool) {
         if self.desktop_job.is_some() { return; }
         let Some(display) = desktop_layout::Display::at_window(self.hwnd) else {
@@ -3091,6 +3116,7 @@ impl App {
                 3 => sys::lock_pc(),
                 _ => sys::sleep_pc(),
             },
+            Act::ExtractText => self.capture_ocr(),
             Act::ClipCategory(_) | Act::ClipLimit | Act::ClipSave(_) | Act::ClipLocate(_) | Act::ClipOpenLink(_) | Act::PicturePreview(_) | Act::Capture(_) | Act::ClipItem(_) | Act::ClipPin(_) | Act::ClipDel(_) | Act::ClipSearch | Act::ClipSearchClear | Act::ClipClear => self.clipboard_action(act, x),
             Act::Launch(i) => {
                 if let Some(e) = self.apps.get(i) {
@@ -3311,7 +3337,7 @@ impl App {
             Act::ControlCard(ControlCard::Installed) => sys::open("ms-settings:appsfeatures", ""),
             Act::ControlCard(ControlCard::Recycle) => self.recycle(),
             Act::RecycleOpen => sys::open("shell:RecycleBinFolder", ""),
-            Act::ControlCard(ControlCard::Desktop) => self.run_desktop_layout(false),
+            Act::ControlCard(ControlCard::Desktop) => self.arrange_desktop_icons(),
             Act::ControlCard(ControlCard::Topmost) => self.toggle_control_topmost(),
             Act::ControlCard(ControlCard::ShowDesktop) => self.show_control_desktop(),
             Act::ControlCard(ControlCard::Microphone) => self.open_control_devices(controls::DeviceKind::Input),
@@ -6503,25 +6529,94 @@ mod preview {
         app.sw = Spring::new(EXP_W);
         app.sh = Spring::new(Page::Controls.expanded_height());
         app.cfg.control_order = CONTROL_CARDS.to_vec();
+        app.cfg.hidden_tabs = (1 << Page::Today as u8) | (1 << Page::Game as u8) | (1 << Page::Power as u8);
         app.controls.loaded = true;
         app.controls.mic = controls::MicState::Live;
+        if let Some(window) = &mut app.controls.window { window.title = "ChatGPT".into(); }
+        app.controls.outputs = vec![controls::Device { id: "output".into(), name: "扬声器 (Realtek High Definition Audio)".into(), selected: true }];
+        app.controls.inputs = vec![controls::Device { id: "input".into(), name: "麦克风 (Realtek High Definition Audio)".into(), selected: true }];
         app.recycle_available = Some(true);
+        app.snap_tab();
         app.render();
+        panel_layout_tests::snapshot(&app, "controls-default");
         assert_eq!(app.target_size().1, Page::Todo.expanded_height());
         let output = app.rect_of(Act::ControlCard(ControlCard::AudioOutput)).unwrap();
         let mic = app.rect_of(Act::ControlCard(ControlCard::Microphone)).unwrap();
         let mute = app.rect_of(Act::MicrophoneMute).unwrap();
         assert!(output.x < mic.x && output.y == mic.y);
         assert!(mic.x + mic.w <= mute.x);
+        assert!(app.rect_of(Act::ExtractText).is_none());
+        use crate::shortcuts::{Command as KeyCommand, Keys};
+        app.cfg.shortcuts.load("shortcut_region", "Alt+A");
+        assert!(app.control_shortcut(Act::Capture(false)).is_none());
+        app.cfg.shortcuts = Keys::preview(&[
+            (KeyCommand::Region, "Alt+A"), (KeyCommand::Screen, "Ctrl+Alt+S"),
+            (KeyCommand::Ocr, "Ctrl+Alt+Q"), (KeyCommand::Tab(Page::Controls), "Alt+C"),
+            (KeyCommand::Options, "Alt+O"),
+            (KeyCommand::Topmost, "Ctrl+Shift+F20"), (KeyCommand::ArrangeDesktop, "Ctrl+Shift+F21"),
+        ]);
+        assert!(app.control_shortcut(Act::ExtractText).is_none());
+        app.cfg.ocr_ready = true;
+        app.render();
+        panel_layout_tests::snapshot(&app, "controls-shortcuts");
+        for (act, label) in [
+            (Act::Capture(false), "Alt+A"), (Act::Capture(true), "Ctrl+Alt+S"),
+            (Act::ExtractText, "Ctrl+Alt+Q"), (Act::Options, "Alt+O"),
+            (Act::Tab(Page::Controls), "Alt+C"),
+            (Act::ControlCard(ControlCard::Topmost), "Ctrl+Shift+F20"),
+            (Act::ControlCard(ControlCard::Desktop), "Ctrl+Shift+F21"),
+        ] {
+            assert_eq!(app.control_shortcut(act).as_deref(), Some(label));
+            if act == Act::ControlCard(ControlCard::Topmost) {
+                assert!(app.panel_tip_shortcut(act).is_none());
+            } else {
+                assert_eq!(app.panel_tip_shortcut(act).as_deref(), Some(label));
+            }
+        }
+        for (card, tip) in [
+            (ControlCard::ShowDesktop, Some("Win+M")), (ControlCard::Settings, Some("Win+I")),
+            (ControlCard::Display, None), (ControlCard::Network, None),
+            (ControlCard::Power, None), (ControlCard::Installed, None),
+        ] {
+            let act = Act::ControlCard(card);
+            app.hot = Some(act);
+            assert_eq!(app.panel_tip_text(), tip);
+            assert!(app.control_shortcut(act).is_none());
+        }
+        app.hot = None;
         let region = app.rect_of(Act::Capture(false)).unwrap();
         let full = app.rect_of(Act::Capture(true)).unwrap();
         let desktop = app.rect_of(Act::ControlCard(ControlCard::ShowDesktop)).unwrap();
-        assert!(region.x + region.w <= full.x && full.x < desktop.x);
+        let extract = app.rect_of(Act::ExtractText).unwrap();
+        assert!(region.x + region.w <= full.x && full.x + full.w <= extract.x);
+        assert!(extract.x + extract.w <= desktop.x && extract.y == desktop.y);
+        assert!(region.w > 100. && full.w == region.w && extract.w == full.w);
+        assert_eq!(app.hit_at(extract.cx(), extract.cy()), Some(Act::ExtractText));
         assert!(app.rect_of(Act::ControlCard(ControlCard::Sound)).is_none());
+        let links_y = app.rect_of(Act::ControlCard(ControlCard::Display)).unwrap().y;
         for card in [ControlCard::Display, ControlCard::Network, ControlCard::Power, ControlCard::Installed, ControlCard::Settings] {
             let r = app.rect_of(Act::ControlCard(card)).unwrap();
-            assert!(r.y > desktop.y && r.y + r.h < TALL_EXP_H);
+            assert!(r.y == links_y && r.y > desktop.y && r.y + r.h < TALL_EXP_H);
+            assert_eq!(app.hit_at(r.cx(), r.cy()), Some(Act::ControlCard(card)));
         }
+        // Move the capture group through each slot. Both rows must remain usable.
+        for offset in 1..5 {
+            app.cfg.control_order[2..7].rotate_right(1);
+            app.render();
+            if offset == 2 { panel_layout_tests::snapshot(&app, "controls-reordered"); }
+            if offset == 3 { panel_layout_tests::snapshot(&app, "controls-narrow"); }
+            for hit in app.hits.iter().filter(|h| matches!(h.act,
+                Act::Capture(_) | Act::ExtractText | Act::ControlCard(_) | Act::RecycleOpen)) {
+                assert_eq!(app.hit_at(hit.r.cx(), hit.r.cy()), Some(hit.act));
+                assert!(hit.r.x >= 19.9 && hit.r.x + hit.r.w <= EXP_W - 19.9);
+            }
+        }
+        app.cfg.control_order = CONTROL_CARDS.to_vec();
+        app.cfg.shortcuts = Keys::default();
+        app.render();
+        assert!(app.control_shortcut(Act::ExtractText).is_none());
+        assert_eq!(app.rect_of(Act::ExtractText).unwrap().cx(), extract.cx());
+        panel_layout_tests::snapshot(&app, "controls-ocr");
         app.recycle_available = Some(false);
         app.render();
         assert!(app.rect_of(Act::ControlCard(ControlCard::Recycle)).is_none());
@@ -6534,6 +6629,10 @@ mod preview {
             app.render();
         };
         click(&mut app, Act::ControlSettings);
+        panel_layout_tests::snapshot(&app, "controls-edit");
+        app.hot = Some(Act::ControlCard(ControlCard::Settings));
+        assert!(app.panel_tip_text().is_none());
+        app.hot = None;
         assert!(app.rect_of(Act::ControlCard(ControlCard::Recycle)).is_some());
         assert!(app.rect_of(Act::MicrophoneMute).is_none());
         let outside: Vec<_> = app.cfg.control_order.iter().copied().filter(|c| c.group() != Some(controls::Group::Window)).collect();
@@ -6564,6 +6663,7 @@ mod preview {
         app.render();
         assert!(app.rect_of(Act::ControlSettings).is_some());
         assert!(app.rect_of(Act::Capture(false)).is_none());
+        assert!(app.rect_of(Act::ExtractText).is_none());
         assert!(!app.hits.iter().any(|h| matches!(h.act, Act::ControlCard(_))));
         click(&mut app, Act::ControlSettings);
         assert_eq!(app.hits.iter().filter(|h| matches!(h.act, Act::ControlGrip(_))).count(), 12);
@@ -6704,7 +6804,10 @@ mod preview {
         let volume = app.rect_of(Act::MediaVolume).unwrap();
         let mute = app.rect_of(Act::MediaMute).unwrap();
         let play = app.rect_of(Act::PlayPause).unwrap();
-        assert!((play.cx() - EXP_W / 2.0).abs() < 0.1);
+        let prev = app.rect_of(Act::Prev).unwrap();
+        let next = app.rect_of(Act::Next).unwrap();
+        assert_eq!(play.cx() - prev.cx(), next.cx() - play.cx());
+        assert!(next.x + next.w < mute.x);
         assert_eq!(play.cy(), mute.cy());
         assert_eq!(play.cy(), volume.cy());
         app.hot = Some(Act::MediaMute);
@@ -6725,8 +6828,12 @@ mod preview {
         app.mstate.can_prev = true;
         app.mstate.can_next = true;
         app.render();
-        assert!(app.rect_of(Act::Prev).unwrap().cx() < app.rect_of(Act::JumpBackward).unwrap().cx());
-        assert!(app.rect_of(Act::Next).unwrap().cx() > app.rect_of(Act::JumpForward).unwrap().cx());
+        assert_eq!(app.rect_of(Act::Prev), Some(prev));
+        assert_eq!(app.rect_of(Act::PlayPause), Some(play));
+        assert_eq!(app.rect_of(Act::Next), Some(next));
+        let forward = app.rect_of(Act::JumpForward).unwrap();
+        assert!(prev.x + prev.w <= app.rect_of(Act::JumpBackward).unwrap().x);
+        assert!(forward.x + forward.w <= next.x);
         for (act, expected, label) in [
             (Act::JumpBackward, false, "向后跳转"), (Act::JumpForward, true, "向前跳转"),
         ] {

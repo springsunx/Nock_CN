@@ -26,6 +26,10 @@ media = [
 ]
 
 [target.'cfg(windows)'.dependencies]
+quircs = "0.10.3"
+ort-sys = { version = "=2.0.0-rc.9", features = ["load-dynamic"] }
+libloading = "0.8"
+miniz_oxide = "0.8.9"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 windows-numerics = "0.3"

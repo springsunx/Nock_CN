@@ -14,6 +14,8 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 mod rich;
 #[path = "capture_picker.rs"]
 mod picker;
+#[path = "ocr.rs"]
+pub(crate) mod ocr;
 use picker::Picker;
 pub(super) const WM_RICH_READY: u32 = WM_APP + 52;
 pub(super) const WM_PASTE_READY: u32 = WM_APP + 53;
@@ -726,7 +728,17 @@ impl Drop for DragPng {
     }
 }
 
-type Outcome = std::result::Result<Option<(Frame, ClipboardImage)>, ()>;
+#[derive(Clone, Copy, PartialEq)]
+enum CaptureMode {
+    Screen,
+    Region,
+    Ocr,
+}
+enum Captured {
+    Picture(Frame, ClipboardImage),
+    Ocr(Frame),
+}
+type Outcome = std::result::Result<Option<Captured>, ()>;
 struct PasteJob {
     key: String,
     png: Vec<u8>,
@@ -752,6 +764,7 @@ fn prepare_paste(job: PasteJob) -> PasteReady {
 pub struct Pictures {
     pub items: HashMap<String, Picture>,
     rx: Option<Receiver<Outcome>>,
+    ocr: Option<ocr::Worker>,
     saved_seq: Option<u32>,
     received_seq: Option<u32>,
     incoming: Option<(u32, usize)>,
@@ -1203,8 +1216,25 @@ impl App {
         }
     }
     pub(crate) fn capture_screen(&mut self, full: bool) {
+        self.start_capture(if full { CaptureMode::Screen } else { CaptureMode::Region });
+    }
+    pub(crate) fn capture_ocr(&mut self) {
+        if !self.cfg.ocr_ready || self.modal_open || self.capturing() { return; }
+        if let Err(problem) = OcrPaths::from_config(&self.cfg).and_then(|paths| paths.check()) {
+            self.set_ocr_ready(false);
+            self.set_expanded(false);
+            crate::options::open_ocr(self, problem);
+            return;
+        }
+        self.start_capture(CaptureMode::Ocr);
+    }
+    fn start_capture(&mut self, mode: CaptureMode) {
         if self.modal_open || self.capturing() || self.pictures.pending.is_some() {
             return;
+        }
+        // 新截图优先，旧识别结果不能覆盖后续截图。
+        if self.cfg.ocr_ready {
+            if let Some(worker) = &mut self.pictures.ocr { worker.cancel(); }
         }
         // Full-screen uses this display. The region picker can follow the cursor later.
         let mut cursor = POINT::default();
@@ -1238,15 +1268,19 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.pictures.rx = Some(rx);
         let _ = std::thread::Builder::new().name("nock-capture".into()).spawn(move || {
-            let keys = (!full).then(picker::PickerKeys::register);
+            let keys = (mode != CaptureMode::Screen).then(|| picker::PickerKeys::register(mode));
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             std::thread::sleep(std::time::Duration::from_millis(65));
             let result = capture(keys.as_ref(), monitor);
             drop(keys);
             let result = result.map(|frame| {
                 frame.map(|frame| {
-                    let image = ClipboardImage::on_capture_thread(&frame);
-                    (frame, image)
+                    if mode == CaptureMode::Ocr {
+                        Captured::Ocr(frame)
+                    } else {
+                        let image = ClipboardImage::on_capture_thread(&frame);
+                        Captured::Picture(frame, image)
+                    }
                 })
             });
             let _ = tx.send(result);
@@ -1255,8 +1289,8 @@ impl App {
         self.set_timer(T_CAPTURE, 35);
     }
     pub(super) fn poll_capture(&mut self) {
-        let result = if let Some(frame) = self.pictures.pending.take() {
-            Ok(Some(frame))
+        let result = if let Some((frame, image)) = self.pictures.pending.take() {
+            Ok(Some(Captured::Picture(frame, image)))
         } else if let Some(rx) = &self.pictures.rx {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -1268,7 +1302,8 @@ impl App {
             return;
         };
         let notice = match result {
-            Ok(Some((frame, image))) => {
+            Ok(Some(Captured::Ocr(frame))) => self.submit_ocr(frame),
+            Ok(Some(Captured::Picture(frame, image))) => {
                 if let Some(seq) = image.put(self.hwnd) {
                     self.pictures.saved_seq = Some(seq);
                     self.add_picture(frame, "截图", image.png.as_deref());

@@ -687,6 +687,11 @@ fn source_pager(a: &App, ca: f32, hits: &mut Vec<Hit>) -> f32 {
     pill.x
 }
 
+const MEDIA_VOLUME_STRIP: Rect = Rect::new(408.0, 153.0, 174.0, 34.0);
+const LYRICS_CHOICE_X: f32 = 96.0;
+const LYRICS_LABEL_W: f32 = 28.0;
+const LYRICS_ARROW_W: f32 = 22.0;
+
 fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
@@ -694,9 +699,7 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let accent = a.theme_color();
     let m = loading.map_or(&a.mstate, |s| &s.snap);
     let art = loading.map_or(&a.art, |s| &s.art);
-    let (cx, cy) = (EXP_W / 2.0, 170.0);
-    let outer = if m.audiobook.is_some() { 89.0 } else { 63.0 };
-    let prev = Rect::new(cx - outer - 19.0, cy - 19.0, 38.0, 38.0);
+    let cy = MEDIA_VOLUME_STRIP.cy();
     // A paused session may still need the lyrics toggle while its title is missing.
     if a.mstate.has_session && a.players.picker.is_none() {
         draw_media_lyrics(a, cy, accent, ca, hits);
@@ -758,8 +761,12 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.text(&media_time(dur), Rect::new(536.0, bar.y, 50.0, bar.h), &f.media_meta, time_color, Align::Center);
     }
 
+    // Reserve the normal lyrics counter and both jump slots even when hidden.
+    let lyrics_end = LYRICS_CHOICE_X + LYRICS_LABEL_W + LYRICS_ARROW_W;
+    let cx = (lyrics_end + MEDIA_VOLUME_STRIP.x) / 2.0;
     let play = Rect::new(cx - 25.0, cy - 25.0, 50.0, 50.0);
-    let next = Rect::new(cx + outer - 19.0, cy - 19.0, 38.0, 38.0);
+    let track = |dx: f32| Rect::new(cx + dx - 19.0, cy - 19.0, 38.0, 38.0);
+    let (prev, next) = (track(-89.0), track(89.0));
     for (r, act, glyph, available) in [
         (prev, Act::Prev, '\u{E892}', m.audiobook.map_or(m.can_prev, |b| b.previous)),
         (next, Act::Next, '\u{E893}', m.audiobook.map_or(m.can_next, |b| b.next)),
@@ -815,8 +822,8 @@ fn draw_media_lyrics(a: &App, cy: f32, accent: Color, ca: f32, hits: &mut Vec<Hi
 
     let Some((index, count)) = a.lyrics.choice_position().filter(|_| on) else { return };
     // Size for the largest index so the arrow stays put when cycling 9 → 10.
-    let label_w = if count < 10 { 28. } else { 42. };
-    let next = Rect::new(toggle.x + toggle.w + 4., toggle.y, label_w + 22., toggle.h);
+    let label_w = if count < 10 { LYRICS_LABEL_W } else { 42. };
+    let next = Rect::new(LYRICS_CHOICE_X, toggle.y, label_w + LYRICS_ARROW_W, toggle.h);
     hits.push(Hit { r: next, act: Act::LyricsNext });
     let color = if hot(a, Act::LyricsNext) {
         g.fill_rrect(next, 15., HOVER.fade(ca));
@@ -836,7 +843,7 @@ fn draw_media_volume(a: &App, accent: Color, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let native = a.native_media_volume();
     let reading = native.map(|volume| (volume.fraction(), volume.muted)).or(a.media_volume);
-    let strip = Rect::new(408.0, 153.0, 174.0, 34.0);
+    let strip = MEDIA_VOLUME_STRIP;
     let Some((level, muted)) = reading else {
         if a.mstate.has_session {
             g.text("音量不可用", strip, &g.fonts.tiny, T3.fade(ca), Align::Right);

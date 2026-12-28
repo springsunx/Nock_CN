@@ -166,6 +166,18 @@ pub struct Config {
     /// Explicit path to TOTALCMD64.EXE / TOTALCMD.EXE; empty auto-detects.
     #[cfg(windows)]
     pub tc_path: String,
+    #[cfg(windows)]
+    pub ocr_dir: String,
+    #[cfg(windows)]
+    pub ocr_models: String,
+    #[cfg(windows)]
+    pub ocr_ready: bool,
+    #[cfg(windows)]
+    pub ocr_enabled: bool,
+    #[cfg(windows)]
+    pub ocr_model: u16,
+    #[cfg(windows)]
+    pub ocr_layout: u16,
     /// Command line template for revealing a file in Total Commander; empty
     /// uses the built-in `/O /T /P {path}`.
     #[cfg(windows)]
@@ -340,6 +352,18 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         tc_path: String::new(),
         #[cfg(windows)]
+        ocr_dir: String::new(),
+        #[cfg(windows)]
+        ocr_models: String::new(),
+        #[cfg(windows)]
+        ocr_ready: false,
+        #[cfg(windows)]
+        ocr_enabled: false,
+        #[cfg(windows)]
+        ocr_model: 1,
+        #[cfg(windows)]
+        ocr_layout: 0,
+        #[cfg(windows)]
         tc_args: String::new(),
         #[cfg(windows)]
         tc_open_args: String::new(),
@@ -447,6 +471,18 @@ pub fn load_config() -> Config {
                 "reveal_tc" => cfg.reveal_tc = on,
                 #[cfg(windows)]
                 "tc_path" => cfg.tc_path = v.trim().to_string(),
+                #[cfg(windows)]
+                "ocr_dir" => cfg.ocr_dir = v.trim().to_owned(),
+                #[cfg(windows)]
+                "ocr_models" => cfg.ocr_models = v.trim().to_owned(),
+                #[cfg(windows)]
+                "ocr_ready" => cfg.ocr_ready = on,
+                #[cfg(windows)]
+                "ocr_enabled" => cfg.ocr_enabled = on,
+                #[cfg(windows)]
+                "ocr_model" => cfg.ocr_model = v.trim().parse().ok().filter(|n| *n <= 2).unwrap_or(1),
+                #[cfg(windows)]
+                "ocr_layout" => cfg.ocr_layout = v.trim().parse().ok().filter(|n| *n <= 2).unwrap_or(0),
                 #[cfg(windows)]
                 "tc_args" => cfg.tc_args = v.trim().to_string(),
                 #[cfg(windows)]
@@ -628,6 +664,9 @@ pub fn save_config(c: &Config) {
     #[cfg(windows)]
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\nmedia_pause_seconds={}\n",
         b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order, c.media_pause_seconds);
+    #[cfg(windows)]
+    let text = text + &format!("ocr_enabled={}\nocr_model={}\nocr_dir={}\nocr_models={}\nocr_ready={}\nocr_layout={}\n",
+        b(c.ocr_enabled), c.ocr_model, c.ocr_dir, c.ocr_models, b(c.ocr_ready), c.ocr_layout);
     #[cfg(windows)]
     let text = text + &format!("panel_preview={}\nshell_preview={}\nhold_preview={}\npreview_fullscreen={}\nsearch_preview={}\nsearch_fullscreen={}\nreveal_tc={}\ntc_path={}\ntc_args={}\ntc_open_args={}\n",
         b(c.panel_preview), b(c.shell_preview), b(c.hold_preview), b(c.preview_fullscreen), b(c.search_preview), b(c.search_fullscreen), b(c.reveal_tc), c.tc_path, c.tc_args, c.tc_open_args);

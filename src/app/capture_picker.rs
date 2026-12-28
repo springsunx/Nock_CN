@@ -4,22 +4,26 @@
 use super::*;
 
 const HINT: &str = "移动鼠标切换屏幕 · 拖动框选或单击窗口 · Enter 截取本屏 · Esc";
+const OCR_HINT: &str = "移动鼠标切换屏幕 · 拖动框选或单击窗口 · Esc 取消";
 
 // A topmost window with mouse capture is not necessarily the foreground
 // keyboard window. Bind only these two keys to the short-lived picker thread.
 const CANCEL_KEY: i32 = 0x4E01;
 const SCREEN_KEY: i32 = 0x4E02;
 pub(super) struct PickerKeys {
+    mode: CaptureMode,
     cancel: bool,
     screen: bool,
 }
 
 impl PickerKeys {
-    pub(super) fn register() -> Self {
+    pub(super) fn register(mode: CaptureMode) -> Self {
         unsafe {
             Self {
+                mode,
                 cancel: RegisterHotKey(None, CANCEL_KEY, MOD_NOREPEAT, VK_ESCAPE.0.into()).is_ok(),
-                screen: RegisterHotKey(None, SCREEN_KEY, MOD_NOREPEAT, VK_RETURN.0.into()).is_ok(),
+                screen: mode == CaptureMode::Region
+                    && RegisterHotKey(None, SCREEN_KEY, MOD_NOREPEAT, VK_RETURN.0.into()).is_ok(),
             }
         }
     }
@@ -51,6 +55,7 @@ impl Drop for PickerKeys {
 }
 
 pub(super) struct Picker {
+    mode: CaptureMode,
     canvas: Option<Canvas>,
     frame: Frame,
     windows: Vec<RECT>,
@@ -75,6 +80,7 @@ impl Canvas {
 impl Picker {
     pub(super) fn new(frame: Frame, windows: Vec<RECT>, scale: f32) -> Self {
         Self {
+            mode: CaptureMode::Region,
             canvas: None,
             frame,
             windows,
@@ -179,14 +185,15 @@ impl Picker {
             smooth_pill(g, &size, label, scale);
             if !self.dragging {
                 let screen = self.bounds();
+                let hint = if self.mode == CaptureMode::Ocr { OCR_HINT } else { HINT };
                 let width =
-                    (g.text_width(HINT, &g.fonts.small) * scale + 36. * scale).ceil() as i32;
+                    (g.text_width(hint, &g.fonts.small) * scale + 36. * scale).ceil() as i32;
                 let width = width.min((screen.right - screen.left - 16).max(1));
                 let left = screen.left + (screen.right - screen.left - width) / 2;
                 let top = screen.top + ((screen.bottom - screen.top) as f32 * 0.82) as i32;
                 smooth_pill(
                     g,
-                    HINT,
+                    hint,
                     RECT {
                         left,
                         top,
@@ -225,6 +232,7 @@ impl Picker {
             return Some(false);
         }
         self.canvas = None;
+        next.mode = self.mode;
         next.canvas = Some(Canvas::new(&next.frame).ok()?);
         *bounds = rect;
         next.area = next.at(local_point(pt, *bounds));
@@ -233,6 +241,7 @@ impl Picker {
     }
 
     pub(super) unsafe fn pick(mut self, mut bounds: RECT, keys: &PickerKeys) -> Option<Frame> {
+        self.mode = keys.mode;
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_ok() {
             self.follow_cursor(&mut bounds, cursor)?;
@@ -284,7 +293,7 @@ impl Picker {
             if self.finished { break; }
             keys.route(&mut msg, hwnd);
             if msg.hwnd == hwnd && (matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP)
-                || (msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize)) {
+                || (self.mode == CaptureMode::Region && msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize)) {
                 let mut pt = msg.pt;
                 if msg.message == WM_KEYDOWN {
                     let _ = GetCursorPos(&mut pt);
@@ -417,6 +426,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM)
             picker.origin = None;
         }
         WM_KEYDOWN if w.0 == VK_RETURN.0 as usize => {
+            if picker.mode != CaptureMode::Region { return LRESULT(0); }
             picker.area = Some(picker.bounds());
             picker.finished = true;
             picker.origin = None;
@@ -453,7 +463,7 @@ mod tests {
     fn picker_hotkeys_route_only_the_owned_thread_messages() {
         let hwnd = HWND(1usize as *mut _);
         // Synthetic registrations must never unregister keys from this test thread.
-        let mut keys = std::mem::ManuallyDrop::new(PickerKeys { cancel: false, screen: false });
+        let mut keys = std::mem::ManuallyDrop::new(PickerKeys { mode: CaptureMode::Region, cancel: false, screen: false });
         let mut event = MSG { message: WM_HOTKEY, wParam: WPARAM(SCREEN_KEY as usize), ..Default::default() };
         keys.route(&mut event, hwnd);
         assert_eq!(event.message, WM_HOTKEY);
@@ -476,7 +486,7 @@ mod tests {
             let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""),
                 WS_POPUP, -32000, -32000, 10, 10, None, None, None, None).unwrap();
             for id in [SCREEN_KEY, CANCEL_KEY, SCREEN_KEY] {
-                let keys = PickerKeys::register();
+                let keys = PickerKeys::register(CaptureMode::Region);
                 assert!(keys.screen && keys.cancel, "Esc or Enter is already in use");
                 let mut p = picker();
                 p.area = Some(p.windows[0]);
@@ -492,6 +502,8 @@ mod tests {
                 assert!(p.finished);
                 assert_eq!(p.area, (id == SCREEN_KEY).then_some(p.bounds()));
             }
+            let keys = PickerKeys::register(CaptureMode::Ocr);
+            assert!(keys.cancel && !keys.screen);
             DestroyWindow(hwnd).unwrap();
         }
     }
@@ -583,11 +595,13 @@ mod tests {
         let mut bounds = main;
         let a = POINT { x: 25, y: 60 };
         let b = POINT { x: -60, y: 70 };
+        p.mode = CaptureMode::Ocr;
         assert_eq!(p.follow_with(&mut bounds, a, || panic!("same screen")), Some(false));
         assert_eq!(p.follow_with(&mut bounds, b, || {
             Some((left, Picker::new(Frame::new(600, 400)?, vec![], 1.5)))
         }), Some(true));
         assert_eq!((bounds, p.scale, p.area), (left, 1.5, Some(p.bounds())));
+        assert!(p.mode == CaptureMode::Ocr);
         p.origin = Some(local_point(b, bounds));
         assert_eq!(p.follow_with(&mut bounds, a, || panic!("drag in progress")), Some(false));
         assert_eq!(p.at(local_point(a, bounds)), Some(RECT { left: 540, top: 110, right: 600, bottom: 121 }));
@@ -752,6 +766,12 @@ mod tests {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut p as *mut _ as isize);
             proc(hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
             assert!(!p.finished); // Ignore an opening click's release.
+            p.mode = CaptureMode::Ocr;
+            let previous = p.area;
+            proc(hwnd, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
+            assert!(!p.finished);
+            assert_eq!(p.area, previous);
+            p.mode = CaptureMode::Region;
             proc(hwnd, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
             assert!(p.finished);
             assert_eq!(p.area, Some(p.bounds()));

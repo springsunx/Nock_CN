@@ -17,6 +17,11 @@ use crate::{store, sys, ui};
 use crate::shortcuts::Command as Shortcut;
 mod keys;
 mod lyrics;
+mod ocr;
+pub(crate) use ocr::{open_ocr, ocr_checked, resume_ocr};
+pub(crate) use ocr::download::verify_local as verify_local_ocr;
+#[cfg(test)]
+pub(crate) use ocr::download::READY as WM_OCR_DOWNLOAD;
 pub(crate) use keys::capture_registered;
 
 pub(crate) const WM_OPEN: u32 = WM_APP + 16;
@@ -48,6 +53,7 @@ const CATEGORIES: [(Category, &str, char); 9] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
+    Ocr,
     Lyrics,
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
     FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound, CountdownSound,
@@ -60,6 +66,7 @@ enum Switch {
 impl Switch {
     fn value(self, config: &store::Config, autostart: bool) -> bool {
         match self {
+            Self::Ocr => config.ocr_enabled,
             Self::Lyrics => config.top_bar && config.lyrics_enabled,
             Self::NoticeVolume => config.notices.volume,
             Self::NoticeBrightness => config.notices.brightness,
@@ -98,6 +105,7 @@ impl Switch {
 
     fn toggle(self, app: &mut App) {
         match self {
+            Self::Ocr => ocr::toggle(app),
             Self::Lyrics => app.toggle_lyrics(),
             Self::NoticeVolume | Self::NoticeBrightness | Self::NoticeMicrophone | Self::NoticeCaps
             | Self::NoticeNum | Self::NoticeScroll | Self::Pinned(_) => {
@@ -173,7 +181,7 @@ impl Switch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene, NoticeDuration, CountdownHold, AiDpi, ActivatePage, LyricsScript }
+enum Choice { Monitor, MediaPause, ClockStyle, Glance, Water, Eyes, Buddy, Scene, NoticeDuration, CountdownHold, AiDpi, ActivatePage, LyricsScript, OcrLayout, OcrModel }
 
 const MEDIA_PAUSE: &[(u16, &str)] = &[
     (0, "关闭"), (5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒"),
@@ -196,6 +204,8 @@ const SCENES: &[(u16, &str)] = &[
 impl Choice {
     fn entries(self) -> &'static [(u16, &'static str)] {
         match self {
+            Self::OcrLayout => &[(0, "保留换行"), (1, "合并段落"), (2, "单行文本")],
+            Self::OcrModel => &[(0, "Tiny · 6.0 MiB"), (1, "Small · 29.7 MiB"), (2, "Medium · 132.2 MiB")],
             Self::LyricsScript=>&[(0,"原文"),(1,"简体优先"),(2,"繁体")],
             Self::AiDpi => &[(72,"72 DPI"),(96,"96 DPI"),(150,"150 DPI（默认）"),(200,"200 DPI"),(300,"300 DPI"),(600,"600 DPI")],
             Self::CountdownHold => &[(5,"5 秒"),(10,"10 秒"),(15,"15 秒（默认）"),(30,"30 秒"),(60,"60 秒")],
@@ -213,6 +223,8 @@ impl Choice {
 
     fn value(self, cfg: &store::Config, options: &Options) -> u16 {
         match self {
+            Self::OcrLayout => cfg.ocr_layout,
+            Self::OcrModel => cfg.ocr_model,
             Self::LyricsScript=>cfg.lyrics_script as u16,
             Self::AiDpi => cfg.ai_copy_dpi,
             Self::CountdownHold => cfg.countdown_hold_secs,
@@ -259,6 +271,11 @@ impl Choice {
 
     fn apply(self, app: &mut App, value: u16) {
         match self {
+            Self::OcrModel => ocr::select_model(app, value),
+            Self::OcrLayout => {
+                app.cfg.ocr_layout = value.min(2);
+                store::save_config(&app.cfg);
+            }
             Self::LyricsScript=>{app.cfg.lyrics_script=value.min(2) as u8;store::save_config(&app.cfg);app.sync_lyrics();app.render();},
             Self::AiDpi => {app.cfg.ai_copy_dpi=store::ai_copy_dpi(value);store::save_config(&app.cfg);}
             Self::CountdownHold => {app.cfg.countdown_hold_secs=store::countdown_hold_secs(value);store::save_config(&app.cfg);}
@@ -281,7 +298,7 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs, PreviewNotice, LyricsReload }
+enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs, PreviewNotice, LyricsReload, OcrComponent, OcrModels, OcrCheck, OcrReset, OcrDownload, OcrManual, OcrPaths }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -406,6 +423,15 @@ impl Category {
                     Row { label: "自定义定位文件参数", detail: "“在文件夹中显示”等操作使用，支持 {path} 与 {dir} 占位符", action: Action::Run(Command::EditTcArgs) },
                     Row { label: "自定义打开目录参数", detail: "搜索框打开文件夹时使用，支持 {path} 与 {dir} 占位符，留空使用默认参数", action: Action::Run(Command::EditTcOpenArgs) },
                 ] },
+                Group { title: "OCR 文字识别 · 多语言自动识别", rows: &[
+                    toggle("启用截图文字识别", Switch::Ocr),
+                    pick("识别模型", Choice::OcrModel),
+                    pick("输出排版", Choice::OcrLayout),
+                    row("模型管理", Action::Run(Command::OcrDownload)),
+                    Row { label: "运行库目录", detail: "默认使用 Nock 同目录下的 ocr\\onnxruntime.dll", action: Action::Run(Command::OcrComponent) },
+                    Row { label: "模型目录", detail: "选择包含 det.onnx、rec.onnx 和 dict.txt 的目录", action: Action::Run(Command::OcrModels) },
+                    row("检测配置", Action::Run(Command::OcrCheck)),
+                ] },
             ] },
         }
     }
@@ -431,6 +457,7 @@ pub(crate) struct Options {
     source_drag: Option<lyrics::SourceDrag>,
     source_test: Option<crate::lyrics::probe::Tester>,
     source_editing: bool,
+    ocr: ocr::State,
     hits: Vec<Hit>,
     hot: Option<Action>,
     focus: Option<Action>,
@@ -486,6 +513,7 @@ impl Options {
             hwnd, gfx, scale, width, height, monitors: monitor_count(),
             autostart: sys::autostart_enabled(), scene: 0, category: Category::Display,
             scroll: 0.0, scroll_max: 0.0, track: None, scroll_grab: None, source_drag: None, source_test: None, source_editing: false,
+            ocr: ocr::State::default(),
             hits: Vec::new(), hot: None, focus: None, tracking: false, status: "", recording: None, key_error: None,
         })
     }
@@ -567,9 +595,9 @@ impl Options {
             g.text("点击组合键录入，或点铅笔手动输入", Rect::new(view.x + 80.0, 68.0, view.w - 80.0, 30.0), &f.small, MUTED, Align::Right);
         }
         let length = if self.category == Category::Tabs { self.tabs_height(view, cfg) }
-            else if self.category == Category::Keys { keys::height(view) }
+            else if self.category == Category::Keys { keys::height(view, cfg) }
             else if self.category == Category::Media { lyrics::height(cfg) }
-            else { self.category.groups().iter().map(group_height).sum() };
+            else { self.category.groups().iter().map(|g| group_height(g, self.ocr.rows(g, cfg))).sum() };
         self.scroll_max = (length - view.h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.scroll_max);
         g.clipped(view, || {
@@ -605,13 +633,15 @@ impl Options {
                 _ => status,
             }
         };
-        let ink = if self.key_error.is_some() { Color::rgb(255, 164, 137) } else { MUTED };
+        let download_error = self.ocr.failed.filter(|_| self.category == Category::System)
+            .map(|reason| format!("{reason}，可点「手动安装」"));
+        let ink = if self.key_error.is_some() || download_error.is_some() { Color::rgb(255, 164, 137) } else { MUTED };
         if let Some(test) = self.source_test.as_ref().filter(|t| self.category == Category::Media && self.key_error.is_none() && !t.heading.is_empty()) {
             g.text(&test.heading, Rect::new(19., footer + 4., self.width - 174., 18.), &f.tiny, MUTED, Align::Left);
             let color = match test.ok {Some(true) => Color::rgb(144, 207, 159), Some(false) => Color::rgb(255, 164, 137), None => MUTED};
             g.text(&test.message, Rect::new(19., footer + 23., self.width - 174., 22.), &f.small, color, Align::Left);
         } else {
-            g.text(self.key_error.as_deref().unwrap_or(status), Rect::new(19.0, footer, self.width - 174.0, FOOTER), &f.small, ink, Align::Left);
+            g.text(self.key_error.as_deref().or(download_error.as_deref()).unwrap_or(status), Rect::new(19.0, footer, self.width - 174.0, FOOTER), &f.small, ink, Align::Left);
         }
         let folder = Rect::new(self.width - 142.0, footer + 9.0, 127.0, 32.0);
         g.fill_rrect(folder, 10., PANEL_FIELD);
@@ -628,6 +658,10 @@ impl Options {
 
     fn draw_hit(&self, action: Action, r: Rect, hits: &mut Vec<Hit>, content: bool, accent: Color, selected: bool) {
         hits.push(Hit { rect: r, action, content });
+        // Keep the hover and focus outline visible around the switch without enlarging its hit area.
+        let r = if matches!(action, Action::Toggle(_) | Action::Tab(_) | Action::SourceToggle(_)) {
+            Rect::new(r.x - 3., r.y - 3., r.w + 6., r.h + 6.)
+        } else { r };
         if selected {
             self.gfx.fill_rrect(r, 10.0, ui::selection(accent));
         } else if self.hot == Some(action) {
@@ -638,6 +672,15 @@ impl Options {
         }
     }
 
+    fn draw_switch(&self, row: Rect, action: Option<Action>, on: bool, accent: Color, hits: &mut Vec<Hit>) {
+        let r = switch_rect(row);
+        if let Some(action) = action {
+            self.draw_hit(action, r, hits, true, accent, false);
+        }
+        self.gfx.fill_rrect(r, 9.0, if on { accent } else { ui::SWITCH_OFF });
+        self.gfx.fill_circle(r.x + if on { 25.0 } else { 9.0 }, r.cy(), 6., Color::white(1.));
+    }
+
     fn draw_groups(&self, view: Rect, mut y: f32, cfg: &store::Config, accent: Color, hits: &mut Vec<Hit>) {
         let g = &self.gfx;
         let f = &g.fonts;
@@ -646,23 +689,24 @@ impl Options {
                 g.text(group.title, Rect::new(view.x + 1.0, y, view.w, 23.0), &f.menu, MUTED, Align::Left);
                 y += 27.0;
             }
-            let height: f32 = group.rows.iter().map(row_height).sum();
+            let rows = self.ocr.rows(group, cfg);
+            let height: f32 = rows.iter().map(row_height).sum();
             let card = Rect::new(view.x, y, view.w, height);
             g.fill_rrect(card, 14., GROUP);
-            for (i, row) in group.rows.iter().enumerate() {
+            for (i, row) in rows.iter().enumerate() {
                 let r = Rect::new(view.x + 11.0, y, view.w - 22.0, row_height(row));
                 if i > 0 { g.fill_rrect(Rect::new(r.x, r.y, r.w, 1.0), 0.0, LINE); }
                 let mut text = Rect::new(r.x + 1.0, r.y, r.w - 45.0, r.h);
                 match row.action {
                     Action::Toggle(switch) => {
-                        self.draw_hit(row.action, r, hits, true, accent, false);
-                        paint_switch(g, r, accent, switch.value(cfg, self.autostart));
+                        self.draw_switch(r, Some(row.action), switch.value(cfg, self.autostart), accent, hits);
                     }
                     Action::Pick(choice) => {
                         let play_width = if choice == Choice::Scene { 53.0 } else { 0.0 };
                         let select_width = (r.w * 0.48).min(if play_width > 0.0 { 180.0 } else { 140.0 });
                         let button = Rect::new(r.x + r.w - select_width - play_width, r.cy() - 15.0, select_width, 30.0);
-                        let selectable = choice != Choice::Monitor || self.monitors > 1;
+                        let selectable = (choice != Choice::Monitor || self.monitors > 1)
+                            && (choice != Choice::OcrModel || !self.ocr.downloading());
                         g.fill_rrect(button, 10., PANEL_FIELD);
                         if selectable {
                             self.draw_hit(row.action, button, hits, true, accent, false);
@@ -679,6 +723,11 @@ impl Options {
                             g.text("播放", play, &f.small, TEXT, Align::Center);
                         }
                     }
+                    Action::Run(Command::OcrDownload | Command::OcrCheck) => {
+                        self.draw_ocr_actions(r, cfg, accent, hits, row.action == Action::Run(Command::OcrCheck));
+                        y += r.h;
+                        continue;
+                    }
                     Action::Run(command) => {
                         self.draw_hit(row.action, r, hits, true, accent, false);
                         if matches!(command, Command::DateSettings) {
@@ -693,9 +742,14 @@ impl Options {
                     _ => {}
                 }
                 if !row.detail.is_empty() {
-                    text.y += 6.0;
+                    text.y += (r.h - 42.) / 2.;
                     text.h = 23.0;
-                    g.text(row.detail, Rect::new(text.x, r.y + 29.0, text.w, 17.0), &f.small, MUTED, Align::Left);
+                    let detail = match row.action {
+                        Action::Run(Command::OcrComponent) if !cfg.ocr_dir.is_empty() => &cfg.ocr_dir,
+                        Action::Run(Command::OcrModels) if !cfg.ocr_models.is_empty() => &cfg.ocr_models,
+                        _ => row.detail,
+                    };
+                    g.text(detail, Rect::new(text.x, text.y + 23.0, text.w, 17.0), &f.small, MUTED, Align::Left);
                 }
                 g.text(row.label, text, &f.tab, TEXT, Align::Left);
                 y += r.h;
@@ -751,10 +805,9 @@ impl Options {
             let r = Rect::new(view.x + 10.0 + (i % columns) as f32 * column_w, y + (i / columns) as f32 * 44.0, column_w - 20.0, 44.0);
             if i >= columns { g.fill_rrect(Rect::new(r.x, r.y, r.w, 1.0), 0.0, LINE); }
             let visible = page.visible(cfg.hidden_tabs);
-            if !visible || !only_one {
-                self.draw_hit(Action::Tab(page), r, hits, true, accent, false);
-            }
-            paint_switch(g, r, if visible && only_one { accent.fade(0.6) } else { accent }, visible);
+            let locked = visible && only_one;
+            self.draw_switch(r, (!locked).then_some(Action::Tab(page)), visible,
+                if locked { accent.fade(0.6) } else { accent }, hits);
             g.text(ui::tab_label(page), Rect::new(r.x, r.y, r.w - 98.0, r.h), &f.tab, TEXT, Align::Left);
             for (down, enabled, label, x) in [
                 (false, i > 0, "↑", r.x + r.w - 96.0),
@@ -827,16 +880,22 @@ impl Options {
     }
 }
 
-fn row_height(row: &Row) -> f32 { if row.detail.is_empty() { 47.0 } else { 54.0 } }
-
-fn group_height(group: &Group) -> f32 {
-    group.rows.iter().map(row_height).sum::<f32>() + 11.0 + if group.title.is_empty() { 0.0 } else { 27.0 }
+fn row_height(row: &Row) -> f32 {
+    match row.action {
+        Action::Run(Command::OcrComponent | Command::OcrModels) => 46.,
+        Action::Run(Command::OcrDownload) => 62.,
+        Action::Run(Command::OcrCheck) | Action::Pick(Choice::OcrLayout | Choice::OcrModel) | Action::Toggle(Switch::Ocr) => 36.,
+        _ if row.detail.is_empty() => 47.,
+        _ => 54.,
+    }
 }
 
-fn paint_switch(g: &Gfx, r: Rect, accent: Color, on: bool) {
-    let r = Rect::new(r.x + r.w - 34.0, r.cy() - 9.0, 34.0, 18.0);
-    g.fill_rrect(r, 9.0, if on { accent } else { ui::SWITCH_OFF });
-    g.fill_circle(r.x + if on { 25.0 } else { 9.0 }, r.cy(), 6., Color::white(1.));
+fn group_height(group: &Group, rows: &[Row]) -> f32 {
+    rows.iter().map(row_height).sum::<f32>() + 11.0 + if group.title.is_empty() { 0.0 } else { 27.0 }
+}
+
+fn switch_rect(row: Rect) -> Rect {
+    Rect::new(row.x + row.w - 34.0, row.cy() - 9.0, 34.0, 18.0)
 }
 
 fn monitor_count() -> u8 { sys::monitors().len().clamp(1, 16) as u8 }
@@ -851,6 +910,10 @@ pub(crate) fn visible_window(app: &App) -> Option<HWND> {
 }
 
 pub(crate) fn open(app: &mut App) {
+    open_with_ocr_error(app, None);
+}
+
+fn open_with_ocr_error(app: &mut App, problem: Option<&'static str>) {
     let accent = app.theme_color();
     if app.launcher_open() {
         app.close_launcher();
@@ -864,6 +927,14 @@ pub(crate) fn open(app: &mut App) {
         options.recording = None;
         options.key_error = None;
         options.status = "";
+        options.ocr.refresh(&app.cfg);
+        if let Some(problem) = problem {
+            options.ocr.paths = true;
+            options.category = Category::System;
+            options.scroll = f32::MAX;
+            options.focus = Some(Action::Run(Command::OcrModels));
+            options.key_error = Some(problem.into());
+        }
         options.reflow(options.bounds(), None);
         if options.paint(&app.cfg, accent).is_ok() {
             unsafe {
@@ -968,6 +1039,22 @@ fn activate(app: &mut App, hit: Hit) {
             }
         }
         Action::Run(command) => match command {
+            Command::OcrComponent | Command::OcrModels => {
+                return ocr::pick(options.hwnd, command, crate::app::OcrPaths::from_config(&app.cfg).ok());
+            }
+            Command::OcrReset => ocr::reset(app),
+            Command::OcrCheck => {
+                options.ocr.failed = None;
+                options.ocr.refresh(&app.cfg);
+                let status = app.check_ocr();
+                if let Some(options) = &mut app.options { options.status = status; }
+            }
+            Command::OcrDownload => ocr::download_or_cancel(app),
+            Command::OcrManual => ocr::manual(options, hit.rect, app.cfg.ocr_model),
+            Command::OcrPaths => {
+                options.ocr.paths = !options.ocr.paths;
+                options.scroll = f32::MAX;
+            }
             Command::LyricsReload => app.reload_lyrics(),
             Command::DateSettings => crate::datetime::settings(options.hwnd, app),
             Command::OpenFolder => sys::open(&store::data_dir().to_string_lossy(), ""),
@@ -1099,7 +1186,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     // Only input and asynchronous layout messages need app state. In particular,
     // moving or presenting the layered window can synchronously send other messages.
     if !matches!(msg, WM_CLOSE | WM_NCHITTEST | WM_MOUSEMOVE | crate::WM_MOUSELEAVE | WM_LBUTTONDOWN
-        | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KILLFOCUS | WM_DPICHANGED | WM_REPOSITION | WM_TIMER | crate::lyrics::probe::WM_READY)
+        | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KILLFOCUS | WM_DPICHANGED | WM_REPOSITION | WM_TIMER | crate::lyrics::probe::WM_READY | ocr::download::READY)
     {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
@@ -1109,6 +1196,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     };
     let (x, y) = (crate::lo(lp) as f32 / options.scale, crate::hi(lp) as f32 / options.scale);
     match msg {
+        ocr::download::READY => ocr::finish_download(app),
+        WM_TIMER if wp.0 == ocr::PROGRESS_TIMER => {
+            if options.category == Category::System && visible_window(app).is_some() { redraw(app); }
+        }
         crate::lyrics::probe::WM_READY => {
             if !options.source_editing && options.source_test.as_mut().is_some_and(|t| t.poll()) {
                 redraw(app);
@@ -1246,6 +1337,21 @@ mod tests {
     use crate::app::{Act, EXP_H, EXP_W};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
+    fn check_switch_hits(o: &Options) {
+        for hit in o.hits.iter().filter(|h| matches!(h.action,
+            Action::Toggle(_) | Action::Tab(_) | Action::SourceToggle(_))) {
+            let r = hit.rect;
+            assert_eq!((r.w, r.h), (34., 18.));
+            if !o.view().contains(r.cx(), r.cy()) { continue; }
+            let toggles = |x, y| o.hit_at(x, y).is_some_and(|h| h.action == hit.action);
+            assert!(toggles(r.cx(), r.cy()));
+            assert!(toggles(r.x + 3., r.cy()) && toggles(r.x + r.w - 3., r.cy()));
+            assert!(!toggles(r.x - 1., r.cy()) && !toggles(r.x + r.w + 1., r.cy()));
+            assert!(!toggles(r.cx(), r.y - 1.) && !toggles(r.cx(), r.y + r.h + 1.));
+            assert!(!toggles(o.view().x + 16., r.cy()));
+        }
+    }
+
     #[test]
     #[ignore = "Windows drawing surface and isolated NOCK_TEST_APPDATA"]
     fn options_categories_at_each_scale() {
@@ -1272,17 +1378,31 @@ mod tests {
                 crate::app::panel_layout_tests::check_pixel(&o.gfx, scale, tab.rect.x + 6., tab.rect.cy(), ui::selection(accent));
                 assert!(o.gfx.text_width(label, &o.gfx.fonts.tab) <= tab.rect.w - 37.);
                 assert!(o.hits.iter().all(|hit| hit.rect.x >= 0. && hit.rect.x + hit.rect.w <= WIDTH));
+                check_switch_hits(&o);
                 crate::app::panel_layout_tests::snapshot_gfx(&o.gfx, &format!("options-{i}"), scale, w as u32, h as u32);
+                if o.scroll_max > 0. {
+                    o.scroll = o.scroll_max;
+                    o.paint(&app.cfg, accent).unwrap();
+                    check_switch_hits(&o);
+                }
+                if category == Category::System {
+                    let ocr = o.hits.iter().find(|h| h.action == Action::Toggle(Switch::Ocr)).unwrap();
+                    assert!(o.view().contains(ocr.rect.cx(), ocr.rect.cy()));
+                    assert!(o.hit_at(o.view().x + 60., ocr.rect.cy()).is_none());
+                }
             }
             assert_eq!(o.preview_rows(o.view(), &app.cfg, |_, _| {}), 36.);
             o.width = 420.;
             o.category = Category::Tabs;
+            o.scroll = 0.;
             o.paint(&app.cfg, accent).unwrap();
+            check_switch_hits(&o);
             let mut tabs = o.hits.iter().filter(|hit| matches!(hit.action, Action::Tab(_)));
             let first = tabs.next().unwrap().rect;
             let second = tabs.next().unwrap().rect;
             assert!(second.y >= first.y + first.h);
-            assert!(first.w - 98. >= o.gfx.text_width("剪贴板", &o.gfx.fonts.tab));
+            let row_width = first.x + first.w - (o.view().x + 10.);
+            assert!(row_width - 98. >= o.gfx.text_width("剪贴板", &o.gfx.fonts.tab));
             crate::app::panel_layout_tests::snapshot_gfx(&o.gfx, "tabs-narrow", scale, (o.width * scale) as u32, h as u32);
         }
         unsafe { let _ = DestroyWindow(o.hwnd); }
