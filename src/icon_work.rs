@@ -18,31 +18,8 @@ impl Details {
     }
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
         use std::os::windows::fs::MetadataExt;
-        use windows::Win32::{
-            Foundation::{FILETIME, SYSTEMTIME},
-            System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
-        };
-        let ticks = meta.last_write_time();
-        let ft = FILETIME {
-            dwLowDateTime: ticks as u32,
-            dwHighDateTime: (ticks >> 32) as u32,
-        };
-        let mut utc = SYSTEMTIME::default();
-        let mut local = SYSTEMTIME::default();
-        let modified = unsafe {
-            if FileTimeToSystemTime(&ft, &mut utc).is_ok()
-                && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
-            {
-                format!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}",
-                    local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
-                )
-            } else {
-                "—".into()
-            }
-        };
         Self {
-            modified,
+            modified: local_file_time(meta.last_write_time()),
             size: if meta.is_dir() {
                 "文件夹".into()
             } else if meta.is_file() {
@@ -53,7 +30,32 @@ impl Details {
         }
     }
 }
-fn file_size(bytes: u64) -> String {
+
+pub(crate) fn local_file_time(ticks: u64) -> String {
+    use windows::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    };
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc).is_ok()
+            && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+        {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+            )
+        } else {
+            "—".into()
+        }
+    }
+}
+pub(crate) fn file_size(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }

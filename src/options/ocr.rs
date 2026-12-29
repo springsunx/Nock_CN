@@ -1,6 +1,5 @@
 use super::*;
 use crate::app::OcrPaths;
-use std::path::Path;
 pub(super) mod download;
 
 #[cfg(test)]
@@ -402,43 +401,6 @@ pub(crate) fn ocr_checked(app: &mut App, problem: Option<&'static str>) {
     };
     options.status = problem.unwrap_or("检测通过，可以在「控制 → 截图」中提取文字");
     redraw(app);
-}
-
-fn folder(owner: HWND, title: &str, current: Option<&Path>) -> Option<String> {
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoTaskMemFree, IBindCtx, CLSCTX_INPROC_SERVER,
-    };
-    use windows::Win32::UI::Shell::*;
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        dialog.SetTitle(&HSTRING::from(title)).ok()?;
-        dialog
-            .SetOptions(
-                dialog.GetOptions().ok()?
-                    | FOS_PICKFOLDERS
-                    | FOS_FORCEFILESYSTEM
-                    | FOS_PATHMUSTEXIST
-                    | FOS_NOCHANGEDIR,
-            )
-            .ok()?;
-        if let Some(path) = current {
-            let item: Result<IShellItem> =
-                SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None::<&IBindCtx>);
-            if let Ok(item) = item {
-                let _ = dialog.SetFolder(&item);
-            }
-        }
-        dialog.Show(Some(owner)).ok()?;
-        let raw = dialog
-            .GetResult()
-            .ok()?
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .ok()?;
-        let path = raw.to_string().ok();
-        CoTaskMemFree(Some(raw.0.cast()));
-        path
-    }
 }
 
 pub(super) fn pick(owner: HWND, command: Command, paths: Option<OcrPaths>) {

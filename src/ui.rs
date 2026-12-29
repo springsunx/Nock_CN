@@ -75,11 +75,16 @@ pub fn draw(a: &App, w: f32, h: f32, hits: &mut Vec<Hit>) {
     let c_alpha = (1.0 - t * 3.2).clamp(0.0, 1.0);
     let e_alpha = ((t - 0.45) / 0.55).clamp(0.0, 1.0);
     if c_alpha > 0.0 {
-        let content_w = w - AUTO_HIDE_SPACE;
+        let switch_x = w - AUTO_HIDE_SPACE;
+        let notes = if a.alerting() || a.alarm.started.is_some() { 0. } else { a.notes_space() };
+        let content_w = switch_x - notes;
         let content_h = if a.alarm.started.is_some() { h.min(TALL_NOTICE_H) } else { a.col_h() };
         draw_collapsed(a, content_w, content_h, c_alpha, hits);
         if !a.expanded {
-            draw_auto_hide(a, content_w, content_h, c_alpha, hits);
+            if notes > 0. {
+                draw_notes_button(a, Rect::new(content_w, 2., notes, content_h - 4.), c_alpha, hits);
+            }
+            draw_auto_hide(a, switch_x, content_h, c_alpha, hits);
         }
     }
     if e_alpha > 0.0 {
@@ -123,6 +128,12 @@ fn draw_confetti(a: &App, w: f32, h: f32, t: f32) {
 
 
 // ------------------------------------------------------------- collapsed ----
+
+fn draw_notes_button(a: &App, r: Rect, ca: f32, hits: &mut Vec<Hit>) {
+    hits.push(Hit { r, act: Act::Notes });
+    if hot(a, Act::Notes) { a.gfx.fill_rrect(r, 9., HOVER.fade(ca)); }
+    crate::notes::draw_icon(&a.gfx, r, 16., ca);
+}
 
 fn draw_auto_hide(a: &App, x: f32, h: f32, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
@@ -566,8 +577,12 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     // the active-tab highlight slides from tab to tab; each label takes the accent
     // colour in proportion to how much of the highlight is behind it
     let strip = a.indicators();
-    draw_indicators(a, strip, EXP_W - 72. - strip.width(), 22., ca, None);
-    let rects = tab_rects(&a.cfg, strip.width());
+    let reserved = strip.width() + a.notes_space();
+    if a.cfg.notes_icon {
+        draw_notes_button(a, Rect::new(settings.x - a.notes_space(), 8., a.notes_space(), 28.), ca, hits);
+    }
+    draw_indicators(a, strip, EXP_W - 72. - reserved, 22., ca, None);
+    let rects = tab_rects(&a.cfg, reserved);
     let pill = Rect::new(a.tab_x, 8.0, a.tab_w, 28.0);
     if a.page.visible(a.cfg.hidden_tabs) {
         g.fill_rrect(pill, 14.0, accent.fade(0.20 * ca));

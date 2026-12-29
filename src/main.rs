@@ -40,6 +40,8 @@ mod icons;
 #[cfg(windows)]
 mod shortcuts;
 #[cfg(windows)]
+mod notes;
+#[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
 #[path = "../rs/src/transport.rs"]

@@ -68,12 +68,33 @@ impl<I: Send + 'static, O: Send + 'static> Latest<I, O> {
         self.core.submit(Box::new(input));
     }
     pub fn poll(&mut self) -> Option<O> {
-        self.core.poll().map(|value| {
-            let Ok(value) = value.downcast::<O>() else {
-                unreachable!("worker output type");
-            };
-            *value
-        })
+        self.core.poll().map(Self::output)
+    }
+    /// For durability boundaries, e.g. before closing a document. Workers
+    /// used with this must not wait for a reply from the UI thread.
+    pub fn wait(&mut self) -> Option<O> {
+        if !self.pending() {
+            return None;
+        }
+        let latest = self
+            .core
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sequence;
+        self.core.outstanding = false;
+        self.core
+            .results
+            .iter()
+            .find(|(id, _)| *id == latest)
+            .map(|(_, value)| Self::output(value))
+    }
+    fn output(value: Value) -> O {
+        let Ok(value) = value.downcast::<O>() else {
+            unreachable!("worker output type");
+        };
+        *value
     }
     pub fn cancel(&mut self) {
         self.core.cancel();

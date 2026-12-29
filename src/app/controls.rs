@@ -714,6 +714,7 @@ impl App {
             Act::ExtractText if self.cfg.ocr_ready => Command::Ocr,
             Act::Tab(page) => Command::Tab(page),
             Act::Options => Command::Options,
+            Act::Notes => Command::Notes,
             Act::ControlCard(Card::Topmost) if !self.control_options => Command::Topmost,
             Act::ControlCard(Card::Desktop) if !self.control_options => Command::ArrangeDesktop,
             _ => return None,

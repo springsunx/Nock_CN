@@ -238,6 +238,7 @@ fn main() -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_KEYDOWN && notes::key(&msg) { continue; }
             if msg.message == WM_KEYDOWN
                 && text_input::paste_shortcut(VIRTUAL_KEY(msg.wParam.0 as u16))
                 && app().is_some_and(|a| a.is_editing_window(msg.hwnd))
@@ -325,6 +326,11 @@ unsafe extern "system" fn win_event(
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == notes::WM_OPEN {
+        notes::open(hwnd, wp.0 != 0);
+        return LRESULT(0);
+    }
+    if msg == WM_CLOSE && !notes::prepare_exit() { return LRESULT(0); }
     if msg == WM_TRAY {
         on_tray(hwnd, lp);
         return LRESULT(0);
@@ -417,6 +423,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             options::display_changed(a);
         }
         WM_DESTROY => {
+            notes::flush();
             let _ = WTSUnRegisterSessionNotification(hwnd);
             a.clear_alarm_effects();
             a.usage.finish();
@@ -564,6 +571,7 @@ fn open_app_menu(hwnd: HWND) {
             }
         }
         9 => {
+            if !notes::prepare_exit() { return; }
             let layout = app().and_then(|a| a.desktop_on_exit());
             desktop_layout::close_with_layout(layout, || unsafe { let _ = DestroyWindow(hwnd); });
             quit_now(hwnd);
@@ -640,6 +648,7 @@ mod tests {
             ("desktop layout", desktop_layout::WM_FINISHED),
             ("desktop refresh", desktop_layout::WM_REFRESH),
             ("options", options::WM_OPEN),
+            ("notes", notes::WM_OPEN),
             ("brightness", sys::WM_BRIGHT),
             ("tray", WM_TRAY),
             ("radio", radio::WM_RADIO),

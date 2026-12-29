@@ -297,6 +297,7 @@ impl Page {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
     Options,
+    Notes,
     TextEntry,
     Collapse,
     Pin,
@@ -1235,7 +1236,7 @@ impl App {
         if self.expanded || self.alarm.started.is_some() || self.alerting() {
             (w, h)
         } else {
-            (w + self.indicators().width(), h)
+            (w + self.indicators().width() + self.notes_space(), h)
         }
     }
 
@@ -1340,6 +1341,17 @@ impl App {
         self.cfg.peek = !self.cfg.peek;
         store::save_config(&self.cfg);
         self.plan_peek();
+    }
+
+    pub(crate) fn notes_space(&self) -> f32 {
+        if self.cfg.notes_icon { 27. } else { 0. }
+    }
+
+    pub(crate) fn toggle_notes_icon(&mut self) {
+        self.cfg.notes_icon = !self.cfg.notes_icon;
+        store::save_config(&self.cfg);
+        self.retarget();
+        if !self.hidden { self.render(); }
     }
 
     pub fn toggle_state_dot(&mut self) {
@@ -1749,7 +1761,7 @@ impl App {
             }
             T_HOVER => {
                 self.kill_timer(T_HOVER);
-                if !self.expanded && self.hot != Some(Act::AutoHide) && self.cursor_inside() {
+                if !self.expanded && !matches!(self.hot, Some(Act::AutoHide | Act::Notes)) && self.cursor_inside() {
                     if self.launcher_open() {
                         self.close_launcher();
                     }
@@ -2267,18 +2279,17 @@ impl App {
             }
         }
         if !self.expanded {
-            let over_switch = self.hit_at(x, y) == Some(Act::AutoHide);
-            let hot = over_switch.then_some(Act::AutoHide);
+            let hot = self.hit_at(x, y).filter(|a| matches!(a, Act::AutoHide | Act::Notes));
             if self.hot != hot {
                 self.hot = hot;
-                if over_switch {
+                if hot.is_some() {
                     self.set_timer(T_PANEL_TIP, 400);
                 } else {
                     self.cancel_panel_tip();
                 }
                 self.render();
             }
-            if over_switch {
+            if hot.is_some() {
                 self.kill_timer(T_HOVER);
             } else if self.cfg.hover_expand {
                 self.set_timer(T_HOVER, 120);
@@ -2451,6 +2462,7 @@ impl App {
             Some(Act::PlayerManage) => Some("从应用中选择"),
             Some(Act::TodoEdit(_)) => Some("点击编辑或设置提醒 · 拖动排序"),
             Some(Act::AutoHide) if !self.expanded => Some("自动隐藏"),
+            Some(Act::Notes) => Some("打开笔记"),
             Some(Act::Options) if self.expanded => Some("选项"),
             Some(act @ Act::Tab(page)) if self.expanded && self.control_shortcut(act).is_some() => Some(crate::ui::tab_label(page)),
             Some(act) if self.expanded && self.page == Page::Media => match act {
@@ -2495,6 +2507,11 @@ impl App {
             if self.switch_panel_preview(self.hit_at(x, y)) { return; }
             self.close_preview();
         }
+        if !self.expanded && self.hit_at(x, y) == Some(Act::Notes) {
+            self.kill_timer(T_HOVER);
+            crate::notes::request(self.hwnd, false);
+            return;
+        }
         if !self.expanded && self.hit_at(x, y) == Some(Act::AutoHide) {
             self.toggle_auto_hide();
             return;
@@ -2503,7 +2520,7 @@ impl App {
             self.toggle_control_microphone();
             return;
         }
-        let mic_mid = (self.sw.x - AUTO_HIDE_SPACE - self.indicators().width()) / 2.0;
+        let mic_mid = (self.sw.x - AUTO_HIDE_SPACE - self.indicators().width() - self.notes_space()) / 2.0;
         if !self.expanded && !self.alerting() && !self.timer_running() && !self.clock.active() && self.call_since.is_some() && x > mic_mid - 58.0 && x < mic_mid - 18.0 {
             self.toggle_control_microphone();
             self.render();
@@ -3075,6 +3092,7 @@ impl App {
             || act == Act::DesktopUndo { self.controls.feedback.clear(); }
         match act {
             Act::Options => crate::options::request_open(self.hwnd),
+            Act::Notes => crate::notes::request(self.hwnd, false),
             Act::LyricsToggle => {
                 if self.mstate.has_session {self.toggle_lyrics();}
             },
@@ -4199,7 +4217,7 @@ impl App {
     }
 
     fn current_tab_rect(&self) -> Option<Rect> {
-        crate::ui::tab_rects(&self.cfg, self.indicators().width()).into_iter()
+        crate::ui::tab_rects(&self.cfg, self.indicators().width() + self.notes_space()).into_iter()
             .find_map(|(page, rect)| (page == self.page).then_some(rect))
     }
 
@@ -5030,7 +5048,7 @@ impl App {
         let fs = fs_all && !(self.peek && self.fs_peekable) && (self.alarm.started.is_none() || self.tucked || kind==2);
         if fs {
             self.cancel_panel_tip();
-            if self.hot == Some(Act::AutoHide) {
+            if matches!(self.hot, Some(Act::AutoHide | Act::Notes)) {
                 self.hot = None;
             }
         }
@@ -5588,6 +5606,50 @@ mod preview {
 
     #[test]
     #[ignore = "requires Windows drawing surfaces and isolated NOCK_TEST_APPDATA"]
+    fn notes_icon_opens_a_window_without_changing_tabs() {
+        let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
+        assert_eq!(std::env::var_os("APPDATA").as_ref(), Some(&profile));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let window = TestWindow::new();
+        let mut a = App::new(window.0, 1.).unwrap();
+        a.cfg.notes_icon = true;
+        a.cfg.hover_expand = true;
+        a.cfg.buddy = 0;
+        let page = a.page;
+        let (width, _) = a.target_size();
+        let space = a.notes_space();
+        a.sw = Spring::new(width);
+        a.render();
+        let icon = a.rect_of(Act::Notes).unwrap();
+        assert!(icon.x + icon.w <= a.rect_of(Act::AutoHide).unwrap().x);
+        let (x, y) = (icon.cx() as i32, icon.cy() as i32);
+        a.on_mouse_move(x,y);
+        assert_eq!(a.panel_tip_text(),Some("打开笔记"));
+        a.on_lbutton_down(x,y);
+        a.on_lbutton_up(x,y);
+        assert!(!a.expanded && a.page == page);
+        let mut msg = MSG::default();
+        let id = crate::notes::WM_OPEN;
+        assert!(unsafe { PeekMessageW(&mut msg,Some(window.0),id,id,PM_REMOVE) }.as_bool());
+        assert_eq!(msg.wParam.0,0);
+        a.toggle_notes_icon();
+        assert!(a.rect_of(Act::Notes).is_none() && !store::load_config().notes_icon);
+        assert_eq!(a.target_size().0, width - space);
+        crate::shortcuts::Command::Notes.run(&mut a);
+        assert!(unsafe { PeekMessageW(&mut msg,Some(window.0),id,id,PM_REMOVE) }.as_bool());
+        assert_eq!(msg.wParam.0,1);
+        a.toggle_notes_icon();
+        a.expanded = true;
+        a.sw = Spring::new(EXP_W);
+        a.sh = Spring::new(EXP_H);
+        a.render();
+        let icon = a.rect_of(Act::Notes).unwrap();
+        assert!(icon.x + icon.w <= a.rect_of(Act::Options).unwrap().x);
+        assert!(store::load_config().notes_icon);
+    }
+
+    #[test]
+    #[ignore = "requires Windows drawing surfaces and isolated NOCK_TEST_APPDATA"]
     fn adaptive_media_width_follows_metadata_timers_and_mute() {
         use std::time::Duration;
         let profile = std::env::var_os("NOCK_TEST_APPDATA").unwrap();
@@ -5612,9 +5674,9 @@ mod preview {
             let label = "突然的自我  ·  孙露";
             let text = a.gfx.text_width(label, &a.gfx.fonts.small);
             assert_eq!(a.media_caption().0, label);
-            let gap = w - AUTO_HIDE_SPACE - 20. - 34. - 38. - text;
+            let gap = w - a.notes_space() - AUTO_HIDE_SPACE - 20. - 34. - 38. - text;
             assert!((9.0..=11.).contains(&gap), "caption to icon slot: {gap}");
-            assert!(w < COL_MEDIA_W - 60.);
+            assert!(w - a.notes_space() < COL_MEDIA_W - 60.);
             a.sw = Spring::new(w);
             a.sh = Spring::new(h);
             a.render();
@@ -5657,7 +5719,7 @@ mod preview {
             assert!(a.target_size().0 < focus && focus < minutes);
             track.title = "长歌名".repeat(30);
             a.apply_media_state(track);
-            assert_eq!(a.target_size().0, COL_MEDIA_W);
+            assert_eq!(a.target_size().0, COL_MEDIA_W + a.notes_space());
         }
     }
 
@@ -5695,7 +5757,7 @@ mod preview {
                 for auto_hide in [false, true] {
                     a.cfg.auto_hide = auto_hide;
                     let (w,h) = a.target_size();
-                    assert_eq!(w, COL_MEDIA_W, "timer must not widen the music notch");
+                    assert_eq!(w, COL_MEDIA_W + a.notes_space(), "timer must not widen the music notch");
                     a.sw = Spring::new(w);
                     a.sh = Spring::new(h);
                     a.render();
@@ -5715,7 +5777,7 @@ mod preview {
                 }
             }
             a.mstate = MediaState::default();
-            assert_eq!(a.target_size().0, COL_TIMER_W + 18.);
+            assert_eq!(a.target_size().0, COL_TIMER_W + 18. + a.notes_space());
         }
         assert_eq!(unsafe { GetForegroundWindow() },foreground);
     }
@@ -5776,7 +5838,7 @@ mod preview {
         assert!(a.clock.since.is_some());
         render(&mut a, Page::Todo, "running");
         a.expanded = false;
-        assert_eq!(a.target_size().0, COL_TIMER_W + 18.);
+        assert_eq!(a.target_size().0, COL_TIMER_W + 18. + a.notes_space());
         assert!(a.clock.active());
         a.expanded = true;
         click(&mut a, Act::Agenda(Agenda::Reset));

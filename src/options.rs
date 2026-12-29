@@ -1,6 +1,7 @@
 //! The modeless Windows options window. Controls apply changes through the same
 //! App methods as the main panel, then redraw from the resulting configuration.
 
+use std::path::Path;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -56,7 +57,7 @@ enum Switch {
     Ocr,
     Lyrics,
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
-    FocusProgress, WorkProgress, IdleCycle, StateDot, SmartHints, HintSound, CountdownSound,
+    FocusProgress, WorkProgress, IdleCycle, NotesIcon, StateDot, SmartHints, HintSound, CountdownSound,
     PanelPreview, ShellPreview, HoldPreview, PreviewFullscreen, RevealTc,
     NoticeVolume, NoticeBrightness, NoticeMicrophone, NoticeCaps, NoticeNum, NoticeScroll,
     Pinned(StatusIcon),
@@ -91,6 +92,7 @@ impl Switch {
             Self::FocusProgress => config.idle_focus_bar,
             Self::WorkProgress => config.day_line,
             Self::IdleCycle => config.idle_cycle,
+            Self::NotesIcon => config.notes_icon,
             Self::StateDot => config.state_dot,
             Self::SmartHints => config.smart,
             Self::CountdownSound => config.countdown_sound,
@@ -158,6 +160,7 @@ impl Switch {
             Self::FocusProgress => app.toggle_idle_focus_bar(),
             Self::WorkProgress => app.toggle_day_line(),
             Self::IdleCycle => app.toggle_idle_cycle(),
+            Self::NotesIcon => app.toggle_notes_icon(),
             Self::StateDot => app.toggle_state_dot(),
             Self::SmartHints => app.toggle_smart(),
             Self::CountdownSound => { app.cfg.countdown_sound = !app.cfg.countdown_sound; store::save_config(&app.cfg); },
@@ -298,7 +301,7 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { DateSettings, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs, PreviewNotice, LyricsReload, OcrComponent, OcrModels, OcrCheck, OcrReset, OcrDownload, OcrManual, OcrPaths }
+enum Command { DateSettings, NotesFolder, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs, PreviewNotice, LyricsReload, OcrComponent, OcrModels, OcrCheck, OcrReset, OcrDownload, OcrManual, OcrPaths }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -361,6 +364,10 @@ impl Category {
                     toggle("显示工作日进度", Switch::WorkProgress),
                     toggle("滚动切换时间、日期和任务", Switch::IdleCycle),
                     detail("显示状态点", "麦克风、电池、专注状态", Switch::StateDot),
+                ]},
+                Group { title: "笔记", rows: &[
+                    toggle("在刘海显示笔记入口", Switch::NotesIcon),
+                    Row { label: "笔记保存位置", detail: r"默认  程序目录\Notes", action: Action::Run(Command::NotesFolder) },
                 ]},
             ] },
             Self::Preview => const { &[
@@ -745,6 +752,7 @@ impl Options {
                     text.y += (r.h - 42.) / 2.;
                     text.h = 23.0;
                     let detail = match row.action {
+                        Action::Run(Command::NotesFolder) if !cfg.notes_dir.is_empty() => &cfg.notes_dir,
                         Action::Run(Command::OcrComponent) if !cfg.ocr_dir.is_empty() => &cfg.ocr_dir,
                         Action::Run(Command::OcrModels) if !cfg.ocr_models.is_empty() => &cfg.ocr_models,
                         _ => row.detail,
@@ -959,6 +967,43 @@ pub(crate) fn redraw(app: &mut App) {
     }
 }
 
+fn folder(owner: HWND, title: &str, current: Option<&Path>) -> Option<String> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoTaskMemFree, IBindCtx, CLSCTX_INPROC_SERVER,
+    };
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog.SetTitle(&HSTRING::from(title)).ok()?;
+        dialog
+            .SetOptions(
+                dialog.GetOptions().ok()?
+                    | FOS_PICKFOLDERS
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_PATHMUSTEXIST
+                    | FOS_NOCHANGEDIR,
+            )
+            .ok()?;
+        if let Some(path) = current {
+            let item: Result<IShellItem> =
+                SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None::<&IBindCtx>);
+            if let Ok(item) = item {
+                let _ = dialog.SetFolder(&item);
+            }
+        }
+        dialog.Show(Some(owner)).ok()?;
+        let raw = dialog
+            .GetResult()
+            .ok()?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()?;
+        let path = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        path
+    }
+}
+
 fn select_value(app: &App, choice: Choice, rect: Rect) -> Option<u16> {
     let options = app.options.as_ref()?;
     let hwnd = options.hwnd;
@@ -975,18 +1020,58 @@ fn select_value(app: &App, choice: Choice, rect: Rect) -> Option<u16> {
     } else {
         choice.entries().iter().map(|&(id, name)| (id, name.to_owned())).collect()
     };
+    options_menu(hwnd, scale, rect, Some(current), &entries)
+}
+
+fn options_menu(hwnd: HWND, scale: f32, rect: Rect, current: Option<u16>, entries: &[(u16, String)]) -> Option<u16> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let mut at = POINT { x: (rect.x * scale).round() as i32, y: ((rect.y + rect.h) * scale).round() as i32 };
         let _ = ClientToScreen(hwnd, &mut at);
         for (index, (id, label)) in entries.iter().enumerate() {
-            let mark = if *id == current { MF_CHECKED } else { MF_UNCHECKED };
+            let mark = if Some(*id) == current { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, MF_STRING | mark, index + 1, &HSTRING::from(label));
         }
         let result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, None, hwnd, None);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         entries.get((result.0 as usize).wrapping_sub(1)).map(|&(id, _)| id)
+    }
+}
+
+fn notes_folder(owner: HWND, rect: Rect, scale: f32, custom: String) {
+    let current = crate::notes::directory(&custom);
+    let mut items = vec![(1, "选择文件夹…".into()), (2, "打开当前文件夹".into())];
+    if !custom.is_empty() { items.push((3, "恢复默认位置".into())); }
+    let dir = match options_menu(owner, scale, rect, None, &items) {
+        Some(1) => {
+            let Some(path) = folder(owner, "选择笔记保存位置", Some(&current)) else { return };
+            std::path::PathBuf::from(path)
+        }
+        Some(2) => {
+            if custom.is_empty() { let _ = std::fs::create_dir_all(&current); }
+            return sys::open(&current.to_string_lossy(), "");
+        }
+        Some(3) => crate::notes::directory(""),
+        _ => return,
+    };
+    if dir == current { return; }
+    let path = dir.join("notes.db");
+    let existing = path.exists();
+    if existing {
+        let question = format!("目标文件夹已有笔记，要切换到这份笔记吗？\n\n{}\n\n当前笔记将保留在原目录，两份笔记不会合并或互相覆盖。", path.display());
+        if unsafe { MessageBoxW(Some(owner), &HSTRING::from(question), w!("笔记保存位置"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) } != IDYES { return; }
+    }
+    // The picker and confirmation dialog both run nested message loops.
+    let Some(app) = crate::app().filter(|a| a.cfg.notes_dir == custom && a.options.as_ref().is_some_and(|o| o.hwnd == owner)) else { return };
+    match crate::notes::change_directory(&mut app.cfg, &dir, existing) {
+        Ok(status) => {
+            if let Some(options) = &mut app.options { options.status = status; }
+            redraw(app);
+        }
+        Err(reason) => unsafe {
+            MessageBoxW(Some(owner), &HSTRING::from(reason), w!("笔记保存位置"), MB_OK | MB_ICONWARNING);
+        }
     }
 }
 
@@ -1039,6 +1124,7 @@ fn activate(app: &mut App, hit: Hit) {
             }
         }
         Action::Run(command) => match command {
+            Command::NotesFolder => return notes_folder(options.hwnd, hit.rect, options.scale, app.cfg.notes_dir.clone()),
             Command::OcrComponent | Command::OcrModels => {
                 return ocr::pick(options.hwnd, command, crate::app::OcrPaths::from_config(&app.cfg).ok());
             }
@@ -1384,6 +1470,10 @@ mod tests {
                     o.scroll = o.scroll_max;
                     o.paint(&app.cfg, accent).unwrap();
                     check_switch_hits(&o);
+                }
+                if category == Category::Clock {
+                    let location = o.hits.iter().find(|h| h.action == Action::Run(Command::NotesFolder)).unwrap();
+                    assert!(o.view().contains(location.rect.cx(), location.rect.cy()));
                 }
                 if category == Category::System {
                     let ocr = o.hits.iter().find(|h| h.action == Action::Toggle(Switch::Ocr)).unwrap();

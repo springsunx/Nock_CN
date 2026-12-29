@@ -20,14 +20,16 @@ pub enum Command {
     Ocr,
     Topmost,
     ArrangeDesktop,
+    Notes,
     Options,
     Launcher,
     Tab(Page),
 }
 
-pub const COMMON: [Command; 10] = [
+pub const COMMON: [Command; 11] = [
     Command::Panel, Command::Notch, Command::Capture, Command::Options, Command::Region,
     Command::Screen, Command::Launcher, Command::Ocr, Command::Topmost, Command::ArrangeDesktop,
+    Command::Notes,
 ];
 impl Command {
     fn setting(self) -> String {
@@ -39,6 +41,7 @@ impl Command {
             Self::Ocr => "shortcut_ocr".into(),
             Self::Topmost => "shortcut_topmost".into(),
             Self::ArrangeDesktop => "shortcut_arrange_desktop".into(),
+            Self::Notes => "shortcut_notes".into(),
             Self::Screen => "shortcut_screen".into(),
             Self::Options => "shortcut_options".into(),
             Self::Launcher => "shortcut_launcher".into(),
@@ -55,6 +58,7 @@ impl Command {
             Self::Ocr => "提取文字",
             Self::Topmost => "置顶窗口",
             Self::ArrangeDesktop => "整理桌面图标",
+            Self::Notes => "显示或隐藏笔记",
             Self::Options => "打开选项",
             Self::Launcher => "打开搜索启动器",
             Self::Tab(page) => ui::tab_label(page),
@@ -79,6 +83,7 @@ impl Command {
             Self::Ocr => app.capture_ocr(),
             Self::Topmost => app.shortcut_topmost(),
             Self::ArrangeDesktop => app.arrange_desktop_icons(),
+            Self::Notes => crate::notes::request(app.hwnd, true),
             Self::Options => options::request_open(app.hwnd),
             Self::Launcher => app.toggle_launcher(false),
             Self::Tab(page) => app.open_shortcut_tab(page),
@@ -234,6 +239,8 @@ mod tests {
         assert!(keys.get(Command::Ocr).key.is_none());
         assert!(keys.get(Command::Topmost).key.is_none());
         assert!(keys.get(Command::ArrangeDesktop).key.is_none());
+        assert!(keys.get(Command::Notes).key.is_none());
+        keys.load("shortcut_notes", "Ctrl+Shift+F19");
         keys.load("shortcut_topmost", "Alt+F20");
         keys.load("shortcut_arrange_desktop", "Alt+F21");
         keys.load("shortcut_ocr", "Ctrl+Alt+Q");
@@ -251,6 +258,9 @@ mod tests {
         assert_eq!(next.get(Command::Ocr).label(), "Ctrl+Alt+Q");
         assert_eq!(next.get(Command::Topmost).label(), "Alt+F20");
         assert_eq!(next.get(Command::ArrangeDesktop).label(), "Alt+F21");
+        assert_eq!(next.get(Command::Notes).label(), "Ctrl+Shift+F19");
+        next.load("shortcut_notes", "");
+        assert!(next.get(Command::Notes).key.is_none());
         assert!(next.lookup(999).is_none());
     }
 }

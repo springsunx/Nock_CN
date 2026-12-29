@@ -121,6 +121,10 @@ pub struct Config {
     #[cfg(windows)]
     pub notch_date_format: crate::cal::NotchDateFormat,
     #[cfg(windows)]
+    pub notes_icon: bool,
+    #[cfg(windows)]
+    pub notes_dir: String,
+    #[cfg(windows)]
     pub use_date_pattern: bool,
     #[cfg(windows)]
     pub date_pattern: String,
@@ -309,6 +313,10 @@ pub fn load_config() -> Config {
         shortcuts: crate::shortcuts::Keys::default(),
         #[cfg(windows)]
         notch_date_format: crate::cal::NotchDateFormat::default(),
+        #[cfg(windows)]
+        notes_icon: true,
+        #[cfg(windows)]
+        notes_dir: String::new(),
         #[cfg(windows)]
         use_date_pattern: false,
         #[cfg(windows)]
@@ -545,6 +553,10 @@ pub fn load_config() -> Config {
                 #[cfg(windows)]
                 "notch_date_format" => cfg.notch_date_format = crate::cal::NotchDateFormat::from_id(v.trim().parse().unwrap_or_default()),
                 #[cfg(windows)]
+                "notes_icon" => cfg.notes_icon = on,
+                #[cfg(windows)]
+                "notes_dir" => cfg.notes_dir = v.trim().to_owned(),
+                #[cfg(windows)]
                 "control_order" => cfg.control_order = parse_control_order(v),
                 #[cfg(windows)]
                 "hidden_control_cards" => cfg.hidden_control_cards = v.trim().parse().unwrap_or_default(),
@@ -601,6 +613,15 @@ pub fn load_config() -> Config {
 }
 
 pub fn save_config(c: &Config) {
+    files::save(&data_dir().join("config.ini"), config_text(c));
+}
+
+#[cfg(windows)]
+pub(crate) fn try_save_config(c: &Config) -> std::io::Result<()> {
+    files::replace(&data_dir().join("config.ini"), config_text(c).as_bytes())
+}
+
+fn config_text(c: &Config) -> String {
     let b = |v: bool| if v { 1 } else { 0 };
     let text = format!(
         "# Nock settings (1 = on, 0 = off)\nhover_expand={}\neq_animation={}\nclock_24h={}\nreserve_space={}\ntop_bar={}\n# buddy: 0 = off, 2 = cat, 5 = robot, 6 = ronin, 7 = courier, 8 = necromancer (1, 3 and 4 were retired and now give the robot)\nbuddy={}\n# fight scenes now and then (needs a buddy): 1 = on\nscenes={}\n# average minutes between scenes (1 to 60)\nscene_min={}\n# CPU and memory read-out on the top bar: 1 = on\nstats={}\n# top bar clock: 0 = digital, 1 = analog, 2 = binary, 3 = countdown to Friday\nclock_style={}\n# minutes between water reminders (0 = off)\nwater_min={}\n# after a focus session start a 5 minute break, then focus again: 1 = on\nauto_break={}\n# minutes between look-away reminders for your eyes (0 = off)\neye_min={}\n# a Start Menu shortcut so typing Nock in Windows search finds it: 1 = on\nstart_menu={}\n# hide the notch and bar while a full-screen app or game is in front: 1 = on\nfs_hide={}\n# keep the notch and bar hidden until the pointer touches the top edge: 1 = on\nauto_hide={}\n# fade the notch out while a window covers it, and back in when the window moves away: 1 = on\nsmart_hide={}\n# close the open panel when the pointer leaves it or another window comes to the front: 1 = on\nauto_close={}\n# smart notch hints (low battery, take a break after 90 min at the PC, link/code copied): 1 = on\nsmart={}\n# calendar link (Google: Settings > your calendar > Secret address in iCal format) for meeting hints; empty = off\ncalendar_url={}\n# a short chime with meeting, low battery and break hints: 1 = on\nsmart_sound={}\n# display for the notch and bar: 0 = primary, 2 = second display, and so on\nmonitor={}\n# stable device name of the notch display; empty falls back to monitor\nmonitor_id={}\n# selected app tag tab; empty = all\napp_tag_tab={}\n# tab shown when opened by a mouse click: 0 = last used\nactivate_page={}\n# extra beside the idle clock: 0 = off, 1 = tasks left, 2 = focus minutes today, 3 = CPU and RAM, 4 = next meeting\nidle_glance={}\n# progress line on the notch while a focus session runs: 1 = on\nidle_focus_bar={}\n# next meeting glance (idle_glance=4) shows meetings starting within this many hours (1 to 12)\nidle_meeting_hours={}\n# thin line along the bottom of the idle notch: how much of your workday has passed: 1 = on\nday_line={}\n# workday for the day line, in hours (0 to 24)\nday_start={}\nday_end={}\n# scroll up over the idle notch cycles time, date, tasks left and focus today: 1 = on\nidle_cycle={}\n# a state glyph on the notch: dot, ring (mic in use), amber square (battery low), arc (focus session): 1 = on\nstate_dot={}\n# now and then the buddy peeks over the bottom edge of the notch (robot and kitty): 1 = on\npeek={}\n",
@@ -655,11 +676,13 @@ pub fn save_config(c: &Config) {
     );
     #[cfg(windows)]
     let text = text + &format!(
-        "tab_order={}\ncontrol_order={}\nhidden_control_cards={}\nnotch_date_format={}\n",
+        "tab_order={}\ncontrol_order={}\nhidden_control_cards={}\nnotch_date_format={}\nnotes_icon={}\nnotes_dir={}\n",
         format_order(c.tab_order.iter().map(|&page| page as u8)),
         format_order(c.control_order.iter().map(|&card| card as u8)),
         c.hidden_control_cards,
         c.notch_date_format as u8,
+        b(c.notes_icon),
+        c.notes_dir,
     );
     #[cfg(windows)]
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\nmedia_pause_seconds={}\n",
@@ -689,7 +712,7 @@ pub fn save_config(c: &Config) {
     #[cfg(windows)]
     let text = text + &format!("media_favorites={}\n", c.media_favorites.iter()
         .map(|id| format!("{id:016x}")).collect::<Vec<_>>().join(","));
-    files::save(&data_dir().join("config.ini"), text);
+    text
 }
 
 #[cfg(windows)]

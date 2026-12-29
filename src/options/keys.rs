@@ -205,8 +205,10 @@ fn global_keys_live() {
     keys.load("shortcut_ocr", "Ctrl+Shift+F24");
     keys.load("shortcut_topmost", "Ctrl+Shift+F20");
     keys.load("shortcut_arrange_desktop", "Ctrl+Shift+F21");
+    keys.load("shortcut_notes", "Ctrl+Shift+F19");
+    keys.load("shortcut_launcher", "");
     keys.register(h, false);
-    for command in [Shortcut::Topmost, Shortcut::ArrangeDesktop] {
+    for command in [Shortcut::Topmost, Shortcut::ArrangeDesktop, Shortcut::Notes] {
         let id = COMMON.iter().position(|&key| key == command).unwrap() + 1;
         assert_eq!(keys.lookup(id), Some(command));
     }
@@ -222,7 +224,7 @@ fn global_keys_live() {
     opts.category = Category::Keys;
     opts.paint(&app.cfg, crate::app::DEFAULT_ACCENT).unwrap();
     assert!(opts.scroll_max > 0.);
-    for command in [Shortcut::Topmost, Shortcut::ArrangeDesktop] {
+    for command in [Shortcut::Topmost, Shortcut::ArrangeDesktop, Shortcut::Notes] {
         assert!(opts.hits.iter().any(|hit| hit.action == Action::Record(command)));
     }
     let click = |app: &mut App, action: Action| {
@@ -271,6 +273,9 @@ fn global_keys_live() {
     redraw(&mut app);
     assert!(app.options.as_ref().unwrap().key_error.is_none());
     assert_eq!(store::load_config().shortcuts.get(Shortcut::Panel).label(), "Ctrl+Shift+F23");
+    assert_eq!(store::load_config().shortcuts.get(Shortcut::Notes).label(), "Ctrl+Shift+F19");
+    apply(&mut app, Shortcut::Notes, None);
+    assert!(store::load_config().shortcuts.get(Shortcut::Notes).key.is_none());
     assert!(app.cfg.shortcuts.lookup(1).is_none());
     click(&mut app, Action::ClearKey(Shortcut::Panel));
     assert!(store::load_config().shortcuts.get(Shortcut::Panel).key.is_none());

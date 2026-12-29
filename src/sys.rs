@@ -1563,6 +1563,10 @@ pub fn clipboard_excluded() -> bool {
 }
 
 pub fn clipboard_text(hwnd: HWND) -> Option<String> {
+    clipboard_text_with_limit(hwnd, 20_000)
+}
+
+pub(crate) fn clipboard_text_with_limit(hwnd: HWND, max_units: usize) -> Option<String> {
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return None;
@@ -1570,7 +1574,7 @@ pub fn clipboard_text(hwnd: HWND) -> Option<String> {
         let result = (|| {
             let h = GetClipboardData(CF_UNICODETEXT).ok()?;
             let g = HGLOBAL(h.0);
-            let limit = (GlobalSize(g) / std::mem::size_of::<u16>()).min(20_000);
+            let limit = (GlobalSize(g) / std::mem::size_of::<u16>()).min(max_units);
             let p = GlobalLock(g) as *const u16;
             if p.is_null() {
                 return None;
