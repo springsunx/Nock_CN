@@ -74,11 +74,10 @@ impl Window {
     }
 
     pub(super) fn drag_splitter(&mut self, x: i32) {
-        let width = self.limit_list_width(x as f32 / self.scale - self.split_offset);
+        let width = self.limit_list_width(x as f32 / self.scale - self.drag_offset);
         if !self.wide && (width - (self.editor_x() - 30.)).abs() >= 0.5 {
             self.book.list_width = Some(width.round() as i32);
             self.resize();
-            self.schedule();
         }
     }
 
@@ -89,6 +88,27 @@ impl Window {
             31.
         } else {
             40.
+        }
+    }
+
+    fn row_rect(&self, slot: usize, width: f32) -> Rect {
+        let height = self.row_height();
+        Rect::new(15., LIST_Y + slot as f32 * height, width, height - 2.)
+    }
+
+    pub(super) fn tag_anchor(&self, source: Action) -> Option<Rect> {
+        match source {
+            Action::Group(i) if self.tree() && !self.wide => {
+                let slot = self
+                    .order
+                    .iter()
+                    .skip(self.scroll)
+                    .take(self.rows())
+                    .position(|&row| row == Row::Group(i))?;
+                Some(self.row_rect(slot, self.editor_x() - 30.))
+            }
+            Action::Chip(i) | Action::Remove(i) => self.tag_layout().chips.get(i).copied(),
+            _ => None,
         }
     }
 
@@ -139,7 +159,104 @@ impl Window {
             .min(self.order.len().saturating_sub(self.rows()));
         self.redraw();
     }
+    pub(super) fn invalidate(&self, r: Rect) {
+        let region = RECT {
+            left: (r.x * self.scale).floor() as i32 - 1,
+            top: (r.y * self.scale).floor() as i32 - 1,
+            right: ((r.x + r.w) * self.scale).ceil() as i32 + 1,
+            bottom: ((r.y + r.h) * self.scale).ceil() as i32 + 1,
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(self.h), Some(&region), false);
+        }
+    }
+
+    // EDIT counts display lines, including soft wraps. Read its formatting
+    // rectangle and actual font height so the thumb follows reflow and DPI.
+    pub(super) fn body_scroll(&self) -> Option<(Rect, i32, i32)> {
+        use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_GETRECT};
+        let track = self.body_track;
+        if track.h <= 1. {
+            return None;
+        }
+        let (page, lines, first) = if let Some(p) = &self.preview {
+            (track.h as i32, p.height, p.scroll)
+        } else {
+            let mut area = RECT::default();
+            send(self.body, EM_GETRECT, 0, std::ptr::from_mut(&mut area) as isize);
+            let page = ((area.bottom - area.top) / self.line_height).max(1);
+            let read = |msg| unsafe { SendMessageW(self.body, msg, None, None).0 as i32 };
+            (page, read(EM_GETLINECOUNT), read(EM_GETFIRSTVISIBLELINE).max(0))
+        };
+        let max = lines - page;
+        if max <= 0 {
+            return None;
+        }
+        let height = (track.h * page as f32 / lines as f32)
+            .max(24.)
+            .min(track.h * 0.85);
+        let y = track.y + (track.h - height) * first.min(max) as f32 / max as f32;
+        let active = self.hot == Some(Action::BodyScroll) || self.pressed == Some(Action::BodyScroll);
+        let width = if active { 5. } else { 3. };
+        Some((Rect::new(track.cx() - width * 0.5, y, width, height), first, max))
+    }
+
+    pub(super) fn drag_body(&mut self, y: i32, start: bool) {
+        let Some((thumb, first, max)) = self.body_scroll() else {
+            return;
+        };
+        let y = y as f32 / self.scale;
+        if start {
+            self.drag_offset = if (thumb.y..=thumb.y + thumb.h).contains(&y) {
+                y - thumb.y
+            } else {
+                thumb.h * 0.5
+            };
+        }
+        let track = self.body_track;
+        let fraction = ((y - self.drag_offset - track.y) / (track.h - thumb.h)).clamp(0., 1.);
+        let target = (fraction * max as f32).round() as i32;
+        if self.preview.is_some() {
+            self.scroll_preview(target);
+        } else if target != first {
+            send(self.body, EM_LINESCROLL, 0, (target - first) as isize);
+        }
+        self.invalidate(track);
+    }
+
+    // Keep the edit controls out of the update region. BeginPaint clips the
+    // final back-buffer blit to these rectangles, including at fractional DPI.
+    pub(super) fn hover(&mut self, next: Option<Action>) {
+        if self.hot == next {
+            return;
+        }
+        let old = std::mem::replace(&mut self.hot, next);
+        for action in [old, next].into_iter().flatten() {
+            if action == Action::Splitter {
+                self.invalidate(self.splitter());
+            }
+            for &(r, hit) in &self.hits {
+                if hit == action {
+                    self.invalidate(r);
+                }
+            }
+        }
+        let (pw, ph) = self.size();
+        let x = self.editor_x();
+        self.invalidate(Rect::new(
+            x + 38.,
+            ph as f32 / self.scale - 59.,
+            pw as f32 / self.scale - x - 132.,
+            40.,
+        ));
+    }
+
     pub(super) fn hit(&self, p: POINT) -> Option<Action> {
+        if let Some(preview) = &self.preview {
+            if let Some((i, j)) = preview.link_at(p.x as f32 / self.scale, p.y as f32 / self.scale) {
+                return Some(Action::Link(i, j));
+            }
+        }
         if !self.wide
             && self
                 .splitter()
@@ -178,6 +295,57 @@ impl Window {
         }
     }
 
+    pub(super) fn refresh_fonts(&mut self, body_only: bool) {
+        unsafe {
+            let scale = self.scale;
+            for (idx, (h, px, weight)) in [
+                (self.title, 19., 600),
+                (self.body, 15. * self.book.zoom as f32 / 100., 400),
+                (self.search, 13., 400),
+                (self.tag, 13., 400),
+                (self.rename, 13., 400),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if body_only && h != self.body {
+                    continue;
+                }
+                let mut lf = LOGFONTW {
+                    lfHeight: -(px * scale).round() as i32,
+                    lfWeight: weight,
+                    lfCharSet: DEFAULT_CHARSET,
+                    ..Default::default()
+                };
+                for (dst, c) in lf.lfFaceName.iter_mut().zip("Microsoft YaHei UI".encode_utf16()) {
+                    *dst = c;
+                }
+                let font = CreateFontIndirectW(&lf);
+                if font.is_invalid() {
+                    continue;
+                }
+                send(h, WM_SETFONT, font.0 as usize, 0);
+                if h == self.body {
+                    let dc = GetDC(Some(h));
+                    let old = SelectObject(dc, font.into());
+                    let mut tm = TEXTMETRICW::default();
+                    self.line_height = if GetTextMetricsW(dc, &mut tm).as_bool() {
+                        tm.tmHeight.max(1)
+                    } else {
+                        lf.lfHeight.abs()
+                    };
+                    SelectObject(dc, old);
+                    ReleaseDC(Some(h), dc);
+                }
+                let _ = InvalidateRect(Some(h), None, true);
+                let prior = std::mem::replace(&mut self.fonts[idx], font);
+                if !prior.is_invalid() {
+                    let _ = DeleteObject(prior.into());
+                }
+            }
+        }
+    }
+
     pub(super) fn resize(&mut self) {
         let (pw, ph) = self.size();
         if pw <= 0 || ph <= 0 {
@@ -185,37 +353,13 @@ impl Window {
         }
         unsafe {
             if GetFocus() == self.info {
-                let _ = SetFocus(Some(self.body));
+                let _ = SetFocus(Some(self.editor_target()));
             }
             let scale = (GetDpiForWindow(self.h) as f32 / 96.).max(1.);
             if scale != self.scale {
                 self.scale = scale;
                 self.surface = None;
-                let mut fonts = Vec::new();
-                for (h, px, weight) in [
-                    (self.title, 19., 600),
-                    (self.body, 15., 400),
-                    (self.search, 13., 400),
-                    (self.tag, 13., 400),
-                ] {
-                    let mut lf = LOGFONTW {
-                        lfHeight: -(px * scale).round() as i32,
-                        lfWeight: weight,
-                        lfCharSet: DEFAULT_CHARSET,
-                        ..Default::default()
-                    };
-                    for (dst, c) in lf.lfFaceName.iter_mut().zip("Microsoft YaHei UI".encode_utf16()) {
-                        *dst = c;
-                    }
-                    let font = CreateFontIndirectW(&lf);
-                    send(h, WM_SETFONT, font.0 as usize, 0);
-                    let _ = InvalidateRect(Some(h), None, true);
-                    fonts.push(font);
-                }
-                for old in self.fonts.drain(..) {
-                    let _ = DeleteObject(old.into());
-                }
-                self.fonts = fonts;
+                self.refresh_fonts(false);
             }
             let (w, h) = (pw as f32 / scale, ph as f32 / scale);
             let x = self.editor_x();
@@ -237,6 +381,11 @@ impl Window {
                 }
                 // Do not expose intermediate layouts or copy stale lines while
                 // the multiline edit is rewrapping. Paint after all fields move.
+                let show = if hwnd == self.body && self.preview.is_some() {
+                    SWP_HIDEWINDOW
+                } else {
+                    SWP_SHOWWINDOW
+                };
                 if SetWindowPos(
                     hwnd,
                     None,
@@ -244,21 +393,23 @@ impl Window {
                     top,
                     width,
                     height,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW | SWP_NOCOPYBITS,
+                    SWP_NOZORDER | SWP_NOACTIVATE | show | SWP_NOREDRAW | SWP_NOCOPYBITS,
                 )
                 .is_ok()
                 {
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
             };
-            place(self.title, Rect::new(x + 20., 68., w - x - 159., 30.));
+            place(self.title, Rect::new(x + 20., 68., w - x - 194., 30.));
             let input = self.tag_layout().input;
             place(
                 self.tag,
                 Rect::new(input.x + 5., input.y + 3., input.w - 10., 21.),
             );
             let start = input.y + 55.;
-            place(self.body, Rect::new(x + 20., start, w - x - 55., h - start - 71.));
+            let body_height = h - start - 71.;
+            place(self.body, Rect::new(x + 20., start, w - x - 55., body_height));
+            self.body_track = Rect::new(w - 33., start, 14., body_height);
             let r = search_box(w);
             place(
                 self.search,
@@ -291,6 +442,10 @@ impl Window {
             let Ok(g) = Gfx::new(x, y, self.scale) else {
                 return;
             };
+            // The cached layout holds brushes belonging to the previous render target.
+            if let Some(p) = &mut self.preview {
+                p.reset_layout();
+            }
             self.surface = Some((x, y, g));
         }
         let g = &self.surface.as_ref().unwrap().2;
@@ -382,6 +537,16 @@ impl Window {
         g.fill_rrect(Rect::new(x, 50., w - x - 15., h - 65.), 12., CARD);
         let note = self.book.current();
         button(
+            Action::Preview,
+            Rect::new(w - 164., 66., 31., 32.),
+            if self.preview.is_some() {
+                '\u{E70F}'
+            } else {
+                '\u{E7B3}'
+            },
+            self.preview.is_some(),
+        );
+        button(
             Action::Pin,
             Rect::new(w - 129., 66., 31., 32.),
             '\u{E718}',
@@ -410,7 +575,7 @@ impl Window {
         let layout = self.tag_layout();
         for (i, &r) in layout.chips.iter().enumerate() {
             let tag = &note.tags[i];
-            let color = crate::gfx::name_color(tag);
+            let color = self.book.tag_color(tag);
             g.fill_rrect(
                 r,
                 6.,
@@ -457,11 +622,14 @@ impl Window {
             Some(Action::New) => Some("新建笔记  ·  Ctrl+N"),
             Some(Action::Clear) => Some("关闭搜索  ·  Esc"),
             Some(Action::Search) => Some("搜索笔记  ·  Ctrl+F"),
-            Some(Action::Chip(_)) => Some("在标签分类中定位"),
+            Some(Action::Chip(_)) => Some("单击定位 · 右键编辑"),
             Some(Action::More) => Some("查看或移除标签"),
             Some(Action::Remove(_)) => Some("从这篇笔记移除标签"),
             Some(Action::Group(_)) if matches!(self.pressed, Some(Action::Select(_))) => {
                 Some("拖动移动标签，按住 Ctrl 添加")
+            }
+            Some(Action::Group(i)) if self.groups.get(i).is_some_and(|g| !g.name.is_empty()) => {
+                Some("右键编辑标签")
             }
             Some(Action::Pin) => Some(if note.pinned {
                 "取消笔记置顶"
@@ -475,12 +643,26 @@ impl Window {
             }),
             Some(Action::Wide) => Some(if self.wide { "显示列表" } else { "隐藏列表" }),
             Some(Action::Copy) => Some("复制整篇笔记"),
+            Some(Action::Preview) => Some(if self.preview.is_some() {
+                "返回编辑"
+            } else {
+                "Markdown 预览"
+            }),
+            Some(Action::Link(i, j)) => self.preview.as_ref().and_then(|p| p.link(i, j)),
+            Some(Action::CodeWrap(_)) => Some("切换此代码块的自动换行"),
+            Some(Action::CodeCopy(_)) => Some("复制代码"),
+            Some(Action::CodeScroll(_)) => Some("拖动或按 Shift 加滚轮横向滚动"),
+            Some(Action::Wrap) => Some(if self.book.wrap {
+                "关闭自动换行"
+            } else {
+                "开启自动换行"
+            }),
             Some(Action::Properties) => Some("笔记属性"),
             Some(Action::Delete) => Some("删除当前笔记"),
             _ => None,
         };
         let saved;
-        let status = if self.failed {
+        let status = if self.save_error.is_some() {
             "保存失败，按 Ctrl+S 重试"
         } else if self.edited {
             "编辑中…"
@@ -500,13 +682,13 @@ impl Window {
                 "已保存"
             }
         };
-        let color = if self.failed {
+        let color = if self.save_error.is_some() {
             Color::rgb(255, 139, 139)
         } else {
             SECONDARY
         };
         g.icon(
-            if self.failed {
+            if self.save_error.is_some() {
                 '\u{E7BA}'
             } else if self.edited || self.writing() {
                 '\u{E895}'
@@ -517,33 +699,13 @@ impl Window {
             &f.icon14,
             color,
         );
-        let mut status_width = w - x - 140.;
-        if !self.failed && (hint.is_none() || self.hot == Some(Action::Properties)) {
-            let count = format!("{} 字", self.characters);
-            let width = g.text_width(&count, &f.tab).ceil() + 12.;
-            if status_width - width >= g.text_width(status, &f.tab) + 8. {
-                let r = Rect::new(w - 94. - width, h - 54., width, 31.);
-                g.text(
-                    &count,
-                    r,
-                    &f.tab,
-                    if self.hot == Some(Action::Properties) {
-                        BLUE
-                    } else {
-                        MUTED
-                    },
-                    Align::Center,
-                );
-                hits.push((r, Action::Properties));
-                status_width -= width;
-            }
-        }
-        g.text(
+        self.draw_status(
+            g,
+            &mut hits,
+            Rect::new(x + 40., h - 54., w - x - 134., 31.),
             status,
-            Rect::new(x + 40., h - 61., status_width, 45.),
-            &f.tab,
             color,
-            Align::Left,
+            self.edited || self.writing() || self.feedback.is_some() || hint.is_some(),
         );
 
         if !self.wide {
@@ -603,9 +765,8 @@ impl Window {
                     Align::Center,
                 );
             }
-            let row_h = self.row_height();
             for (slot, &row) in self.order.iter().skip(self.scroll).take(rows).enumerate() {
-                let r = Rect::new(15., LIST_Y + slot as f32 * row_h, width, row_h - 2.);
+                let r = self.row_rect(slot, width);
                 match row {
                     Row::Group(i) => {
                         let group = &self.groups[i];
@@ -623,7 +784,7 @@ impl Window {
                         let color = if empty {
                             MUTED
                         } else {
-                            crate::gfx::name_color(&group.name)
+                            self.book.tag_color(&group.name)
                         };
                         g.text(
                             "#",
@@ -639,7 +800,11 @@ impl Window {
                             if empty { "未分类" } else { &group.name },
                             Rect::new(66., r.y, r.w - 94., r.h),
                             &f.body,
-                            T1,
+                            if self.book.colors.contains_key(&group.name) {
+                                color
+                            } else {
+                                T1
+                            },
                             Align::Left,
                         );
                         g.text(
@@ -661,7 +826,7 @@ impl Window {
                         }
                         let color = if selected { BLUE } else { SECONDARY };
                         let icon_x = if self.tree() {
-                            g.line((28., r.y - 1.), (28., r.y + row_h - 1.), 1., Color::white(0.15));
+                            g.line((28., r.y - 1.), (28., r.y + r.h + 1.), 1., Color::white(0.15));
                             48.
                         } else {
                             24.
@@ -709,6 +874,21 @@ impl Window {
                 1.5,
                 tint,
             );
+        }
+        if let Some(preview) = &mut self.preview {
+            let area = Rect::new(x + 20., self.body_track.y, w - x - 55., self.body_track.h);
+            preview.draw(g, area, self.book.zoom, self.hot, &mut hits);
+        }
+        if let Some((thumb, _, _)) = self.body_scroll() {
+            let opacity = if self.pressed == Some(Action::BodyScroll) {
+                0.62
+            } else if self.hot == Some(Action::BodyScroll) {
+                0.46
+            } else {
+                0.27
+            };
+            g.fill_rrect(thumb, thumb.w * 0.5, Color::white(opacity));
+            hits.push((self.body_track, Action::BodyScroll));
         }
         self.hits = hits;
         if g.end().is_ok() {
@@ -798,6 +978,10 @@ pub(super) unsafe extern "system" fn edit_proc(
     cue: usize,
 ) -> LRESULT {
     use windows::Win32::UI::Shell::DefSubclassProc;
+    if msg == WM_MOUSEWHEEL {
+        wheel(wp, lp);
+        return LRESULT(0);
+    }
     if matches!(id as i32, TITLE | BODY)
         && (msg == WM_PASTE || (msg == WM_CHAR && wp.0 == crate::text_input::PASTE_CHAR as usize))
     {
@@ -808,7 +992,24 @@ pub(super) unsafe extern "system" fn edit_proc(
             }
         }
     }
+    if matches!(id as i32, TITLE | BODY) {
+        if msg == WM_CONTEXTMENU {
+            edit_menu::show(h, lp);
+            return LRESULT(0);
+        }
+        if let Some(result) = history::input(h, id as i32, msg, wp, lp) {
+            return result;
+        }
+    }
     let result = DefSubclassProc(h, msg, wp, lp);
+    if id as i32 == BODY
+        && (matches!(
+            msg,
+            WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | EM_SETSEL
+        ) || (msg == WM_MOUSEMOVE && wp.0 & 1 != 0))
+    {
+        with_window(|w| w.redraw_status());
+    }
     if cue == 0 {
         return result;
     }

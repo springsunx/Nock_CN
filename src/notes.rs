@@ -2,11 +2,16 @@
 //! requests, so activating an edit control never happens inside a panel click.
 mod book;
 mod database;
+mod edit_menu;
+mod history;
 mod sqlite;
 use database::Database;
+mod local;
 mod location;
+mod markdown;
 pub(crate) use location::{change_directory, directory};
 mod properties;
+mod status;
 mod tags;
 mod view;
 pub(crate) use view::draw_icon;
@@ -24,7 +29,9 @@ use windows::{
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL, EM_SCROLLCARET, EM_SETSEL},
+            Controls::{
+                EM_GETSEL, EM_LIMITTEXT, EM_LINESCROLL, EM_REPLACESEL, EM_SCROLL, EM_SCROLLCARET, EM_SETSEL,
+            },
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
@@ -36,11 +43,13 @@ pub(crate) const WM_OPEN: u32 = WM_APP + 70;
 const WM_SAVED: u32 = WM_APP + 71;
 const SAVE: usize = 1;
 const FEEDBACK: usize = 2;
+const STATS: usize = 3;
 const SEARCH: i32 = 1;
 const TITLE: i32 = 2;
 const FIELD_LIMIT: usize = 512;
 const BODY: i32 = 3;
 const TAG: i32 = 4;
+const RENAME: i32 = 5;
 
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
@@ -96,14 +105,15 @@ unsafe fn show(h: HWND) {
         },
     );
     let _ = SetForegroundWindow(h);
-    if let Some(edit) = with_window(|w| if w.searching { w.search } else { w.body }) {
+    if let Some(edit) = with_window(|w| if w.searching { w.search } else { w.editor_target() }) {
         let _ = SetFocus(Some(edit));
     }
 }
 
 pub(crate) fn flush() -> bool {
     with_window(|w| {
-        w.remember();
+        w.remember_caret();
+        local::save(&w.book);
         w.save()
     })
     .unwrap_or(true)
@@ -128,17 +138,28 @@ pub(crate) fn prepare_exit() -> bool {
 }
 
 unsafe fn hide(h: HWND) {
-    if flush() {
-        let _ = ShowWindow(h, SW_HIDE);
-        with_window(|w| w.surface = None);
-    } else {
-        MessageBoxW(
+    if !flush() {
+        let reason = with_window(|w| w.save_error.as_ref().map(ToString::to_string))
+            .flatten()
+            .unwrap_or_default();
+        let question = format!("笔记未保存。{reason}\n\n是否暂时隐藏笔记窗口？\n改动会保留在当前窗口中。退出 Nock 前请重新打开，按 Ctrl+S 重试或复制内容另存。");
+        if MessageBoxW(
             Some(h),
-            w!("无法保存笔记，请检查数据目录及磁盘空间。当前内容仍保留在窗口中。"),
+            &HSTRING::from(question),
             w!("Nock · 笔记"),
-            MB_ICONWARNING,
-        );
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) != IDYES
+        {
+            return;
+        }
     }
+    let _ = ShowWindow(h, SW_HIDE);
+    with_window(|w| {
+        if let Some(p) = &mut w.preview {
+            p.reset_layout();
+        }
+        w.surface = None;
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -160,10 +181,17 @@ enum Action {
     Pin,
     Copy,
     Wide,
+    Preview,
+    Link(usize, usize),
+    CodeWrap(usize),
+    CodeCopy(usize),
+    CodeScroll(usize),
+    Wrap,
     Properties,
     Delete,
     Select(usize),
     Scroll,
+    BodyScroll,
     Splitter,
 }
 
@@ -173,7 +201,7 @@ enum Row {
     Note(usize),
 }
 
-type Writer = crate::background::Latest<(Book, Database), bool>;
+type Writer = crate::background::Latest<(Book, Database), std::io::Result<()>>;
 
 struct Window {
     h: HWND,
@@ -181,16 +209,21 @@ struct Window {
     title: HWND,
     body: HWND,
     tag: HWND,
+    rename: HWND,
     popup: HWND,
     info: HWND,
-    characters: usize,
+    history: history::History,
+    preview: Option<markdown::Preview>,
+    stats: status::TextIndex,
+    stats_pending: bool,
     choices: Vec<tags::Choice>,
+    tag_edit: Option<tags::Edit>,
     choice: usize,
     first_choice: usize,
     groups: Vec<book::Group>,
     query: String,
     prior_scroll: usize,
-    fonts: Vec<HFONT>,
+    fonts: [HFONT; 5],
     scale: f32,
     surface: Option<(i32, i32, Gfx)>,
     book: Book,
@@ -198,21 +231,25 @@ struct Window {
     writer: Option<Writer>,
     dirty: bool,
     edited: bool,
-    failed: bool,
+    body_edited: bool,
+    save_error: Option<std::io::Error>,
     feedback: Option<&'static str>,
     order: Vec<Row>,
     scroll: usize,
+    wheel_remainder: [i32; 4],
+    body_track: Rect,
+    line_height: i32,
     wide: bool,
     searching: bool,
     hot: Option<Action>,
     pressed: Option<Action>,
-    split_offset: f32,
+    drag_offset: f32,
     hits: Vec<(Rect, Action)>,
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
-        for font in self.fonts.drain(..) {
+        for font in self.fonts {
             unsafe {
                 let _ = DeleteObject(font.into());
             }
@@ -280,10 +317,19 @@ fn paste_text(field: HWND, body: HWND, input: &str) {
     send(target, EM_SCROLLCARET, 0, 0);
 }
 
+fn selection(h: HWND) -> (usize, usize) {
+    let (mut start, mut end) = (0u32, 0u32);
+    send(
+        h,
+        EM_GETSEL,
+        std::ptr::from_mut(&mut start) as usize,
+        std::ptr::from_mut(&mut end) as isize,
+    );
+    (start as usize, end as usize)
+}
+
 fn caret(h: HWND) -> usize {
-    let mut end = 0u32;
-    send(h, EM_GETSEL, 0, &mut end as *mut u32 as isize);
-    end as usize
+    selection(h).1
 }
 
 fn initial_rect(book: &Book, notch: HWND) -> windows::core::Result<RECT> {
@@ -315,8 +361,53 @@ fn initial_rect(book: &Book, notch: HWND) -> windows::core::Result<RECT> {
 }
 
 impl Window {
+    unsafe fn edit(parent: HWND, id: i32, cue: PCWSTR, wrap: bool) -> windows::core::Result<HWND> {
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        let flags = if id == BODY {
+            WINDOW_STYLE(
+                (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | if wrap { 0 } else { ES_AUTOHSCROLL })
+                    as u32,
+            )
+        } else {
+            WINDOW_STYLE(ES_AUTOHSCROLL as u32)
+        };
+        let field = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            None,
+            WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | flags,
+            0,
+            0,
+            1,
+            1,
+            Some(parent),
+            Some(HMENU(id as usize as _)),
+            Some(instance),
+            None,
+        )?;
+        send(
+            field,
+            EM_LIMITTEXT,
+            if id == BODY { 0x7fff_fffe } else { FIELD_LIMIT },
+            0,
+        );
+        if let Err(error) = windows::Win32::UI::Shell::SetWindowSubclass(
+            field,
+            Some(view::edit_proc),
+            id as usize,
+            cue.as_ptr() as usize,
+        )
+        .ok()
+        {
+            let _ = DestroyWindow(field);
+            return Err(error);
+        }
+        Ok(field)
+    }
+
     unsafe fn create(notch: HWND, database: Database) -> windows::core::Result<Self> {
-        let book = database.snapshot();
+        let mut book = database.snapshot();
+        local::restore(&mut book);
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let class = w!("NockNotesWindow");
         let wc = WNDCLASSW {
@@ -355,47 +446,13 @@ impl Window {
             Some(instance),
             None,
         )?;
-        let edit = |id: i32, cue: PCWSTR| -> windows::core::Result<HWND> {
-            let flags = if id == BODY {
-                ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
-            } else {
-                ES_AUTOHSCROLL
-            };
-            let field = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("EDIT"),
-                None,
-                WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | WINDOW_STYLE(flags as u32),
-                0,
-                0,
-                1,
-                1,
-                Some(h),
-                Some(HMENU(id as usize as _)),
-                Some(instance),
-                None,
-            )?;
-            send(
-                field,
-                EM_LIMITTEXT,
-                if id == BODY { 0x7fff_fffe } else { FIELD_LIMIT },
-                0,
-            );
-            windows::Win32::UI::Shell::SetWindowSubclass(
-                field,
-                Some(view::edit_proc),
-                id as usize,
-                cue.as_ptr() as usize,
-            )
-            .ok()?;
-            Ok(field)
-        };
+        let edit = |parent, id, cue| Self::edit(parent, id, cue, book.wrap);
         let child = |name: PCWSTR| {
             CreateWindowExW(
                 WS_EX_NOACTIVATE,
                 name,
                 None,
-                WS_CHILD | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 0,
                 0,
                 1,
@@ -406,52 +463,60 @@ impl Window {
                 None,
             )
         };
-        let (search, title, body, tag, popup, info) = match (
-            edit(SEARCH, w!("搜索标题、标签和正文")),
-            edit(TITLE, w!("笔记标题")),
-            edit(BODY, PCWSTR::null()),
-            edit(TAG, w!("添加标签…")),
-            child(popup_class),
-            child(info_class),
-        ) {
-            (Ok(s), Ok(t), Ok(b), Ok(tag), Ok(popup), Ok(info)) => (s, t, b, tag, popup, info),
-            _ => {
-                let _ = DestroyWindow(h);
-                return Err(windows::core::Error::from_thread());
-            }
+        let create_fields = || -> windows::core::Result<_> {
+            let search = edit(h, SEARCH, w!("搜索标题、标签和正文"))?;
+            let title = edit(h, TITLE, w!("笔记标题"))?;
+            let body = edit(h, BODY, PCWSTR::null())?;
+            let tag = edit(h, TAG, w!("添加标签…"))?;
+            let popup = child(popup_class)?;
+            let rename = edit(popup, RENAME, PCWSTR::null())?;
+            let info = child(info_class)?;
+            Ok((search, title, body, tag, popup, rename, info))
         };
+        let (search, title, body, tag, popup, rename, info) = create_fields().inspect_err(|_| {
+            let _ = DestroyWindow(h);
+        })?;
         let mut win = Self {
             h,
             search,
             title,
             body,
             tag,
+            rename,
             popup,
             info,
-            characters: 0,
+            history: Default::default(),
+            preview: None,
+            stats: Default::default(),
+            stats_pending: false,
             choices: vec![],
+            tag_edit: None,
             choice: 0,
             first_choice: 0,
             groups: vec![],
             query: String::new(),
             prior_scroll: 0,
-            fonts: Vec::new(),
+            fonts: Default::default(),
             scale: 0.,
             surface: None,
             book,
             database,
-            writer: Writer::new(h, WM_SAVED, |(book, db)| db.save(book).is_ok()),
+            writer: Writer::new(h, WM_SAVED, |(book, db)| db.save(book)),
             dirty: false,
             edited: false,
-            failed: false,
+            body_edited: false,
+            save_error: None,
             feedback: None,
             order: Vec::new(),
             scroll: 0,
+            wheel_remainder: [0; 4],
+            body_track: Rect::new(0., 0., 0., 0.),
+            line_height: 1,
             wide: false,
             searching: false,
             hot: None,
             pressed: None,
-            split_offset: 0.,
+            drag_offset: 0.,
             hits: Vec::new(),
         };
 
@@ -467,7 +532,7 @@ impl Window {
     }
 
     fn refresh_groups(&mut self) {
-        self.groups = self.book.groups();
+        self.groups = self.book.refresh_groups();
         if self
             .book
             .opened
@@ -520,10 +585,12 @@ impl Window {
     }
 
     fn load_selected(&mut self) {
+        self.end_preview();
         self.dismiss_tags();
         self.resize();
         let n = self.book.current();
-        self.characters = n.character_count();
+        self.stats.update(&n.body);
+        self.stats_pending = false;
         set_text(self.title, &n.title);
         send(self.title, EM_SETSEL, 0, 0);
         set_text(self.body, &n.body);
@@ -575,13 +642,13 @@ impl Window {
         self.redraw();
     }
 
-    fn remember(&mut self) {
-        let pos = caret(self.body);
-        let n = &mut self.book.notes[self.book.selected];
-        if n.caret != pos {
-            n.caret = pos;
-            self.dirty = true;
-        }
+    fn remember_caret(&mut self) {
+        self.book.notes[self.book.selected].caret = caret(self.body);
+    }
+
+    // Only record bounds after a move or resize. Opening a synced window on a
+    // different monitor can clamp its position without any user interaction.
+    fn remember_bounds(&mut self) {
         unsafe {
             if IsZoomed(self.h).as_bool() || IsIconic(self.h).as_bool() {
                 return;
@@ -594,10 +661,7 @@ impl Window {
                     ((r.right - r.left) as f32 / self.scale).round() as i32,
                     ((r.bottom - r.top) as f32 / self.scale).round() as i32,
                 ]);
-                if self.book.bounds != bounds {
-                    self.book.bounds = bounds;
-                    self.dirty = true;
-                }
+                self.book.bounds = bounds;
             }
         }
     }
@@ -606,12 +670,30 @@ impl Window {
         unsafe {
             let _ = KillTimer(Some(self.h), SAVE);
         }
+        self.sync_edits(true);
+    }
+
+    fn sync_edits(&mut self, record: bool) {
         if self.edited {
             let n = &mut self.book.notes[self.book.selected];
-            n.update(text(self.title), text(self.body));
-            self.characters = n.character_count();
+            let title = text(self.title);
+            // A title-only edit should never read and reallocate a large body.
+            let body = self.body_edited.then(|| text(self.body));
+            if record {
+                self.history.record(n, &title, body.as_deref().unwrap_or(&n.body));
+            }
+            if let Some(body) = body {
+                n.update(title, body);
+            } else {
+                n.rename(title);
+            }
+            if self.stats_pending {
+                self.stats.update(&n.body);
+                self.stats_pending = false;
+            }
             n.caret = caret(self.body);
             self.edited = false;
+            self.body_edited = false;
             self.filter(true);
         }
     }
@@ -632,18 +714,18 @@ impl Window {
         }
     }
 
-    fn completed(&mut self, ok: bool) {
-        self.failed = !ok;
-        if !ok {
+    fn completed(&mut self, result: std::io::Result<()>) {
+        self.save_error = result.err();
+        if self.save_error.is_some() {
             self.dirty = true;
         }
         self.redraw();
     }
 
     fn saved(&mut self) {
-        if let Some(ok) = self.writer.as_mut().and_then(Writer::poll) {
+        if let Some(result) = self.writer.as_mut().and_then(Writer::poll) {
             let queued = self.dirty && !self.edited;
-            self.completed(ok);
+            self.completed(result);
             if queued {
                 self.autosave();
             }
@@ -658,16 +740,13 @@ impl Window {
             if done.is_none() {
                 self.writer = None;
             }
-            self.completed(done.unwrap_or(false));
+            self.completed(done.unwrap_or_else(|| Err(std::io::Error::other("保存线程已停止。"))));
         }
         if self.dirty {
-            self.failed = self.database.save(self.book.clone()).is_err();
-            if !self.failed {
-                self.dirty = false;
-            }
-            self.redraw();
+            self.dirty = false;
+            self.completed(self.database.save(self.book.clone()));
         }
-        !self.failed
+        self.save_error.is_none()
     }
 
     fn feedback(&mut self, s: &'static str) {
@@ -710,7 +789,7 @@ impl Window {
             self.update_query();
         }
         unsafe {
-            let _ = SetFocus(Some(if on { self.search } else { self.body }));
+            let _ = SetFocus(Some(if on { self.search } else { self.editor_target() }));
         }
     }
 
@@ -721,17 +800,24 @@ impl Window {
         }
         match a {
             Action::Select(_) | Action::New | Action::Delete => {
-                self.remember();
-                self.capture_edits();
-                if (a == Action::Delete || self.failed) && !self.save() {
-                    return;
+                self.remember_caret();
+                if a == Action::Delete || self.save_error.is_some() {
+                    if !self.save() {
+                        return;
+                    }
+                } else {
+                    self.capture_edits();
                 }
                 let old = self.book.selected;
+                let count = self.book.notes.len();
                 let query = self.query.clone();
                 match a {
                     Action::Select(i) if i < self.book.notes.len() => self.book.selected = i,
                     Action::New => self.book.new_note(),
-                    Action::Delete => self.book.delete_current(),
+                    Action::Delete => {
+                        self.history.forget(self.book.current().id);
+                        self.book.delete_current();
+                    }
                     _ => return,
                 }
                 if !matches!(a, Action::Select(_)) {
@@ -745,11 +831,12 @@ impl Window {
                 }
                 if old != self.book.selected || a == Action::Delete {
                     self.load_selected();
-                    self.commit();
+                    self.dirty |= a == Action::Delete || self.book.notes.len() != count;
                 } else {
+                    self.end_preview();
                     self.filter(true);
-                    self.autosave();
                 }
+                self.autosave();
                 unsafe {
                     let _ = SetFocus(Some(if a == Action::New { self.title } else { self.body }));
                 }
@@ -773,7 +860,6 @@ impl Window {
                 self.book.tree = a == Action::Tags;
                 self.scroll = 0;
                 self.filter(true);
-                self.schedule();
             }
             Action::Group(i) => {
                 if let Some(g) = self.groups.get(i) {
@@ -782,7 +868,6 @@ impl Window {
                     if let Some(pos) = self.order.iter().position(|r| *r == Row::Group(i)) {
                         self.scroll = self.scroll.min(pos);
                     }
-                    self.schedule();
                 }
             }
             Action::Chip(i) => {
@@ -794,7 +879,6 @@ impl Window {
                 self.book.opened = self.book.current().tags.get(i).cloned();
                 self.resize();
                 self.filter(true);
-                self.schedule();
             }
             Action::Remove(i) => {
                 let idx = self.book.selected;
@@ -822,6 +906,23 @@ impl Window {
             Action::Pin => self.toggle_pin(self.book.selected),
             Action::Search => self.search(true),
             Action::Clear => self.search(false),
+            Action::Preview => self.toggle_preview(),
+            Action::CodeWrap(i) => {
+                if let Some(p) = &mut self.preview {
+                    p.toggle_wrap(i);
+                    self.redraw();
+                }
+            }
+            Action::CodeCopy(i) => {
+                if let Some(p) = &mut self.preview {
+                    if let Some(text) = p.code(i) {
+                        let ok = sys::set_clipboard_text(self.h, &text);
+                        p.copied = ok.then_some(i);
+                        self.feedback(if ok { "已复制代码" } else { "复制失败" });
+                    }
+                }
+            }
+            Action::Wrap if self.preview.is_none() => self.toggle_wrap(),
             Action::Wide => {
                 if self.searching {
                     self.search(false);
@@ -836,6 +937,11 @@ impl Window {
 
 unsafe fn perform(h: HWND, a: Action) {
     match a {
+        Action::Link(i, j) => {
+            if let Some(Some(url)) = with_window(|w| Some(w.preview.as_ref()?.link(i, j)?.to_owned())) {
+                sys::open(&url, "");
+            }
+        }
         Action::More => tags::overflow(h),
         Action::Close => hide(h),
         Action::Min => {
@@ -864,23 +970,130 @@ unsafe fn perform(h: HWND, a: Action) {
             );
             let _ = InvalidateRect(Some(h), None, false);
         }
-        Action::Delete
-            if MessageBoxW(
-                Some(h),
-                w!("确定要删除当前笔记吗？"),
-                w!("Nock · 笔记"),
-                MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2,
-            ) != IDYES => {}
+        Action::Delete => {
+            let Some((path, id, created, label)) = with_window(|w| {
+                w.sync_edits(true);
+                let note = w.book.current();
+                (
+                    w.database.path.clone(),
+                    note.id,
+                    note.created,
+                    crate::app::ellipsize(note.label(), 80),
+                )
+            }) else {
+                return;
+            };
+            if crate::forms::confirm_delete_note(h, &label) {
+                // A modal dialog pumps messages. Never delete a different note.
+                with_window(|w| {
+                    let target = w.book.current();
+                    if w.h == h && w.database.path == path && (target.id, target.created) == (id, created) {
+                        w.action(Action::Delete);
+                    }
+                });
+            }
+        }
         _ => {
             with_window(|w| w.action(a));
         }
     }
 }
 
+// Windows may send wheel input to the focused field instead of the pane
+// under the pointer. Scroll that pane directly, without moving the caret.
+fn wheel(wp: WPARAM, lp: LPARAM) {
+    let mut pt = POINT {
+        x: lp.0 as i16 as i32,
+        y: (lp.0 >> 16) as i16 as i32,
+    };
+    let delta = (wp.0 >> 16) as i16 as i32;
+    with_window(|w| unsafe {
+        if w.tag_edit.is_some() || !ScreenToClient(w.h, &mut pt).as_bool() {
+            return;
+        }
+        let mut client = RECT::default();
+        if GetClientRect(w.h, &mut client).is_err() || !PtInRect(&client, pt).as_bool() {
+            return;
+        }
+        let list = !w.wide && (pt.x as f32) < w.editor_x() * w.scale;
+        // MK_CONTROL / MK_SHIFT are carried in the low word of WM_MOUSEWHEEL.
+        if !list && wp.0 & 0x0008 != 0 {
+            w.wheel_remainder[2] += delta;
+            let steps = w.wheel_remainder[2] / WHEEL_DELTA as i32;
+            w.wheel_remainder[2] %= WHEEL_DELTA as i32;
+            if steps != 0 {
+                w.set_zoom(w.book.zoom + steps * 10);
+            }
+            return;
+        }
+        let horizontal = !list && (w.preview.is_some() || !w.book.wrap) && wp.0 & 0x0004 != 0;
+        let mut lines = 3u32;
+        let _ = SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some(std::ptr::from_mut(&mut lines).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        let page = lines == u32::MAX;
+        let units = if page { 1 } else { lines.min(1000) as i32 };
+        // Keep high-resolution wheel and touchpad fractions separate per pane.
+        let rem = &mut w.wheel_remainder[if horizontal { 3 } else { list as usize }];
+        *rem -= delta * units;
+        let steps = *rem / WHEEL_DELTA as i32;
+        *rem %= WHEEL_DELTA as i32;
+        if steps == 0 {
+            return;
+        }
+        if list {
+            let rows = w.rows();
+            let distance = steps as isize * if page { rows as isize } else { 1 };
+            w.scroll = w
+                .scroll
+                .saturating_add_signed(distance)
+                .min(w.order.len().saturating_sub(rows));
+            w.redraw();
+        } else if horizontal
+            && w.preview
+                .as_mut()
+                .is_some_and(|p| p.pan(pt.x as f32 / w.scale, pt.y as f32 / w.scale, steps as f32 * 24.))
+        {
+            w.redraw();
+        } else if let Some(p) = &w.preview {
+            let unit = if page {
+                w.body_track.h as i32
+            } else {
+                (22 * w.book.zoom) / 100
+            };
+            w.scroll_preview(p.scroll.saturating_add(steps.saturating_mul(unit)));
+        } else if horizontal {
+            send(w.body, EM_LINESCROLL, (steps * 3) as usize, 0);
+        } else if page {
+            let code = if steps > 0 { SB_PAGEDOWN } else { SB_PAGEUP };
+            for _ in 0..steps.unsigned_abs() {
+                send(w.body, EM_SCROLL, code.0 as usize, 0);
+            }
+        } else {
+            send(w.body, EM_LINESCROLL, 0, steps as isize);
+        }
+        if !list {
+            w.invalidate(w.body_track);
+        }
+    });
+}
+
 pub(crate) fn key(msg: &MSG) -> bool {
-    let Some((h, title, body, search, tag, info, searching)) =
-        with_window(|w| (w.h, w.title, w.body, w.search, w.tag, w.info, w.searching))
-    else {
+    let Some((h, title, body, search, tag, info, searching, preview)) = with_window(|w| {
+        (
+            w.h,
+            w.title,
+            w.editor_target(),
+            w.search,
+            if w.tag_edit.is_some() { w.rename } else { w.tag },
+            w.info,
+            w.searching,
+            w.preview.is_some(),
+        )
+    }) else {
         return false;
     };
     if ![title, body, search, tag, info, h].contains(&msg.hwnd) {
@@ -889,8 +1102,60 @@ pub(crate) fn key(msg: &MSG) -> bool {
     unsafe {
         let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
         let key = VIRTUAL_KEY(msg.wParam.0 as u16);
-        if (msg.hwnd == body || msg.hwnd == title) && crate::text_input::paste_shortcut(key) {
+        if preview && msg.hwnd == h && !down(VK_MENU) {
+            match key {
+                VK_ESCAPE => {
+                    perform(h, Action::Preview);
+                    return true;
+                }
+                VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END => {
+                    with_window(|w| {
+                        let Some(p) = &w.preview else { return };
+                        let line = 22 * w.book.zoom / 100;
+                        let page = (w.body_track.h as i32 - line).max(line);
+                        let to = match key {
+                            VK_HOME => 0,
+                            VK_END => p.height,
+                            VK_UP => p.scroll - line,
+                            VK_DOWN => p.scroll + line,
+                            VK_PRIOR => p.scroll - page,
+                            _ => p.scroll + page,
+                        };
+                        w.scroll_preview(to);
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if (msg.hwnd == body || msg.hwnd == title)
+            && !preview
+            && down(VK_CONTROL)
+            && !down(VK_MENU)
+            && matches!(key, VK_Z | VK_Y)
+        {
+            with_window(|w| w.replay(key == VK_Y || down(VK_SHIFT)));
+            return true;
+        }
+        if !preview && (msg.hwnd == body || msg.hwnd == title) && crate::text_input::paste_shortcut(key) {
             send(msg.hwnd, WM_PASTE, 0, 0);
+            return true;
+        }
+        if down(VK_CONTROL)
+            && !down(VK_MENU)
+            && msg.hwnd == body
+            && matches!(
+                key,
+                VK_OEM_PLUS | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT | VK_0 | VK_NUMPAD0
+            )
+        {
+            with_window(|w| {
+                w.set_zoom(match key {
+                    VK_OEM_PLUS | VK_ADD => w.book.zoom + 10,
+                    VK_OEM_MINUS | VK_SUBTRACT => w.book.zoom - 10,
+                    _ => 100,
+                })
+            });
             return true;
         }
         if down(VK_CONTROL) && !down(VK_MENU) && !down(VK_SHIFT) {
@@ -900,6 +1165,13 @@ pub(crate) fn key(msg: &MSG) -> bool {
                     with_window(|w| w.search(true));
                 }
                 VK_S => {
+                    if msg.hwnd == tag {
+                        with_window(|w| {
+                            if w.tag_edit.is_some() {
+                                w.tag_key(VK_RETURN);
+                            }
+                        });
+                    }
                     flush();
                 }
                 VK_A => send(msg.hwnd, EM_SETSEL, 0, -1),
@@ -991,9 +1263,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     w.redraw();
                 }
                 (SEARCH, EN_KILLFOCUS) => w.redraw(),
+                (TITLE, EN_SETFOCUS) => w.end_preview(),
                 (TAG, EN_SETFOCUS | EN_CHANGE) => w.suggest(),
                 (TAG, EN_KILLFOCUS) => w.dismiss_tags(),
-                (BODY | TITLE, EN_CHANGE) => {
+                (BODY, EN_VSCROLL) => w.invalidate(w.body_track),
+                (field @ (BODY | TITLE), EN_CHANGE) => {
+                    w.body_edited |= field == BODY;
+                    if field == BODY && !w.stats_pending {
+                        w.stats_pending = true;
+                        SetTimer(Some(h), STATS, 80, None);
+                    }
                     w.edited = true;
                     w.schedule();
                 }
@@ -1005,7 +1284,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_EXITSIZEMOVE => {
             with_window(|w| {
-                w.remember();
+                w.remember_bounds();
                 w.autosave();
             });
         }
@@ -1030,7 +1309,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             return LRESULT(flush() as isize);
         }
         WM_SETFOCUS => {
-            if let Some(field) = with_window(|w| if w.searching { w.search } else { w.body }) {
+            if let Some(field) = with_window(|w| if w.searching { w.search } else { w.editor_target() })
+                .filter(|&field| field != h)
+            {
                 let _ = SetFocus(Some(field));
             }
         }
@@ -1039,11 +1320,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_SETCURSOR if wp.0 == h.0 as usize && lp.0 as u16 as u32 == HTCLIENT => {
             let mut pt = POINT::default();
-            if GetCursorPos(&mut pt).is_ok()
-                && ScreenToClient(h, &mut pt).as_bool()
-                && with_window(|w| w.hit(pt)) == Some(Some(Action::Splitter))
-            {
-                if let Ok(cursor) = LoadCursorW(None, IDC_SIZEWE) {
+            if GetCursorPos(&mut pt).is_ok() && ScreenToClient(h, &mut pt).as_bool() {
+                let icon = match with_window(|w| w.hit(pt)).flatten() {
+                    Some(Action::Splitter) => IDC_SIZEWE,
+                    Some(Action::Link(..) | Action::CodeCopy(_) | Action::CodeWrap(_)) => IDC_HAND,
+                    _ => return DefWindowProcW(h, m, wp, lp),
+                };
+                if let Ok(cursor) = LoadCursorW(None, icon) {
                     SetCursor(Some(cursor));
                     return LRESULT(1);
                 }
@@ -1051,11 +1334,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             return DefWindowProcW(h, m, wp, lp);
         }
         WM_CAPTURECHANGED => {
-            with_window(|w| {
-                if w.pressed.take() == Some(Action::Splitter) {
+            with_window(|w| match w.pressed.take() {
+                Some(Action::Splitter) => {
                     w.hot = None;
                     w.redraw();
                 }
+                Some(Action::BodyScroll) => {
+                    w.hot = None;
+                    w.invalidate(w.body_track);
+                }
+                Some(Action::CodeScroll(_)) => {
+                    w.hot = None;
+                    w.redraw();
+                }
+                _ => {}
             });
         }
         WM_RBUTTONUP => tags::context_menu(
@@ -1071,6 +1363,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 y: (lp.0 >> 16) as i16 as i32,
             };
             let action = with_window(|w| {
+                if let Some(Action::CodeScroll(i)) = w.pressed {
+                    if m != WM_LBUTTONDOWN {
+                        if let Some(p) = &mut w.preview {
+                            p.drag_code(i, pt.x as f32 / w.scale, &mut w.drag_offset, false);
+                            w.redraw();
+                        }
+                        if m == WM_MOUSEMOVE {
+                            return w.pressed;
+                        }
+                    }
+                }
+                if w.pressed == Some(Action::BodyScroll) && m != WM_LBUTTONDOWN {
+                    w.drag_body(pt.y, false);
+                    if m == WM_MOUSEMOVE {
+                        return Some(Action::BodyScroll);
+                    }
+                }
                 if w.pressed == Some(Action::Splitter) && m != WM_LBUTTONDOWN {
                     w.drag_splitter(pt.x);
                     if m == WM_MOUSEMOVE {
@@ -1088,15 +1397,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     ..Default::default()
                 };
                 let _ = TrackMouseEvent(&mut track);
-                with_window(|w| {
-                    if w.hot != action {
-                        w.hot = action;
-                        w.redraw();
-                    }
-                });
+                with_window(|w| w.hover(action));
             } else if m == WM_LBUTTONDOWN {
-                if let Some((tag, info, body)) = with_window(|w| (w.tag, w.info, w.body)) {
-                    if (GetFocus() == tag && action != Some(Action::AddTag))
+                if let Some((tag, rename, info, body)) =
+                    with_window(|w| (w.tag, w.rename, w.info, w.editor_target()))
+                {
+                    if GetFocus() == rename
+                        || (GetFocus() == tag && action != Some(Action::AddTag))
                         || (GetFocus() == info && action != Some(Action::Properties))
                     {
                         let _ = SetFocus(Some(body));
@@ -1106,8 +1413,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     SetCapture(h);
                     with_window(|w| {
                         w.pressed = action;
+                        if let (Some(Action::CodeScroll(i)), Some(p)) = (action, &mut w.preview) {
+                            p.drag_code(i, pt.x as f32 / w.scale, &mut w.drag_offset, true);
+                            w.redraw();
+                        }
+                        if action == Some(Action::BodyScroll) {
+                            w.drag_body(pt.y, true);
+                        }
                         if action == Some(Action::Splitter) {
-                            w.split_offset = pt.x as f32 / w.scale - (w.editor_x() - 30.);
+                            w.drag_offset = pt.x as f32 / w.scale - (w.editor_x() - 30.);
                             w.redraw();
                         }
                     });
@@ -1117,7 +1431,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if GetCapture() == h {
                     let _ = ReleaseCapture();
                 }
-                if pressed == Some(Action::Splitter) {
+                if pressed == Some(Action::BodyScroll) {
+                    with_window(|w| {
+                        w.hot = action;
+                        w.invalidate(w.body_track);
+                    });
+                } else if matches!(pressed, Some(Action::Splitter | Action::CodeScroll(_))) {
                     with_window(|w| {
                         w.hot = action;
                         w.redraw();
@@ -1134,30 +1453,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         crate::WM_MOUSELEAVE => {
-            with_window(|w| {
-                w.hot = None;
-                w.redraw();
-            });
+            with_window(|w| w.hover(None));
         }
         WM_MOUSEWHEEL => {
-            let mut pt = POINT {
-                x: lp.0 as i16 as i32,
-                y: (lp.0 >> 16) as i16 as i32,
-            };
-            let _ = ScreenToClient(h, &mut pt);
-            with_window(|w| {
-                if !w.wide && (pt.x as f32) < w.editor_x() * w.scale {
-                    let delta = (wp.0 >> 16) as i16;
-                    w.scroll = w
-                        .scroll
-                        .saturating_add_signed(-3 * delta.signum() as isize)
-                        .min(w.order.len().saturating_sub(w.rows()));
-                    w.redraw();
-                }
-            });
+            wheel(wp, lp);
         }
         WM_SAVED => {
             with_window(Window::saved);
+        }
+        WM_TIMER if wp.0 == STATS => {
+            let _ = KillTimer(Some(h), STATS);
+            with_window(|w| {
+                if w.stats_pending {
+                    w.stats.update(&text(w.body));
+                    w.stats_pending = false;
+                    w.redraw_status();
+                }
+            });
         }
         WM_TIMER if wp.0 == SAVE => {
             with_window(Window::autosave);
@@ -1166,6 +1478,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let _ = KillTimer(Some(h), FEEDBACK);
             with_window(|w| {
                 w.feedback = None;
+                if let Some(p) = &mut w.preview {
+                    p.copied = None;
+                }
                 w.redraw();
             });
         }

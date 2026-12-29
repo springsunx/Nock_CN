@@ -17,7 +17,7 @@ impl Window {
     pub(super) fn properties(&mut self, index: usize) {
         unsafe {
             if GetFocus() == self.info && GetWindowLongPtrW(self.info, GWLP_USERDATA) as usize == index {
-                let _ = SetFocus(Some(self.body));
+                let _ = SetFocus(Some(self.editor_target()));
                 return;
             }
             self.autosave();
@@ -116,7 +116,7 @@ pub(super) unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPA
             }
         }
         WM_LBUTTONDOWN => {
-            if let Some((s, body)) = with_window(|w| (w.scale, w.body)) {
+            if let Some((s, body)) = with_window(|w| (w.scale, w.editor_target())) {
                 if lp.0 as i16 as f32 >= (WIDTH - 40.) * s && ((lp.0 >> 16) as i16 as f32) < 42. * s {
                     let _ = SetFocus(Some(body));
                 }

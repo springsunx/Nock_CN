@@ -364,6 +364,37 @@ impl Gfx {
         }
     }
 
+    pub(crate) fn text_brush(&self, color: Color) -> Result<ID2D1SolidColorBrush> {
+        unsafe { self.rt.CreateSolidColorBrush(&color.d2d(), None) }
+    }
+
+    pub(crate) fn wrapped_layout(&self, text: &[u16], width: f32) -> Result<IDWriteTextLayout> {
+        unsafe {
+            let layout = self.dw.CreateTextLayout(text, &self.fonts.body, width.max(1.), 10_000_000.)?;
+            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            layout.SetTrimming(&DWRITE_TRIMMING::default(), None)?;
+            if let Ok(rich) = layout.cast::<IDWriteTextLayout3>() {
+                let _ = rich.SetLineSpacing(&DWRITE_LINE_SPACING {
+                    method: DWRITE_LINE_SPACING_METHOD_PROPORTIONAL,
+                    height: 1.38,
+                    baseline: 1.2,
+                    leadingBefore: 0.5,
+                    ..Default::default()
+                });
+            }
+            Ok(layout)
+        }
+    }
+
+    pub(crate) fn draw_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, color: Color) {
+        unsafe {
+            self.brush.SetColor(&color.d2d());
+            self.rt.DrawTextLayout(windows_numerics::Vector2 { X: x, Y: y }, layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+    }
+
     pub fn text_width(&self, s: &str, f: &IDWriteTextFormat) -> f32 {
         let text: Vec<u16> = s.encode_utf16().collect();
         unsafe {

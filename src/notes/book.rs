@@ -104,11 +104,20 @@ impl Note {
             .unwrap_or("无标题笔记")
     }
 
+    pub fn rename(&mut self, title: String) {
+        if self.title != title {
+            self.title = title;
+            self.modified = timestamp();
+        }
+    }
+
     pub fn update(&mut self, title: String, body: String) {
-        if self.title != title || self.body.as_ref() != body {
+        if self.body.as_ref() != body {
             self.title = title;
             self.body = body.into();
             self.modified = timestamp();
+        } else {
+            self.rename(title);
         }
     }
 }
@@ -116,6 +125,9 @@ impl Note {
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct Book {
     pub notes: Vec<Note>,
+    pub colors: std::collections::BTreeMap<String, u8>,
+    pub wrap: bool,
+    pub zoom: i32,
     pub tree: bool,
     // None is collapsed. An empty name represents notes with no tags.
     pub opened: Option<String>,
@@ -130,8 +142,11 @@ impl Default for Book {
     fn default() -> Self {
         Self {
             notes: vec![Note::new()],
+            colors: Default::default(),
             selected: 0,
             tree: false,
+            wrap: true,
+            zoom: 100,
             opened: None,
             list_width: None,
             bounds: None,
@@ -144,7 +159,36 @@ impl Book {
         &self.notes[self.selected]
     }
 
-    pub fn groups(&self) -> Vec<Group> {
+    pub fn tag_color(&self, name: &str) -> crate::gfx::Color {
+        self.colors
+            .get(name)
+            .and_then(|&i| crate::gfx::NAME_COLORS.get(i as usize))
+            .copied()
+            .unwrap_or_else(|| crate::gfx::name_color(name))
+    }
+
+    pub fn edit_tag(&mut self, old: &str, name: &str, color: Option<u8>) {
+        if old != name {
+            for note in &mut self.notes {
+                if let Some(pos) = note.tags.iter().position(|t| t == old) {
+                    if note.belongs(name) {
+                        note.tags.remove(pos);
+                    } else {
+                        note.tags[pos] = name.to_owned();
+                    }
+                }
+            }
+            if self.opened.as_deref() == Some(old) {
+                self.opened = Some(name.to_owned());
+            }
+        }
+        self.colors.remove(old);
+        if let Some(i) = color {
+            self.colors.insert(name.to_owned(), i);
+        }
+    }
+
+    pub fn refresh_groups(&mut self) -> Vec<Group> {
         let mut counts = std::collections::BTreeMap::new();
         let mut untagged = 0;
         for note in &self.notes {
@@ -155,6 +199,7 @@ impl Book {
                 *counts.entry(tag).or_insert(0) += 1;
             }
         }
+        self.colors.retain(|name, _| counts.contains_key(name));
         let mut groups: Vec<_> = counts
             .into_iter()
             .map(|(t, count)| Group {
@@ -243,6 +288,9 @@ mod tests {
         assert_eq!((n.character_count(), n.line_count()), (0, 0));
         let created = n.created;
         n.update("标题".into(), "一 二\r\n📝\tA\r\n".into());
+        let original = n.body.clone();
+        n.rename("新标题".into());
+        assert!(Arc::ptr_eq(&original, &n.body));
         assert_eq!((n.character_count(), n.line_count()), (4, 3));
         assert_eq!(n.created, created);
         assert!(n.modified > 0);
@@ -268,9 +316,28 @@ mod tests {
     }
 
     #[test]
+    fn merge_shared_tags_preserves_order_and_selection() {
+        let mut b = Book::default();
+        b.notes[0].tags = vec!["旧".into(), "其他".into(), "目标".into()];
+        b.new_note();
+        b.notes[1].tags = vec!["旧".into(), "其他".into()];
+        b.opened = Some("旧".into());
+        b.colors.insert("旧".into(), 2);
+        b.colors.insert("目标".into(), 4);
+        b.edit_tag("旧", "目标", Some(4));
+        assert_eq!(b.notes[0].tags, ["其他", "目标"]);
+        assert_eq!(b.notes[1].tags, ["目标", "其他"]);
+        assert_eq!(b.opened.as_deref(), Some("目标"));
+        assert_eq!(b.selected, 1);
+        assert_eq!(b.colors.get("目标"), Some(&4));
+        assert!(!b.colors.contains_key("旧"));
+    }
+
+    #[test]
     fn tag_groups_and_search_are_derived_from_notes() {
         let mut book = Book::default();
         book.notes[0].tags = vec!["OCR".into(), "印刷".into()];
+        book.colors.insert("OCR".into(), 1);
         book.notes[0].update("测试".into(), "一行\r\n第二行📝".into());
         book.new_note();
         book.notes[1].update("OCR".into(), "印刷".into());
@@ -278,16 +345,18 @@ mod tests {
         assert_eq!(book.order("#印刷"), [0]);
         assert_eq!(book.order("印刷").len(), 2);
         assert_eq!(book.order("第二行"), [0]);
-        assert_eq!(book.groups().len(), 3);
+        assert_eq!(book.refresh_groups().len(), 3);
+        assert_eq!(book.colors.get("OCR"), Some(&1));
         book.selected = 0;
         book.delete_current();
         assert_eq!(
-            book.groups(),
+            book.refresh_groups(),
             [Group {
                 name: String::new(),
                 count: 1
             }]
         );
+        assert!(book.colors.is_empty());
         let body = "İ📝\r\nOCR测试";
         assert_eq!(&body[find_text(body, "ocr").unwrap()], "OCR");
     }

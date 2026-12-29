@@ -3,6 +3,7 @@
 use super::*;
 mod gallery;
 mod picker;
+mod delete_note;
 use crate::gfx::{Align, Color, Gfx, Rect};
 pub(super) use gallery::Gallery;
 pub(super) use picker::Picker;
@@ -35,6 +36,7 @@ const RIGHT: f32 = WIDTH - 24.;
 pub(super) struct View {
     g: Gfx,
     scale: f32,
+    width: f32,
     height: f32,
     icon_preview: std::cell::RefCell<Option<(String, crate::gfx::Bitmap)>>,
 }
@@ -309,28 +311,34 @@ unsafe extern "system" fn button_events(
 }
 
 pub(super) unsafe fn layout(h: HWND, p: *mut Form, change: Option<(u16, RECT)>) -> bool {
-    let scale = change.map_or_else(|| GetDpiForWindow(h) as f32, |(dpi, _)| dpi as f32).max(96.) / 96.;
+    let owner = GetWindow(h, GW_OWNER).unwrap_or(h);
+    let delete = matches!((*p).panel, Some(Panel::DeleteNote));
+    let dpi = change.map_or_else(|| GetDpiForWindow(if delete { owner } else { h }), |(dpi, _)| dpi as u32);
+    let scale = dpi.max(96) as f32 / 96.;
     let px = |v: f32| (v * scale).round() as i32;
-    let height = if matches!((*p).panel, Some(Panel::Icons(_))) {
-        472.
-    } else if (*p).panel.is_some() {
-        448.
-    } else {
-        TOP + (*p).fields.len() as f32 * STEP + 106.
+    let (width, height) = match &(*p).panel {
+        Some(Panel::DeleteNote) => delete_note::SIZE,
+        Some(Panel::Icons(_)) => (WIDTH, 472.),
+        Some(Panel::Time(_)) => (WIDTH, 448.),
+        None => (WIDTH, TOP + (*p).fields.len() as f32 * STEP + 106.
             + if (*p).fields.iter().any(|f| f.tags) { TAG_EXTRA } else { 0. }
-            + if (*p).hint.contains('\n') { 19. } else { 0. }
+            + if (*p).hint.contains('\n') { 19. } else { 0. }),
     };
-    let (pw, ph) = (px(WIDTH), px(height));
+    let (pw, ph) = (px(width), px(height));
     let Ok(g) = Gfx::new(pw, ph, scale) else { return false };
-    (*p).view = Some(View { g, scale, height, icon_preview: Default::default() });
+    (*p).view = Some(View { g, scale, width, height, icon_preview: Default::default() });
     let (x, y) = if let Some((_, r)) = change {
         (r.left, r.top)
     } else {
-        let owner = GetWindow(h, GW_OWNER).unwrap_or(h);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut mi);
         let r = mi.rcWork;
-        ((r.left + r.right - pw) / 2, (r.top + r.bottom - ph) / 2)
+        let mut anchor = RECT::default();
+        if delete && owner != h && GetWindowRect(owner, &mut anchor).is_ok() {
+            delete_note::position(anchor, r, pw, ph)
+        } else {
+            ((r.left + r.right - pw) / 2, (r.top + r.bottom - ph) / 2)
+        }
     };
     let _ = SetWindowPos(h, None, x, y, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
     let region = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, px(30.), px(30.));
@@ -402,14 +410,15 @@ pub(super) unsafe fn layout(h: HWND, p: *mut Form, change: Option<(u16, RECT)>) 
     if let Some(Panel::Icons(grid)) = &(*p).panel {
         grid.reset_cache();
         place(7, Rect::new(24., 80., 464., 304.));
-    } else if (*p).panel.is_some() {
+    } else if matches!((*p).panel, Some(Panel::Time(_))) {
         place(4, Rect::new(24., 80., 294., 280.));
         place(5, Rect::new(344., 80., 68., 280.));
         place(6, Rect::new(420., 80., 68., 280.));
     }
-    place(1, Rect::new(RIGHT - 90., height - 55., 90., 36.));
-    place(2, Rect::new(RIGHT - 190., height - 55., 90., 36.));
-    place(3, Rect::new(RIGHT - 28., 18., 32., 32.));
+    let right = width - 24.;
+    place(1, Rect::new(right - 90., height - 55., 90., 36.));
+    place(2, Rect::new(right - 190., height - 55., 90., 36.));
+    place(3, Rect::new(right - 28., 18., 32., 32.));
     tag_sync_all(h, &*p);
     let _ = InvalidateRect(Some(h), None, true);
     true
@@ -433,9 +442,16 @@ impl View {
         (v * self.scale).round() as i32
     }
     unsafe fn paint(&self, h: HWND, form: &Form, dc: HDC) {
-        let (w, b) = (self.px(WIDTH), self.px(self.height));
+        let (w, b) = (self.px(self.width), self.px(self.height));
         let g = &self.g;
         if g.begin(w, b).is_err() {
+            return;
+        }
+        if matches!(form.panel, Some(Panel::DeleteNote)) {
+            delete_note::paint(g, form);
+            if g.end().is_ok() {
+                g.blit(dc, w, b);
+            }
             return;
         }
         g.fill_rrect(Rect::new(0., 0., WIDTH, self.height), 0., BG);
@@ -567,6 +583,13 @@ impl View {
         } else {
             WELL
         };
+        if matches!(form.panel, Some(Panel::DeleteNote)) {
+            delete_note::button(g, id, &title, full, pressed, hover, focus);
+            if g.end().is_ok() {
+                g.blit(d.hDC, pw, ph);
+            }
+            return;
+        }
         g.fill_rrect(full, 0., if (300..=399).contains(&id) { WELL } else { BG });
         match id {
             1 | 2 => {
@@ -659,7 +682,7 @@ impl View {
     #[cfg(test)]
     pub(super) unsafe fn capture(&self, h: HWND, title: &str) {
         let Some(root) = std::env::var_os("NOCK_FORM_PREVIEW") else { return };
-        let bitmap = Gfx::new(self.px(WIDTH), self.px(self.height), 1.).unwrap();
+        let bitmap = Gfx::new(self.px(self.width), self.px(self.height), 1.).unwrap();
         // EDIT skips WM_PRINTCLIENT while the modal window is still hidden.
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let _ = RedrawWindow(Some(h), None, None, RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_UPDATENOW);
@@ -721,14 +744,14 @@ pub(super) unsafe fn message(h: HWND, form: &Form, msg: u32, w: WPARAM, l: LPARA
                 match &form.panel {
                     Some(Panel::Time(_)) => picker::wheel(h, form, w, l),
                     Some(Panel::Icons(grid)) => grid.wheel(h, w),
-                    None => 0,
+                    Some(Panel::DeleteNote) | None => 0,
                 }
             }
         }
         WM_NCHITTEST => {
             let mut pt = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
             let _ = ScreenToClient(h, &mut pt);
-            if pt.y < view.px(66.) && pt.x < view.px(RIGHT - 36.) {
+            if pt.y < view.px(66.) && pt.x < view.px(view.width - 60.) {
                 SetWindowLongPtrW(h, WINDOW_LONG_PTR_INDEX(DWLP_MSGRESULT as i32), HTCAPTION as isize);
                 return 1;
             }

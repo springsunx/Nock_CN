@@ -612,6 +612,31 @@ pub fn load_config() -> Config {
     cfg
 }
 
+#[cfg(windows)]
+pub(crate) fn notes_window_path() -> Option<PathBuf> {
+    // Editor state must never fall back to the working or portable directory.
+    let root = PathBuf::from(std::env::var_os("APPDATA")?);
+    if !root.is_absolute() {
+        return None;
+    }
+    let dir = root.join("Nock");
+    if std::env::current_exe().ok()?.parent() == Some(dir.as_path()) {
+        return None;
+    }
+    Some(dir.join("notes-window.ini"))
+}
+
+#[cfg(windows)]
+pub(crate) fn save_notes_window(text: &str) {
+    let Some(path) = notes_window_path() else { return };
+    if fs::read_to_string(&path).ok().as_deref() != Some(text) {
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        files::save(&path, text);
+    }
+}
+
 pub fn save_config(c: &Config) {
     files::save(&data_dir().join("config.ini"), config_text(c));
 }

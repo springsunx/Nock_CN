@@ -75,7 +75,9 @@ pub(crate) fn change_directory(
     with_window(|w| {
         w.database = db;
         if use_existing {
+            w.history = Default::default();
             w.book = w.database.snapshot();
+            local::restore(&mut w.book);
             w.refresh_groups();
             set_text(w.search, "");
             w.update_query();

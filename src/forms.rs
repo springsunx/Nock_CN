@@ -80,6 +80,7 @@ impl Field {
 enum Panel {
     Time(style::Picker),
     Icons(style::Gallery),
+    DeleteNote,
 }
 struct Form<'a> {
     title: &'a str,
@@ -130,6 +131,10 @@ pub(crate) fn pick_time(owner: HWND, value: &str) -> Option<String> {
         .and_then(|mut v| v.pop())
 }
 
+pub(crate) fn confirm_delete_note(owner: HWND, label: &str) -> bool {
+    dialog(owner, "删除这篇笔记？", '\u{E74D}', vec![], label, &|_| None, Some(Panel::DeleteNote)).is_some()
+}
+
 fn dialog(
     owner: HWND,
     title: &str,
@@ -176,7 +181,10 @@ fn dialog(
             );
         }
     }
-    if form.panel.is_some() {
+    if matches!(form.panel, Some(Panel::DeleteNote)) {
+        t.button(2, "取消");
+        t.button(1, "删除");
+    } else if form.panel.is_some() {
         if matches!(form.panel, Some(Panel::Icons(_))) {
             t.button(7, "图标列表");
         } else {
@@ -276,6 +284,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
             }
         }
         sync_fields(h, form);
+        if matches!(form.panel, Some(Panel::DeleteNote)) {
+            SendMessageW(h, DM_SETDEFID, Some(WPARAM(2)), None);
+        }
         #[cfg(test)]
         if AUTO_ACCEPT.get() {
             let _ = PostMessageW(Some(h), WM_APP + 1, WPARAM(0), LPARAM(0));
@@ -334,7 +345,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
                 SendMessageW(toggle, BM_CLICK, None, None);
             }
         }
-        if form.title == "添加网址" || form.title == "取消测试" {
+        if matches!(form.panel, Some(Panel::DeleteNote)) {
+            if CANCEL_PICKER.get() {
+                let _ = PostMessageW(Some(GetFocus()), WM_KEYDOWN, WPARAM(13), LPARAM(1));
+                let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(1), LPARAM(0));
+            } else if let Ok(button) = GetDlgItem(Some(h), 1) {
+                SendMessageW(button, BM_CLICK, None, None);
+            }
+        } else if form.title == "添加网址" || form.title == "取消测试" {
             let key = if form.title == "添加网址" { 13 } else { 27 };
             let input = GetDlgItem(Some(h), 100).unwrap_or(h);
             let _ = PostMessageW(Some(input), WM_KEYDOWN, WPARAM(key), LPARAM(1));
@@ -415,6 +433,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
                 }
             }
             let values: Vec<_> = match &form.panel {
+                Some(Panel::DeleteNote) => Vec::new(),
                 Some(Panel::Time(picker)) => vec![picker.text()],
                 Some(Panel::Icons(grid)) => {
                     let Some(selected) = grid.selection() else { return 1 };
@@ -524,6 +543,21 @@ pub fn menu(owner: HWND, items: &[(usize, &str)]) -> usize {
 thread_local! {
     pub(crate) static AUTO_ACCEPT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static CANCEL_PICKER:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Creates a self-closing Windows dialog"]
+fn delete_note_requires_explicit_confirmation() {
+    use windows::Win32::System::Com::*;
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    AUTO_ACCEPT.set(true);
+    CANCEL_PICKER.set(true);
+    assert!(!confirm_delete_note(HWND::default(), "未保存的笔记"));
+    CANCEL_PICKER.set(false);
+    assert!(confirm_delete_note(HWND::default(), "包装打样记录 · 第二版"));
+    AUTO_ACCEPT.set(false);
+    unsafe { CoUninitialize() };
 }
 
 #[cfg(test)]

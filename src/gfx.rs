@@ -6,7 +6,7 @@ pub use crate::gfx_win::*;
 #[cfg(not(windows))]
 pub use crate::gfx_linux::*;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -58,13 +58,14 @@ pub fn name_color(name: &str) -> Color {
     for b in name.bytes() {
         h = (h ^ b as u32).wrapping_mul(16777619);
     }
-    const P: [Color; 6] = [
-        Color::rgb(0xFF, 0xB4, 0x6B),
-        Color::rgb(0x8F, 0xD3, 0xFF),
-        Color::rgb(0xB9, 0xA4, 0xFF),
-        Color::rgb(0x9B, 0xE8, 0xA8),
-        Color::rgb(0xFF, 0x9E, 0xB8),
-        Color::rgb(0xF2, 0xE0, 0x7A),
-    ];
-    P[(h % 6) as usize]
+    NAME_COLORS[(h as usize) % NAME_COLORS.len()]
 }
+
+pub(crate) const NAME_COLORS: [Color; 6] = [
+    Color::rgb(0xFF, 0xB4, 0x6B),
+    Color::rgb(0x8F, 0xD3, 0xFF),
+    Color::rgb(0xB9, 0xA4, 0xFF),
+    Color::rgb(0x9B, 0xE8, 0xA8),
+    Color::rgb(0xFF, 0x9E, 0xB8),
+    Color::rgb(0xF2, 0xE0, 0x7A),
+];
