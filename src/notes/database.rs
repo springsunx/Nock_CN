@@ -101,15 +101,15 @@ fn save_colors(db: &Connection, old: Option<&Book>, book: &Book) -> Result<()> {
         &[],
     )?;
     if let Some(prior) = old {
-        for name in prior.colors.keys().filter(|n| !book.colors.contains_key(*n)) {
+        for (name, _) in prior.colors.iter().filter(|(n, _)| book.color(n).is_none()) {
             db.execute(c"DELETE FROM tag_colors WHERE name=?", &[Text(name)])?;
         }
     }
-    for (name, &color) in &book.colors {
-        if old.and_then(|b| b.colors.get(name)) != Some(&color) {
+    for (name, color) in book.colors.iter() {
+        if old.and_then(|b| b.color(name)) != Some(*color) {
             db.execute(
                 c"INSERT OR REPLACE INTO tag_colors VALUES(?,?)",
-                &[Text(name), Num(color.into())],
+                &[Text(name), Num((*color).into())],
             )?;
         }
     }
@@ -151,19 +151,23 @@ fn read(db: &Connection) -> Result<(Book, i64)> {
     if notes.is_empty() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut colors = std::collections::BTreeMap::new();
+    let mut colors = Vec::new();
     if db.number(c"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='tag_colors'")? != 0 {
-        db.rows(c"SELECT name,color FROM tag_colors", &[], |r| {
-            if let Ok(color) = u8::try_from(r.int(1)) {
-                colors.insert(r.text(0)?, color);
-            }
-            Ok(())
-        })?;
+        db.rows(
+            c"SELECT name,color FROM tag_colors ORDER BY name COLLATE BINARY",
+            &[],
+            |r| {
+                if let Ok(color) = u8::try_from(r.int(1)) {
+                    colors.push((r.text(0)?, color));
+                }
+                Ok(())
+            },
+        )?;
     }
     Ok((
         Book {
             notes,
-            colors,
+            colors: Arc::new(colors),
             selected: 0,
             tree: false,
             wrap: true,
@@ -436,7 +440,7 @@ mod tests {
         // The rejected edit must roll back even metadata written before it.
         let mut changed = b.clone();
         changed.notes[0].pinned = false;
-        changed.colors.insert("包装".into(), 3);
+        changed.edit_tag("包装", "包装", Some(3));
         changed.notes[1].update("改名".into(), "新正文".into());
         assert!(db.save(changed.clone()).is_err());
         assert_eq!(Database::open(&path).unwrap().snapshot(), b);
@@ -455,7 +459,7 @@ mod tests {
         assert_eq!(Database::open(&copy).unwrap().snapshot(), changed);
         changed.selected = 0;
         changed.delete_current();
-        changed.colors.clear();
+        changed.edit_tag("包装", "包装", None);
         db.save(changed.clone()).unwrap();
         assert_eq!(Database::open(&path).unwrap().snapshot(), changed);
         assert_eq!(

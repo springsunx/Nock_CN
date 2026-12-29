@@ -765,7 +765,7 @@ fn native_notes_window() {
             .notes
             .iter()
             .all(|n| n.belongs("外包装") && !n.belongs("包装设计")));
-        assert_eq!(edited.colors.get("外包装"), Some(&2));
+        assert_eq!(edited.color("外包装"), Some(2));
         assert_eq!(edited.tag_color("外包装"), crate::gfx::NAME_COLORS[2]);
         assert_eq!(edited.order("#外包装").len(), 2);
         with_window(|w| {
@@ -776,10 +776,7 @@ fn native_notes_window() {
         set_text(rename, "取消修改");
         click(20., 82.);
         with_window(|w| assert!(w.tag_key(VK_ESCAPE)));
-        assert_eq!(
-            with_window(|w| w.book.colors.get("外包装").copied()),
-            Some(Some(2))
-        );
+        assert_eq!(with_window(|w| w.book.color("外包装")), Some(Some(2)));
         with_window(|w| w.edit_tag(Action::Chip(0)));
         set_text(rename, "包装设计");
         click(20., 82.);
@@ -810,7 +807,7 @@ fn native_notes_window() {
         click(160., 119.);
         assert!(flush());
         let colored = Database::open(&path).unwrap().snapshot();
-        assert_eq!(colored.colors.get("待确认"), Some(&0));
+        assert_eq!(colored.color("待确认"), Some(0));
         assert_eq!(colored.current().body.as_ref(), content);
         with_window(|w| w.edit_tag(Action::Chip(1)));
         set_text(rename, "#包装设计");
@@ -1060,17 +1057,17 @@ fn markdown_preview_keeps_the_native_editor_and_undo_history() {
         let button =
             |a: Action| with_window(|w| w.hits.iter().find(|(_, v)| *v == a).map(|(r, _)| *r)).flatten();
         let toggle = button(Action::CodeWrap(1)).unwrap();
-        let copy = button(Action::CodeCopy(1)).unwrap();
+        let copy = button(Action::BlockCopy(1)).unwrap();
         assert!(with_window(|w| w
             .preview
             .as_ref()
             .unwrap()
-            .code(1)
+            .copy_text(1)
             .unwrap()
             .starts_with("def greet(name):\r\n    message"))
         .unwrap());
         assert!(copy.x > toggle.x);
-        assert!(button(Action::CodeScroll(1)).is_none());
+        assert!(button(Action::BlockScroll(1)).is_none());
         let at = ((toggle.cx() * scale) as i32 | (((toggle.cy() * scale) as i32) << 16)) as isize;
         let toggle_code = || {
             send(h, WM_LBUTTONDOWN, 1, at);
@@ -1078,7 +1075,7 @@ fn markdown_preview_keeps_the_native_editor_and_undo_history() {
             paint();
         };
         toggle_code();
-        let horizontal = button(Action::CodeScroll(1)).unwrap();
+        let horizontal = button(Action::BlockScroll(1)).unwrap();
         assert!(horizontal.w > 100.);
         assert!(with_window(|w| w
             .preview
@@ -1088,7 +1085,7 @@ fn markdown_preview_keeps_the_native_editor_and_undo_history() {
         .unwrap());
         paint();
         toggle_code();
-        assert!(button(Action::CodeScroll(1)).is_none());
+        assert!(button(Action::BlockScroll(1)).is_none());
         click();
         send(body, EM_SETSEL, 0, -1);
         paste_text(body, body, &md.repeat(80));

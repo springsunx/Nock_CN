@@ -81,7 +81,7 @@ impl Window {
         self.tag_edit = Some(Edit {
             source,
             original: g.name.clone(),
-            color: self.book.colors.get(&g.name).copied(),
+            color: self.book.color(&g.name),
             count: g.count,
         });
         self.choices.clear();
@@ -129,7 +129,7 @@ impl Window {
                         return;
                     }
                     let target = target.to_owned();
-                    let color = self.book.colors.get(&target).copied();
+                    let color = self.book.color(&target);
                     self.book.edit_tag(&edit.original, &target, color);
                 }
                 Change::Rename => self.book.edit_tag(&edit.original, name, edit.color),
@@ -512,7 +512,7 @@ impl Window {
                 &label,
                 Rect::new(37., r.y, 169., r.h),
                 &g.fonts.body,
-                if c.create || self.book.colors.contains_key(&c.name) {
+                if c.create || self.book.color(&c.name).is_some() {
                     accent
                 } else {
                     T1

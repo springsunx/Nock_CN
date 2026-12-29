@@ -1,9 +1,15 @@
 //! Read-only Markdown preview. All ranges are UTF-16 offsets in the displayed
 //! text, never offsets into the EDIT control or the saved note.
 use super::*;
+mod alert;
 mod code;
+mod controls;
 mod syntax;
-use code::{Buttons, Code};
+mod table;
+use alert::Alert;
+use code::Code;
+use controls::{Buttons, Horizontal, BLUE, GAP, PAD};
+use table::Table;
 use windows::{core::Interface, Win32::Graphics::DirectWrite::*};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -200,14 +206,66 @@ fn ordered(line: &str) -> Option<(&str, &str)> {
 // reuse the layout, and only a width or zoom change requires reflow.
 #[derive(Default)]
 struct Block {
-    doc: Document,
+    text: TextLayout,
     code: Option<Code>,
+    alert: Option<Alert>,
+    table: Option<Box<Table>>,
+    top: f32,
+    height: f32,
+}
+
+impl Block {
+    fn scroll_mut(&mut self) -> Option<&mut Horizontal> {
+        if let Some(t) = &mut self.table {
+            return Some(&mut t.scroll);
+        }
+        Some(&mut self.code.as_mut()?.scroll)
+    }
+
+    fn body(&self, r: Rect) -> Rect {
+        if self.alert.is_some() {
+            Alert::body(r)
+        } else {
+            r
+        }
+    }
+
+    fn reflow(&mut self, g: &Gfx, width: f32, zoom: i32) -> windows::core::Result<()> {
+        if let Some(t) = &mut self.table {
+            self.height = t.reflow(g, width, zoom)?;
+            return Ok(());
+        }
+        let width = if self.alert.is_some() {
+            Alert::width(width)
+        } else if self.code.is_some() {
+            Code::width(width)
+        } else {
+            width
+        };
+        self.text.reflow(g, width, zoom, self.code.as_mut())?;
+        self.height = if self.alert.is_some() {
+            Alert::height(if self.text.doc.text.is_empty() {
+                0.
+            } else {
+                self.text.height
+            })
+        } else {
+            self.text.height
+        };
+        Ok(())
+    }
+}
+
+// Cells share the same text renderer without carrying block controls or nested tables.
+#[derive(Default)]
+struct TextLayout {
+    doc: Document,
     layout: Option<IDWriteTextLayout>,
     decorations: Vec<(Style, f32, f32)>,
     inline: Vec<(Style, Rect)>,
-    top: f32,
     height: f32,
     width: f32,
+    natural: f32,
     zoom: i32,
 }
 
@@ -299,8 +357,14 @@ fn code_band(
     }
 }
 
-impl Block {
-    fn format(&self, g: &Gfx, width: f32, zoom: i32) -> windows::core::Result<IDWriteTextLayout> {
+impl TextLayout {
+    fn format(
+        &self,
+        g: &Gfx,
+        width: f32,
+        zoom: i32,
+        code: Option<&Code>,
+    ) -> windows::core::Result<IDWriteTextLayout> {
         let text = if self.doc.text.is_empty() {
             &[32u16][..]
         } else {
@@ -315,12 +379,15 @@ impl Block {
         };
         unsafe {
             layout.SetFontSize(15. * factor, all)?;
-            if let Some(fence) = &self.code {
+            if let Some(fence) = code {
                 layout.SetFontFamilyName(w!("Consolas"), all)?;
                 if !fence.wrap {
                     layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 }
                 syntax::apply(g, &layout, &fence.tokens)?;
+                return Ok(layout);
+            }
+            if self.doc.spans.is_empty() {
                 return Ok(layout);
             }
             let spacing = layout.cast::<IDWriteTextLayout1>().ok();
@@ -365,13 +432,13 @@ impl Block {
             }
             match style {
                 Style::Quote => g.fill_rrect(
-                    Rect::new(area.x, top, 3., bottom - top),
+                    Rect::new(r.x, top, 3., bottom - top),
                     1.,
                     Color::rgb(107, 165, 231),
                 ),
                 Style::Rule => {
                     let cy = (top + bottom) * 0.5;
-                    g.line((area.x, cy), (area.x + area.w, cy), 1., Color::white(0.19));
+                    g.line((r.x, cy), (r.x + r.w, cy), 1., Color::white(0.19));
                 }
                 _ => {}
             }
@@ -388,7 +455,7 @@ impl Block {
                 g.fill_rrect(bg, 4., Color::rgb(40, 68, 65));
             }
         }
-        g.draw_layout(layout, area.x, y, crate::ui::T1);
+        g.draw_layout(layout, r.x, y, crate::ui::T1);
         for &(style, rect) in visible {
             if style == Style::Strike {
                 let x = r.x + rect.x;
@@ -402,12 +469,13 @@ impl Block {
             }
         }
     }
-    fn reflow(&mut self, g: &Gfx, width: f32, zoom: i32) -> windows::core::Result<()> {
-        let width = if self.code.is_some() {
-            Code::width(width)
-        } else {
-            width
-        };
+    fn reflow(
+        &mut self,
+        g: &Gfx,
+        width: f32,
+        zoom: i32,
+        code: Option<&mut Code>,
+    ) -> windows::core::Result<()> {
         if self.layout.is_some() && self.width == width && self.zoom == zoom {
             return Ok(());
         }
@@ -421,7 +489,7 @@ impl Block {
                 unsafe { l.SetMaxWidth(width.max(1.))? };
                 l
             }
-            None => self.format(g, width, zoom)?,
+            None => self.format(g, width, zoom, code.as_deref())?,
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe {
@@ -515,8 +583,8 @@ impl Block {
             }
         }
         self.width = width;
-        self.height = if let Some(code) = &mut self.code {
-            code.measure(width, &metrics)
+        self.height = if let Some(c) = code {
+            c.measure(width, &metrics)
         } else {
             metrics.height.ceil()
         };
@@ -598,11 +666,40 @@ impl Preview {
     }
 
     fn prose(&mut self, source: &str) {
+        let lines: Vec<_> = source.split_inclusive('\n').collect();
+        let mut start = 0;
+        let mut pos = 0;
+        let mut i = 0;
+        while i < lines.len() {
+            let rest = &lines[i..];
+            if let Some((b, n)) = Alert::parse(rest).or_else(|| Table::parse(rest)) {
+                // Adjacent cards already include their own vertical margins.
+                if pos > start && (start == 0 || !source[start..pos].trim().is_empty()) {
+                    self.paragraph(&source[start..pos]);
+                }
+                self.blocks.push(b);
+                pos += rest[..n].iter().map(|s| s.len()).sum::<usize>();
+                start = pos;
+                i += n;
+            } else {
+                pos += lines[i].len();
+                i += 1;
+            }
+        }
+        if start < source.len() {
+            self.paragraph(&source[start..]);
+        }
+    }
+
+    fn paragraph(&mut self, source: &str) {
         let mut doc = Document::parse(source);
         // DirectWrite already gives the final line its full height.
         doc.text.pop();
         self.blocks.push(Block {
-            doc,
+            text: TextLayout {
+                doc,
+                ..Default::default()
+            },
             ..Default::default()
         });
     }
@@ -615,7 +712,10 @@ impl Preview {
         let mut doc = Document::default();
         doc.push(raw);
         self.blocks.push(Block {
-            doc,
+            text: TextLayout {
+                doc,
+                ..Default::default()
+            },
             code: Some(Code::new(info, raw)),
             ..Default::default()
         });
@@ -623,7 +723,10 @@ impl Preview {
 
     pub fn reset_layout(&mut self) {
         for block in &mut self.blocks {
-            block.layout = None;
+            block.text.layout = None;
+            if let Some(t) = &mut block.table {
+                t.reset();
+            }
         }
         self.zoom = 0;
     }
@@ -677,11 +780,16 @@ impl Preview {
                 if r.y >= area.y + area.h {
                     break;
                 }
-                if let Some(layout) = &b.layout {
+                if let Some(t) = &b.table {
+                    t.draw(g, r, &mut ui, i);
+                } else if let Some(layout) = &b.text.layout {
                     if let Some(code) = &b.code {
                         code.draw(g, layout, r, &mut ui, i);
                     } else {
-                        b.draw(g, r, area, layout);
+                        if let Some(a) = &b.alert {
+                            a.draw(g, r);
+                        }
+                        b.text.draw(g, b.body(r), area, layout);
                     }
                 }
             }
@@ -709,25 +817,41 @@ impl Preview {
     pub fn link_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         let i = self.block_at(x, y)?;
         let b = &self.blocks[i];
-        Some((i, b.link_at(x - self.area.x, y - self.rect(b).y)?))
+        let r = self.rect(b);
+        if let Some(t) = &b.table {
+            return Some((i, t.link_at(r, x, y)?));
+        }
+        let body = b.body(r);
+        Some((i, b.text.link_at(x - body.x, y - body.y)?))
     }
 
     pub fn link(&self, i: usize, j: usize) -> Option<&str> {
-        self.blocks.get(i)?.doc.links.get(j).map(|(_, url)| url.as_str())
+        let b = self.blocks.get(i)?;
+        if let Some(t) = &b.table {
+            return t.link(j);
+        }
+        b.text.doc.links.get(j).map(|(_, url)| url.as_str())
     }
 
-    pub fn code(&self, i: usize) -> Option<String> {
+    pub fn is_table(&self, i: usize) -> bool {
+        self.blocks.get(i).is_some_and(|b| b.table.is_some())
+    }
+
+    pub fn copy_text(&self, i: usize) -> Option<String> {
         let b = self.blocks.get(i)?;
+        if let Some(t) = &b.table {
+            return Some(t.source.clone());
+        }
         b.code.as_ref()?;
-        Some(String::from_utf16_lossy(&b.doc.text))
+        Some(String::from_utf16_lossy(&b.text.doc.text))
     }
 
     pub fn toggle_wrap(&mut self, i: usize) {
         if let Some(b) = self.blocks.get_mut(i) {
             if let Some(c) = &mut b.code {
                 c.wrap = !c.wrap;
-                c.offset = 0.;
-                b.layout = None;
+                c.scroll.offset = 0.;
+                b.text.layout = None;
                 self.zoom = 0;
             }
         }
@@ -737,7 +861,7 @@ impl Preview {
         let Some(i) = self.block_at(x, y) else {
             return false;
         };
-        let Some(c) = self.blocks[i].code.as_mut() else {
+        let Some(c) = self.blocks[i].scroll_mut() else {
             return false;
         };
         if c.overflow <= 0. {
@@ -747,10 +871,10 @@ impl Preview {
         true
     }
 
-    pub fn drag_code(&mut self, i: usize, x: f32, grab: &mut f32, start: bool) {
+    pub fn drag_block(&mut self, i: usize, x: f32, grab: &mut f32, start: bool) {
         let Some(b) = self.blocks.get(i) else { return };
-        let track = Code::track(self.rect(b));
-        let Some(c) = self.blocks[i].code.as_mut() else {
+        let track = Horizontal::track(self.rect(b));
+        let Some(c) = self.blocks[i].scroll_mut() else {
             return;
         };
         if c.overflow <= 0. {
@@ -833,11 +957,14 @@ mod tests {
             preview.draw(&g, Rect::new(12., 10., 300., 35.), 100, None, &mut Vec::new());
             g.end().unwrap();
             let b = &preview.blocks[0];
-            assert_eq!(String::from_utf16(&b.doc.text).unwrap(), "（如 #, *, -, ` 等）");
-            assert_eq!(b.inline.len(), 4);
-            for (_, r) in &b.inline {
-                assert_eq!(r.y, b.inline[0].1.y);
-                assert_eq!(r.h, b.inline[0].1.h);
+            assert_eq!(
+                String::from_utf16(&b.text.doc.text).unwrap(),
+                "（如 #, *, -, ` 等）"
+            );
+            assert_eq!(b.text.inline.len(), 4);
+            for (_, r) in &b.text.inline {
+                assert_eq!(r.y, b.text.inline[0].1.y);
+                assert_eq!(r.h, b.text.inline[0].1.h);
                 assert!(r.w > 13.);
             }
         }
@@ -901,13 +1028,13 @@ mod tests {
             ));
             let b = &mut p.blocks[0];
             b.reflow(&g, 110., 100).unwrap();
-            let rows = |b: &Block, kind| b.inline.iter().filter(|(k, _)| *k == kind).count();
+            let rows = |b: &Block, kind| b.text.inline.iter().filter(|(k, _)| *k == kind).count();
             for kind in [Style::Code, Style::Strike] {
                 assert!(rows(b, kind) > 4);
             }
-            let count = b.inline.len();
+            let count = b.text.inline.len();
             b.reflow(&g, 530., 100).unwrap();
-            assert!(b.inline.len() < count);
+            assert!(b.text.inline.len() < count);
             for kind in [Style::Code, Style::Strike] {
                 assert!(rows(b, kind) >= 1);
             }
@@ -919,15 +1046,15 @@ mod tests {
     fn copy_keeps_only_literal_code_and_wrap_is_local() {
         let mut p =
             Preview::parse("开头\r\n```rust main.rs\r\n    📝\r\n\r\n**原样**\r\n```\r\n```\r\n# 二\r\n```");
-        assert_eq!(p.code(1).as_deref(), Some("    📝\r\n\r\n**原样**"));
-        assert_eq!(p.code(2).as_deref(), Some("# 二"));
-        assert!(p.code(0).is_none());
+        assert_eq!(p.copy_text(1).as_deref(), Some("    📝\r\n\r\n**原样**"));
+        assert_eq!(p.copy_text(2).as_deref(), Some("# 二"));
+        assert!(p.copy_text(0).is_none());
         p.toggle_wrap(1);
         assert!(!p.blocks[1].code.as_ref().unwrap().wrap);
         assert!(p.blocks[2].code.as_ref().unwrap().wrap);
-        assert_eq!(Preview::parse("```\n```").code(0).as_deref(), Some(""));
+        assert_eq!(Preview::parse("```\n```").copy_text(0).as_deref(), Some(""));
         assert_eq!(
-            Preview::parse("````md\n```\ntext").code(0).as_deref(),
+            Preview::parse("````md\n```\ntext").copy_text(0).as_deref(),
             Some("```\ntext")
         );
     }

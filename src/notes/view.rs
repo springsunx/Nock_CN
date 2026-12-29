@@ -455,7 +455,8 @@ impl Window {
         let (w, h) = (pw as f32 / self.scale, ph as f32 / self.scale);
         let x = self.editor_x();
         let f = &g.fonts;
-        let mut hits = Vec::new();
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.clear();
         let mut button = |a: Action, r: Rect, glyph: char, on: bool| {
             let hot = self.hot == Some(a);
             let danger = matches!(a, Action::Close | Action::Delete);
@@ -650,8 +651,12 @@ impl Window {
             }),
             Some(Action::Link(i, j)) => self.preview.as_ref().and_then(|p| p.link(i, j)),
             Some(Action::CodeWrap(_)) => Some("切换此代码块的自动换行"),
-            Some(Action::CodeCopy(_)) => Some("复制代码"),
-            Some(Action::CodeScroll(_)) => Some("拖动或按 Shift 加滚轮横向滚动"),
+            Some(Action::BlockCopy(i)) => Some(if self.preview.as_ref().is_some_and(|p| p.is_table(i)) {
+                "复制表格 Markdown 原文"
+            } else {
+                "复制代码"
+            }),
+            Some(Action::BlockScroll(_)) => Some("拖动或按 Shift 加滚轮横向滚动"),
             Some(Action::Wrap) => Some(if self.book.wrap {
                 "关闭自动换行"
             } else {
@@ -800,7 +805,7 @@ impl Window {
                             if empty { "未分类" } else { &group.name },
                             Rect::new(66., r.y, r.w - 94., r.h),
                             &f.body,
-                            if self.book.colors.contains_key(&group.name) {
+                            if self.book.color(&group.name).is_some() {
                                 color
                             } else {
                                 T1
@@ -837,7 +842,7 @@ impl Window {
                         let header =
                             Rect::new(left, r.y, x - left - if n.pinned { 46. } else { 24. }, height);
                         if self.searching {
-                            result(g, n, &self.query, header, color);
+                            result(g, n, &self.query, self.body_matches[i].clone(), header, color);
                         } else {
                             g.text(
                                 &crate::app::ellipsize(n.label(), 80),
@@ -897,29 +902,48 @@ impl Window {
     }
 }
 
-fn result(g: &Gfx, n: &book::Note, query: &str, r: Rect, color: Color) {
+fn result(
+    g: &Gfx,
+    n: &book::Note,
+    query: &str,
+    body_hit: Option<std::ops::Range<usize>>,
+    r: Rect,
+    color: Color,
+) {
     let tag_only = query.starts_with(['#', '＃']);
     let key = book::clean_tag(query);
-    let tag = n.tags.iter().find(|t| t.to_lowercase().contains(key));
+    let tag = n
+        .tags
+        .iter()
+        .find(|t| key.is_empty() || book::find_text(t, key).is_some());
     let detail = tag.map(|t| format!("#{t}"));
     let body = detail.as_deref().unwrap_or(&n.body);
-    for (s, rect, font, c, needle) in [
+    let label = n.label();
+    for (s, rect, font, c, hit) in [
         (
-            n.label(),
+            label,
             r,
             &g.fonts.body,
             color,
-            if tag_only { "" } else { key },
+            if tag_only {
+                None
+            } else {
+                book::find_text(label, key)
+            },
         ),
         (
             body,
             Rect::new(r.x, r.y + 29., r.w, 23.),
             &g.fonts.tab,
             SECONDARY,
-            key,
+            if tag.is_some() {
+                book::find_text(body, key)
+            } else {
+                body_hit
+            },
         ),
     ] {
-        let Some(span) = book::find_text(s, needle) else {
+        let Some(span) = hit else {
             g.text(
                 &crate::app::ellipsize(s.trim(), 60).replace(['\r', '\n'], " "),
                 rect,

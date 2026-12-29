@@ -184,8 +184,8 @@ enum Action {
     Preview,
     Link(usize, usize),
     CodeWrap(usize),
-    CodeCopy(usize),
-    CodeScroll(usize),
+    BlockCopy(usize),
+    BlockScroll(usize),
     Wrap,
     Properties,
     Delete,
@@ -222,6 +222,7 @@ struct Window {
     first_choice: usize,
     groups: Vec<book::Group>,
     query: String,
+    body_matches: Vec<Option<std::ops::Range<usize>>>,
     prior_scroll: usize,
     fonts: [HFONT; 5],
     scale: f32,
@@ -495,6 +496,7 @@ impl Window {
             first_choice: 0,
             groups: vec![],
             query: String::new(),
+            body_matches: Vec::new(),
             prior_scroll: 0,
             fonts: Default::default(),
             scale: 0.,
@@ -522,6 +524,7 @@ impl Window {
 
         win.refresh_groups();
         win.load_selected();
+        win.filter(true);
         Ok(win)
     }
 
@@ -544,23 +547,18 @@ impl Window {
     }
 
     fn filter(&mut self, reveal: bool) {
-        let notes = self.book.order(&self.query);
         self.order.clear();
         if self.tree() {
             for (i, g) in self.groups.iter().enumerate() {
                 self.order.push(Row::Group(i));
                 if self.book.opened.as_ref() == Some(&g.name) {
-                    self.order.extend(
-                        notes
-                            .iter()
-                            .copied()
-                            .filter(|&idx| self.book.notes[idx].belongs(&g.name))
-                            .map(Row::Note),
-                    );
+                    let indices = self.book.filtered("", Some(&g.name), &mut self.body_matches);
+                    self.order.extend(indices.into_iter().map(Row::Note));
                 }
             }
         } else {
-            self.order.extend(notes.into_iter().map(Row::Note));
+            let indices = self.book.filtered(&self.query, None, &mut self.body_matches);
+            self.order.extend(indices.into_iter().map(Row::Note));
         }
         self.reveal_selected(reveal);
     }
@@ -598,7 +596,6 @@ impl Window {
         send(self.body, EM_SETSEL, p, p as isize);
         send(self.body, EM_SCROLLCARET, 0, 0);
         self.feedback = None;
-        self.filter(true);
     }
 
     fn writing(&self) -> bool {
@@ -610,6 +607,11 @@ impl Window {
             return;
         };
         note.pinned = !note.pinned;
+        self.reorder(idx);
+        self.commit();
+    }
+
+    fn reorder(&mut self, idx: usize) {
         // Only one row can change position. Keep the existing search results
         // and never move it across a tag header.
         if let Some(mut pos) = self.order.iter().position(|&r| r == Row::Note(idx)) {
@@ -624,7 +626,6 @@ impl Window {
             }
         }
         self.reveal_selected(idx == self.book.selected);
-        self.commit();
     }
 
     fn commit(&mut self) {
@@ -694,7 +695,11 @@ impl Window {
             n.caret = caret(self.body);
             self.edited = false;
             self.body_edited = false;
-            self.filter(true);
+            if self.searching {
+                self.filter(true);
+            } else {
+                self.reorder(self.book.selected);
+            }
         }
     }
 
@@ -810,7 +815,6 @@ impl Window {
                 }
                 let old = self.book.selected;
                 let count = self.book.notes.len();
-                let query = self.query.clone();
                 match a {
                     Action::Select(i) if i < self.book.notes.len() => self.book.selected = i,
                     Action::New => self.book.new_note(),
@@ -834,21 +838,23 @@ impl Window {
                     self.dirty |= a == Action::Delete || self.book.notes.len() != count;
                 } else {
                     self.end_preview();
+                }
+                if matches!(a, Action::Select(_)) && !self.tree() {
+                    self.reveal_selected(true);
+                } else {
                     self.filter(true);
                 }
                 self.autosave();
                 unsafe {
                     let _ = SetFocus(Some(if a == Action::New { self.title } else { self.body }));
                 }
-                if matches!(a, Action::Select(_)) && !query.is_empty() && !query.starts_with(['#', '＃']) {
+                if matches!(a, Action::Select(_)) && self.searching {
                     let n = self.book.current();
-                    if n.title.to_lowercase().contains(&query)
-                        || n.tags.iter().any(|t| t.to_lowercase().contains(&query))
+                    if let Some(range) = self.body_matches[self.book.selected]
+                        .clone()
+                        .filter(|_| book::find_text(&n.title, &self.query).is_none())
                     {
-                        return;
-                    }
-                    let body = &n.body;
-                    if let Some(range) = book::find_text(body, &query) {
+                        let body = &n.body;
                         let start = body[..range.start].encode_utf16().count();
                         let end = start + body[range].encode_utf16().count();
                         send(self.body, EM_SETSEL, start, end as isize);
@@ -913,12 +919,17 @@ impl Window {
                     self.redraw();
                 }
             }
-            Action::CodeCopy(i) => {
+            Action::BlockCopy(i) => {
                 if let Some(p) = &mut self.preview {
-                    if let Some(text) = p.code(i) {
+                    if let Some(text) = p.copy_text(i) {
                         let ok = sys::set_clipboard_text(self.h, &text);
                         p.copied = ok.then_some(i);
-                        self.feedback(if ok { "已复制代码" } else { "复制失败" });
+                        let msg = if p.is_table(i) {
+                            "已复制表格"
+                        } else {
+                            "已复制代码"
+                        };
+                        self.feedback(if ok { msg } else { "复制失败" });
                     }
                 }
             }
@@ -1323,7 +1334,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if GetCursorPos(&mut pt).is_ok() && ScreenToClient(h, &mut pt).as_bool() {
                 let icon = match with_window(|w| w.hit(pt)).flatten() {
                     Some(Action::Splitter) => IDC_SIZEWE,
-                    Some(Action::Link(..) | Action::CodeCopy(_) | Action::CodeWrap(_)) => IDC_HAND,
+                    Some(Action::Link(..) | Action::BlockCopy(_) | Action::CodeWrap(_)) => IDC_HAND,
                     _ => return DefWindowProcW(h, m, wp, lp),
                 };
                 if let Ok(cursor) = LoadCursorW(None, icon) {
@@ -1343,7 +1354,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     w.hot = None;
                     w.invalidate(w.body_track);
                 }
-                Some(Action::CodeScroll(_)) => {
+                Some(Action::BlockScroll(_)) => {
                     w.hot = None;
                     w.redraw();
                 }
@@ -1363,10 +1374,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 y: (lp.0 >> 16) as i16 as i32,
             };
             let action = with_window(|w| {
-                if let Some(Action::CodeScroll(i)) = w.pressed {
+                if let Some(Action::BlockScroll(i)) = w.pressed {
                     if m != WM_LBUTTONDOWN {
                         if let Some(p) = &mut w.preview {
-                            p.drag_code(i, pt.x as f32 / w.scale, &mut w.drag_offset, false);
+                            p.drag_block(i, pt.x as f32 / w.scale, &mut w.drag_offset, false);
                             w.redraw();
                         }
                         if m == WM_MOUSEMOVE {
@@ -1413,8 +1424,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     SetCapture(h);
                     with_window(|w| {
                         w.pressed = action;
-                        if let (Some(Action::CodeScroll(i)), Some(p)) = (action, &mut w.preview) {
-                            p.drag_code(i, pt.x as f32 / w.scale, &mut w.drag_offset, true);
+                        if let (Some(Action::BlockScroll(i)), Some(p)) = (action, &mut w.preview) {
+                            p.drag_block(i, pt.x as f32 / w.scale, &mut w.drag_offset, true);
                             w.redraw();
                         }
                         if action == Some(Action::BodyScroll) {
@@ -1436,7 +1447,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         w.hot = action;
                         w.invalidate(w.body_track);
                     });
-                } else if matches!(pressed, Some(Action::Splitter | Action::CodeScroll(_))) {
+                } else if matches!(pressed, Some(Action::Splitter | Action::BlockScroll(_))) {
                     with_window(|w| {
                         w.hot = action;
                         w.redraw();

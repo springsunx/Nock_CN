@@ -28,11 +28,15 @@ pub(super) fn find_text(s: &str, lower: &str) -> Option<std::ops::Range<usize>> 
     if lower.is_empty() {
         return None;
     }
-    if s.is_ascii() {
-        let i = s.to_ascii_lowercase().find(lower)?;
-        return Some(i..i + lower.len());
+    // Chinese text, numbers and punctuation need no case conversion.
+    if !lower.chars().any(char::is_lowercase) {
+        let start = s.find(lower)?;
+        return Some(start..start + lower.len());
     }
     let start = s.to_lowercase().find(lower)?;
+    if s.is_ascii() {
+        return Some(start..start + lower.len());
+    }
     let mut offset = 0;
     let mut left = 0;
     for (i, c) in s.char_indices() {
@@ -85,14 +89,6 @@ impl Note {
         }
     }
 
-    fn matches(&self, query: &str) -> bool {
-        let key = clean_tag(query);
-        query.is_empty()
-            || self.tags.iter().any(|t| t.to_lowercase().contains(key))
-            || (!query.starts_with(['#', '＃'])
-                && (self.title.to_lowercase().contains(key) || self.body.to_lowercase().contains(key)))
-    }
-
     pub fn label(&self) -> &str {
         if !self.title.trim().is_empty() {
             return self.title.trim();
@@ -125,7 +121,8 @@ impl Note {
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct Book {
     pub notes: Vec<Note>,
-    pub colors: std::collections::BTreeMap<String, u8>,
+    // Sorted by tag name. Autosave snapshots share this list until a color changes.
+    pub colors: Arc<Vec<(String, u8)>>,
     pub wrap: bool,
     pub zoom: i32,
     pub tree: bool,
@@ -159,10 +156,17 @@ impl Book {
         &self.notes[self.selected]
     }
 
+    fn color_index(&self, name: &str) -> Result<usize, usize> {
+        self.colors.binary_search_by(|(key, _)| key.as_str().cmp(name))
+    }
+
+    pub fn color(&self, name: &str) -> Option<u8> {
+        self.color_index(name).ok().map(|i| self.colors[i].1)
+    }
+
     pub fn tag_color(&self, name: &str) -> crate::gfx::Color {
-        self.colors
-            .get(name)
-            .and_then(|&i| crate::gfx::NAME_COLORS.get(i as usize))
+        self.color(name)
+            .and_then(|i| crate::gfx::NAME_COLORS.get(i as usize))
             .copied()
             .unwrap_or_else(|| crate::gfx::name_color(name))
     }
@@ -182,31 +186,38 @@ impl Book {
                 self.opened = Some(name.to_owned());
             }
         }
-        self.colors.remove(old);
-        if let Some(i) = color {
-            self.colors.insert(name.to_owned(), i);
+        if old != name || color.is_none() {
+            if let Ok(i) = self.color_index(old) {
+                Arc::make_mut(&mut self.colors).remove(i);
+            }
+        }
+        if let Some(color) = color {
+            match self.color_index(name) {
+                Ok(i) => Arc::make_mut(&mut self.colors)[i].1 = color,
+                Err(i) => Arc::make_mut(&mut self.colors).insert(i, (name.to_owned(), color)),
+            }
         }
     }
 
     pub fn refresh_groups(&mut self) -> Vec<Group> {
-        let mut counts = std::collections::BTreeMap::new();
+        let mut tags = Vec::new();
         let mut untagged = 0;
-        for note in &self.notes {
-            if note.tags.is_empty() {
-                untagged += 1;
-            }
-            for tag in &note.tags {
-                *counts.entry(tag).or_insert(0) += 1;
-            }
+        for n in &self.notes {
+            untagged += usize::from(n.tags.is_empty());
+            tags.extend(n.tags.iter().map(String::as_str));
         }
-        self.colors.retain(|name, _| counts.contains_key(name));
-        let mut groups: Vec<_> = counts
-            .into_iter()
-            .map(|(t, count)| Group {
-                name: t.clone(),
-                count,
-            })
-            .collect();
+        tags.sort_unstable();
+        let used = |(name, _): &(String, u8)| tags.binary_search(&name.as_str()).is_ok();
+        if !self.colors.iter().all(used) {
+            Arc::make_mut(&mut self.colors).retain(used);
+        }
+        let mut groups = Vec::new();
+        for group in tags.chunk_by(|a, b| a == b) {
+            groups.push(Group {
+                name: group[0].to_owned(),
+                count: group.len(),
+            });
+        }
         if untagged > 0 {
             groups.push(Group {
                 name: String::new(),
@@ -251,24 +262,53 @@ impl Book {
                 ..Note::new()
             });
         }
-        let order = self.order("");
-        self.selected = order
-            .iter()
-            .copied()
-            .find(|&i| !self.tree || self.opened.as_ref().is_none_or(|t| self.notes[i].belongs(t)))
-            .unwrap_or(order[0]);
+        self.selected = (0..self.notes.len())
+            .min_by_key(|&i| {
+                let outside = self.tree && self.opened.as_ref().is_some_and(|t| !self.notes[i].belongs(t));
+                (outside, self.sort_key(i))
+            })
+            .unwrap();
         self.reveal();
     }
 
+    #[cfg(test)]
     pub fn order(&self, query: &str) -> Vec<usize> {
-        let q = query.trim().to_lowercase();
-        let mut indices: Vec<_> = self
-            .notes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.matches(&q))
-            .map(|(i, _)| i)
-            .collect();
+        self.filtered(&query.trim().to_lowercase(), None, &mut Vec::new())
+    }
+
+    // Cache byte offsets by note index. Sorting, scrolling and pinning change
+    // row positions, but never the note's index or the matched text.
+    pub fn filtered(
+        &self,
+        query: &str,
+        group: Option<&str>,
+        matches: &mut Vec<Option<std::ops::Range<usize>>>,
+    ) -> Vec<usize> {
+        matches.clear();
+        let mut indices = Vec::new();
+        let key = clean_tag(query);
+        let tag_only = query.starts_with(['#', '＃']);
+        for (i, n) in self.notes.iter().enumerate() {
+            if !query.is_empty() {
+                let tag = n
+                    .tags
+                    .iter()
+                    .any(|t| key.is_empty() || find_text(t, key).is_some());
+                let body = if tag || tag_only {
+                    None
+                } else {
+                    find_text(&n.body, key)
+                };
+                let hit = tag || body.is_some() || (!tag_only && find_text(&n.title, key).is_some());
+                matches.push(body);
+                if !hit {
+                    continue;
+                }
+            } else if group.is_some_and(|t| !n.belongs(t)) {
+                continue;
+            }
+            indices.push(i);
+        }
         indices.sort_unstable_by_key(|&i| self.sort_key(i));
         indices
     }
@@ -316,28 +356,64 @@ mod tests {
     }
 
     #[test]
+    fn cached_hits_follow_note_indices_and_tag_filters() {
+        let mut b = Book::default();
+        b.notes[0].update("".into(), "📝 İ OCR 测试".into());
+        b.new_note();
+        b.notes[1].update("".into(), "OCR 测试".into());
+        b.notes[1].tags.push("OCR".into());
+        b.notes[1].pinned = true;
+        let mut hits = Vec::new();
+        assert_eq!(b.filtered("ocr", None, &mut hits), [1, 0]);
+        assert_eq!(&b.notes[0].body[hits[0].clone().unwrap()], "OCR");
+        assert!(hits[1].is_none());
+        assert_eq!(b.filtered("测试", None, &mut hits), [1, 0]);
+        assert_eq!(&b.notes[1].body[hits[1].clone().unwrap()], "测试");
+        assert_eq!(b.filtered("#ocr", None, &mut hits), [1]);
+        assert!(hits.iter().all(Option::is_none));
+        assert_eq!(b.filtered("", Some(""), &mut hits), [0]);
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn changing_a_color_preserves_the_writer_snapshot() {
+        let mut b = Book::default();
+        b.notes[0].tags = vec!["设计".into(), "A".into()];
+        b.edit_tag("设计", "设计", Some(1));
+        b.edit_tag("A", "A", Some(2));
+        let prior = b.clone();
+        b.refresh_groups();
+        assert!(Arc::ptr_eq(&b.colors, &prior.colors));
+        b.edit_tag("设计", "A", Some(3));
+        assert_eq!(b.color("A"), Some(3));
+        assert_eq!(b.color("设计"), None);
+        assert_eq!(prior.color("设计"), Some(1));
+        assert_eq!(prior.color("A"), Some(2));
+    }
+
+    #[test]
     fn merge_shared_tags_preserves_order_and_selection() {
         let mut b = Book::default();
         b.notes[0].tags = vec!["旧".into(), "其他".into(), "目标".into()];
         b.new_note();
         b.notes[1].tags = vec!["旧".into(), "其他".into()];
         b.opened = Some("旧".into());
-        b.colors.insert("旧".into(), 2);
-        b.colors.insert("目标".into(), 4);
+        b.edit_tag("旧", "旧", Some(2));
+        b.edit_tag("目标", "目标", Some(4));
         b.edit_tag("旧", "目标", Some(4));
         assert_eq!(b.notes[0].tags, ["其他", "目标"]);
         assert_eq!(b.notes[1].tags, ["目标", "其他"]);
         assert_eq!(b.opened.as_deref(), Some("目标"));
         assert_eq!(b.selected, 1);
-        assert_eq!(b.colors.get("目标"), Some(&4));
-        assert!(!b.colors.contains_key("旧"));
+        assert_eq!(b.color("目标"), Some(4));
+        assert!(b.color("旧").is_none());
     }
 
     #[test]
     fn tag_groups_and_search_are_derived_from_notes() {
         let mut book = Book::default();
         book.notes[0].tags = vec!["OCR".into(), "印刷".into()];
-        book.colors.insert("OCR".into(), 1);
+        book.edit_tag("OCR", "OCR", Some(1));
         book.notes[0].update("测试".into(), "一行\r\n第二行📝".into());
         book.new_note();
         book.notes[1].update("OCR".into(), "印刷".into());
@@ -346,7 +422,7 @@ mod tests {
         assert_eq!(book.order("印刷").len(), 2);
         assert_eq!(book.order("第二行"), [0]);
         assert_eq!(book.refresh_groups().len(), 3);
-        assert_eq!(book.colors.get("OCR"), Some(&1));
+        assert_eq!(book.color("OCR"), Some(1));
         book.selected = 0;
         book.delete_current();
         assert_eq!(

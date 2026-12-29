@@ -82,6 +82,7 @@ pub(crate) fn change_directory(
             set_text(w.search, "");
             w.update_query();
             w.load_selected();
+            w.reveal_selected(true);
         }
     });
     Ok(if use_existing {
