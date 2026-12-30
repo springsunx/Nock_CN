@@ -97,6 +97,13 @@ pub(crate) fn open(notch: HWND, toggle: bool) {
 }
 
 unsafe fn show(h: HWND) {
+    if !IsWindowVisible(h).as_bool() {
+        with_window(|w| {
+            if !w.edited && w.save_error.is_none() {
+                w.browse();
+            }
+        });
+    }
     let _ = ShowWindow(
         h,
         if IsIconic(h).as_bool() {
@@ -184,6 +191,7 @@ enum Action {
     Copy,
     Wide,
     Preview,
+    PreviewText,
     Link(usize, usize),
     CodeWrap(usize),
     BlockCopy(usize),
@@ -590,7 +598,11 @@ impl Window {
     }
 
     fn load_selected(&mut self) {
-        self.end_preview();
+        if self.book.current().body.is_empty() {
+            self.end_preview();
+        } else {
+            self.start_preview();
+        }
         self.dismiss_tags();
         self.resize();
         let n = self.book.current();
@@ -843,8 +855,10 @@ impl Window {
                 if old != self.book.selected || a == Action::Delete {
                     self.load_selected();
                     self.dirty |= a == Action::Delete || self.book.notes.len() != count;
-                } else {
+                } else if a == Action::New {
                     self.end_preview();
+                } else {
+                    self.browse();
                 }
                 if matches!(a, Action::Select(_)) && !self.tree() {
                     self.reveal_selected(true);
@@ -853,7 +867,11 @@ impl Window {
                 }
                 self.autosave();
                 unsafe {
-                    let _ = SetFocus(Some(if a == Action::New { self.title } else { self.body }));
+                    let _ = SetFocus(Some(if a == Action::New {
+                        self.title
+                    } else {
+                        self.editor_target()
+                    }));
                 }
                 if matches!(a, Action::Select(_)) && self.searching {
                     let n = self.book.current();
@@ -866,6 +884,9 @@ impl Window {
                         let end = start + body[range].encode_utf16().count();
                         send(self.body, EM_SETSEL, start, end as isize);
                         send(self.body, EM_SCROLLCARET, 0, 0);
+                        if let Some(p) = &mut self.preview {
+                            p.search(&self.query);
+                        }
                     }
                 }
             }
@@ -1193,6 +1214,9 @@ pub(crate) fn key(msg: &MSG) -> bool {
                     }
                     flush();
                 }
+                VK_A | VK_C | VK_INSERT if preview && msg.hwnd == h => {
+                    with_window(|w| w.preview_command(if key == VK_A { EM_SETSEL } else { WM_COPY }));
+                }
                 VK_A => send(msg.hwnd, EM_SETSEL, 0, -1),
                 _ => return false,
             }
@@ -1341,6 +1365,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if GetCursorPos(&mut pt).is_ok() && ScreenToClient(h, &mut pt).as_bool() {
                 let icon = match with_window(|w| w.hit(pt)).flatten() {
                     Some(Action::Splitter) => IDC_SIZEWE,
+                    Some(Action::PreviewText) => IDC_IBEAM,
                     Some(Action::Link(..) | Action::BlockCopy(_) | Action::CodeWrap(_)) => IDC_HAND,
                     _ => return DefWindowProcW(h, m, wp, lp),
                 };
@@ -1368,19 +1393,39 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 _ => {}
             });
         }
-        WM_RBUTTONUP => tags::context_menu(
-            h,
-            POINT {
+        WM_COPY | EM_SETSEL => {
+            with_window(|w| w.preview_command(m));
+        }
+        WM_RBUTTONUP => {
+            let mut pt = POINT {
                 x: lp.0 as i16 as i32,
                 y: (lp.0 >> 16) as i16 as i32,
-            },
-        ),
+            };
+            if matches!(
+                with_window(|w| w.hit(pt)).flatten(),
+                Some(Action::PreviewText | Action::Link(..))
+            ) {
+                let _ = ClientToScreen(h, &mut pt);
+                edit_menu::show(
+                    h,
+                    LPARAM(((pt.x as u16 as usize) | ((pt.y as u16 as usize) << 16)) as isize),
+                );
+            } else {
+                tags::context_menu(h, pt);
+            }
+        }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let pt = POINT {
                 x: lp.0 as i16 as i32,
                 y: (lp.0 >> 16) as i16 as i32,
             };
             let action = with_window(|w| {
+                if m != WM_LBUTTONDOWN && matches!(w.pressed, Some(Action::PreviewText | Action::Link(..))) {
+                    w.select_preview(pt, false);
+                    if w.preview.as_ref().is_some_and(markdown::Preview::has_selection) {
+                        return Some(Action::PreviewText);
+                    }
+                }
                 if let Some(Action::BlockScroll(i)) = w.pressed {
                     if m != WM_LBUTTONDOWN {
                         if let Some(p) = &mut w.preview {
@@ -1431,6 +1476,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     SetCapture(h);
                     with_window(|w| {
                         w.pressed = action;
+                        if matches!(action, Some(Action::PreviewText | Action::Link(..))) {
+                            let _ = SetFocus(Some(h));
+                            w.select_preview(pt, true);
+                        }
                         if let (Some(Action::BlockScroll(i)), Some(p)) = (action, &mut w.preview) {
                             p.drag_block(i, pt.x as f32 / w.scale, &mut w.drag_offset, true);
                             w.redraw();

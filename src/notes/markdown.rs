@@ -4,6 +4,7 @@ use super::*;
 mod alert;
 mod code;
 mod controls;
+mod selection;
 mod syntax;
 mod table;
 use alert::Alert;
@@ -259,6 +260,7 @@ impl Block {
 // Cells share the same text renderer without carrying block controls or nested tables.
 #[derive(Default)]
 struct TextLayout {
+    base: usize,
     doc: Document,
     layout: Option<IDWriteTextLayout>,
     decorations: Vec<(Style, f32, f32)>,
@@ -466,6 +468,7 @@ impl TextLayout {
             }
         }
         g.draw_layout(layout, r.x, y, colors.text);
+        self.highlight(g, r, area, &ui.selection);
         for &(style, rect) in visible {
             if style == Style::Strike {
                 let x = r.x + rect.x;
@@ -602,16 +605,8 @@ impl TextLayout {
         if self.doc.links.is_empty() {
             return None;
         }
-        let mut hit = DWRITE_HIT_TEST_METRICS::default();
-        let mut inside = windows::core::BOOL::default();
-        let mut trailing = windows::core::BOOL::default();
-        unsafe {
-            self.layout
-                .as_ref()?
-                .HitTestPoint(x, y, &mut trailing, &mut inside, &mut hit)
-                .ok()?;
-        }
-        if !inside.as_bool() {
+        let (hit, _, inside) = self.hit(x, y)?;
+        if !inside {
             return None;
         }
         let i = self
@@ -630,6 +625,9 @@ pub(super) struct Preview {
     pub scroll: i32,
     pub height: i32,
     pub copied: Option<usize>,
+    length: usize,
+    selection: (usize, usize),
+    pending_query: Option<String>,
 }
 
 impl Preview {
@@ -667,6 +665,7 @@ impl Preview {
         } else if start < source.len() {
             preview.prose(&source[start..]);
         }
+        preview.index_text();
         preview
     }
 
@@ -775,12 +774,16 @@ impl Preview {
             self.height = y.ceil() as i32;
         }
         self.area = area;
+        if let Some(query) = self.pending_query.take() {
+            self.reveal_match(&query);
+        }
         self.scroll = self.scroll.min((self.height - area.h as i32).max(0));
         let mut ui = Buttons {
             area,
             hot,
             hits,
             copied: self.copied,
+            selection: self.range(),
         };
         let first = self
             .blocks
@@ -921,15 +924,26 @@ impl Window {
         }
     }
 
+    pub(super) fn start_preview(&mut self) {
+        self.preview = Some(Preview::parse(&self.book.current().body));
+        unsafe {
+            let _ = ShowWindow(self.body, SW_HIDE);
+        }
+        self.redraw();
+    }
+
+    pub(super) fn browse(&mut self) {
+        if self.preview.is_none() && !self.book.current().body.is_empty() {
+            self.start_preview();
+        }
+    }
+
     pub(super) fn toggle_preview(&mut self) {
         if self.preview.is_some() {
             self.end_preview();
         } else {
             self.sync_edits(true);
-            self.preview = Some(Preview::parse(&self.book.current().body));
-            unsafe {
-                let _ = ShowWindow(self.body, SW_HIDE);
-            }
+            self.start_preview();
         }
         unsafe {
             let _ = SetFocus(Some(self.editor_target()));

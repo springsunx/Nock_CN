@@ -49,6 +49,7 @@ pub(super) struct Buttons<'a> {
     pub area: Rect,
     pub hot: Option<Action>,
     pub copied: Option<usize>,
+    pub selection: std::ops::Range<usize>,
     pub hits: &'a mut Vec<(Rect, Action)>,
 }
 

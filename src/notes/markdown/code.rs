@@ -98,6 +98,7 @@ impl Code {
             origin.x -= self.scroll.offset;
             if let Some(layout) = &text.layout {
                 g.draw_layout(layout, origin.x, origin.y, colors.code_text);
+                text.highlight(g, origin, ui.area, &ui.selection);
             }
         });
         self.scroll.draw(g, r, ui, i);

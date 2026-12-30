@@ -5,6 +5,21 @@ pub(super) const REDO: u32 = 1;
 
 pub(super) unsafe fn build(w: &mut Window, h: HWND) -> Option<HMENU> {
     let menu = CreatePopupMenu().ok()?;
+    if h == w.h {
+        let preview = w.preview.as_ref();
+        let copy = if preview.is_some_and(markdown::Preview::has_selection) {
+            MF_STRING
+        } else {
+            MF_GRAYED
+        };
+        if AppendMenuW(menu, copy, WM_COPY as usize, w!("复制\tCtrl+C")).is_err()
+            || AppendMenuW(menu, MF_STRING, EM_SETSEL as usize, w!("全选\tCtrl+A")).is_err()
+        {
+            let _ = DestroyMenu(menu);
+            return None;
+        }
+        return Some(menu);
+    }
     w.sync_edits(true);
     let id = w.book.current().id;
     let (start, end) = selection(h);
@@ -73,7 +88,10 @@ pub(super) unsafe fn show(h: HWND, lp: LPARAM) {
     );
     let _ = DestroyMenu(menu);
     if command.0 != 0
-        && with_window(|w| w.book.current().id == note && [w.title, w.body].contains(&h)) == Some(true)
+        && with_window(|w| {
+            w.book.current().id == note
+                && ([w.title, w.body].contains(&h) || (h == w.h && w.preview.is_some()))
+        }) == Some(true)
     {
         execute(h, command.0 as u32);
     }

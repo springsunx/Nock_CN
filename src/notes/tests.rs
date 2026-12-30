@@ -1,5 +1,127 @@
 use super::*;
 use windows::Win32::System::Com::*;
+
+#[test]
+#[ignore = "requires Windows controls and isolated NOCK_TEST_APPDATA"]
+fn theme_switch_preserves_content_and_selection() {
+    use theme::Mode;
+    let dir = PathBuf::from(std::env::var_os("NOCK_TEST_APPDATA").unwrap());
+    assert_eq!(std::env::var_os("APPDATA").as_deref(), Some(dir.as_os_str()));
+    let path = dir.join("theme.db");
+    let old = std::fs::read_to_string(store::notes_window_path().unwrap()).unwrap_or_default();
+    store::save_notes_window("wrap=true\nzoom=100\n");
+    let mut book = Book::default();
+    let source = concat!(
+        "## 主题测试\r\n`行内代码` 和 [链接](https://example.org)\r\n",
+        "> [!NOTE]\r\n> 提示内容\r\n",
+        "功能 | 快捷键\r\n:---|:---:\r\n搜索 | Ctrl+F\r\n",
+        "```python\r\nprint(123)\r\n```\r\n"
+    );
+    book.notes[0].update("笔记主题".into(), source.into());
+    book.notes[0].tags = vec!["测试".into()];
+    book.edit_tag("测试", "测试", Some(0));
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        let db = Database::create(&path, book).unwrap();
+        let win = Window::create(HWND::default(), db).unwrap();
+        let (h, body, scale) = (win.h, win.body, win.scale);
+        assert_eq!(win.mode, Mode::System);
+        assert_eq!(theme::colors().light, sys::apps_light_theme());
+        WINDOW.with(|slot| *slot.borrow_mut() = Some(win));
+        let size = |width: f32, height: f32| {
+            SetWindowPos(
+                h,
+                None,
+                -20000,
+                -20000,
+                (width * scale) as i32,
+                (height * scale) as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+        };
+        size(965., 685.);
+        let unchanged = std::fs::read(&path).unwrap();
+        let (pw, ph) = with_window(|w| w.size()).unwrap();
+        let g = Gfx::new(pw, ph, 1.).unwrap();
+        let switch = |mode: Mode| {
+            with_window(|w| w.set_theme(mode)).unwrap();
+            send(h, WM_SETTINGCHANGE, 0, 0);
+            assert_eq!(local::restore(&mut Book::default()), mode);
+            assert_eq!(
+                theme::colors().light,
+                match mode {
+                    Mode::Light => true,
+                    Mode::Dark => false,
+                    Mode::System => sys::apps_light_theme(),
+                }
+            );
+            let _ = UpdateWindow(h);
+            g.print_dialog(h);
+            let (_, _, pixels) = g.snapshot();
+            let x = (8. * scale) as usize;
+            let b = pixels[(x * pw as usize + x) * 4];
+            assert_eq!(b > 160, theme::colors().light);
+        };
+        switch(Mode::Light);
+        switch(Mode::Dark);
+        switch(Mode::System);
+        // Simulate a stale palette without changing the user's Windows settings.
+        let light = sys::apps_light_theme();
+        if light { Mode::Dark } else { Mode::Light }.apply();
+        send(h, WM_THEMECHANGED, 0, 0);
+        assert_eq!(theme::colors().light, light);
+        send(h, EM_SETSEL, 0, -1);
+        let selected = || {
+            with_window(|w| w.preview.as_mut()?.selected_text())
+                .flatten()
+                .unwrap()
+        };
+        let rendered = selected();
+        with_window(|w| w.set_theme(Mode::Light));
+        assert_eq!(selected(), rendered);
+        perform(h, Action::Preview);
+        send(body, EM_SETSEL, 4, 10);
+        for mode in [Mode::Dark, Mode::Light, Mode::System] {
+            switch(mode);
+            assert_eq!(selection(body), (4, 10));
+            assert_eq!(text(body), source);
+        }
+        perform(h, Action::Preview);
+        size(540., 330.);
+        let _ = UpdateWindow(h);
+        with_window(|w| {
+            let rect = |action| w.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+            let search = rect(Action::Search);
+            assert!(search.x + search.w < rect(Action::Theme).x);
+            let pos = POINT {
+                x: (rect(Action::Theme).cx() * w.scale) as i32,
+                y: (rect(Action::Theme).cy() * w.scale) as i32,
+            };
+            assert_eq!(w.hit(pos), Some(Action::Theme));
+            assert_eq!(w.non_client(pos), HTCLIENT);
+            assert!(rect(Action::Theme).x + rect(Action::Theme).w < rect(Action::Top).x);
+            w.scroll_preview(80);
+            assert_eq!(w.preview.as_ref().unwrap().scroll, 80);
+            w.set_theme(Mode::Dark);
+            w.set_theme(Mode::Light);
+        })
+        .unwrap();
+        let _ = UpdateWindow(h);
+        assert_eq!(with_window(|w| w.preview.as_ref().unwrap().scroll), Some(80));
+        assert!(flush());
+        assert_eq!(std::fs::read(&path).unwrap(), unchanged);
+        DestroyWindow(h).unwrap();
+        let restored = Window::create(HWND::default(), Database::open(&path).unwrap()).unwrap();
+        assert_eq!(restored.mode, Mode::Light);
+        DestroyWindow(restored.h).unwrap();
+        drop(restored);
+        drop(g);
+        CoUninitialize();
+    }
+    store::save_notes_window(&old);
+}
+
 #[test]
 fn pasted_line_breaks_preserve_blank_lines_and_unicode() {
     for input in [
@@ -515,6 +637,9 @@ fn native_notes_window() {
         enter_tag("#印刷资料");
         perform(h, Action::Select(0));
         perform(h, Action::Chip(0));
+        assert!(with_window(|w| w.preview.is_some()).unwrap());
+        perform(h, Action::Preview);
+        assert!(IsWindowVisible(body).as_bool());
         assert!(flush());
         let (pw, ph) = with_window(|w| {
             assert_eq!(w.book.current().tags, ["包装设计", "待确认"]);
@@ -664,6 +789,7 @@ fn native_notes_window() {
         assert_eq!(restored.selected, 1);
         assert_eq!(restored.current().caret, 13);
         perform(h, Action::Select(0));
+        perform(h, Action::Preview);
         perform(h, Action::Tags);
         send(body, EM_SETSEL, 2, 8);
         let split = |target: f32| {
@@ -713,6 +839,13 @@ fn native_notes_window() {
             content.split_once("样品").unwrap().0.encode_utf16().count() + 2
         );
         assert!(with_window(|w| w.searching).unwrap());
+        let _ = UpdateWindow(h);
+        assert_eq!(
+            with_window(|w| w.preview.as_mut()?.selected_text())
+                .flatten()
+                .as_deref(),
+            Some("样品")
+        );
         // Rename a shared tag, keep its expanded group and apply one palette
         // choice to both notes. Duplicate and cancelled edits must be harmless.
         perform(h, Action::Clear);
@@ -878,6 +1011,7 @@ fn native_notes_window() {
         assert_eq!(with_window(|w| w.editor_x()), Some(preferred as f32 + 30.));
         perform(h, Action::Wide);
         assert!(with_window(|w| w.wide && !w.searching).unwrap());
+        perform(h, Action::Preview);
         send(body, EM_SETSEL, 0, -1);
         send(
             body,
@@ -896,6 +1030,7 @@ fn native_notes_window() {
         assert!(with_window(|_| ()).is_none());
         let reopened = Window::create(HWND::default(), Database::open(&path).unwrap()).unwrap();
         assert!(reopened.book.bounds.is_some());
+        assert!(reopened.preview.is_some());
         assert_eq!(reopened.editor_x(), preferred as f32 + 30.);
         DestroyWindow(reopened.h).unwrap();
         drop(reopened);
@@ -955,6 +1090,7 @@ fn undo_and_redo_follow_the_note_across_fields_and_switches() {
         assert!(step(false));
         assert_eq!(text(body), "独立");
         perform(h, Action::Select(0));
+        perform(h, Action::Preview);
         assert!(step(false));
         assert_eq!(text(body), "");
         assert!(step(false));
@@ -973,6 +1109,7 @@ fn undo_and_redo_follow_the_note_across_fields_and_switches() {
         assert!(!step(true));
         assert_eq!(text(body), "一📝\r\n二新");
         perform(h, Action::Select(1));
+        perform(h, Action::Preview);
         assert!(step(true));
         assert_eq!(text(body), "独立记录");
         assert!(flush());
@@ -992,7 +1129,9 @@ fn markdown_preview_keeps_the_native_editor_and_undo_history() {
     let path = root.join("markdown.db");
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
-        let win = Window::create(HWND::default(), Database::create(&path, Book::default()).unwrap()).unwrap();
+        let mut book = Book::default();
+        book.notes[0].tags = vec!["MarkDown".into(), "WWWW中文排版测试Markdown".into()];
+        let win = Window::create(HWND::default(), Database::create(&path, book).unwrap()).unwrap();
         let (h, title, body) = (win.h, win.title, win.body);
         let scale = win.scale;
         let original_zoom = win.book.zoom;
@@ -1036,14 +1175,55 @@ fn markdown_preview_keeps_the_native_editor_and_undo_history() {
         assert_eq!(GetFocus(), h);
         assert!(!IsWindowVisible(body).as_bool());
         assert!(with_window(|w| w.preview.as_ref().unwrap().height > 150).unwrap());
-        let found = with_window(|w| {
-            let p = w.preview.as_ref().unwrap();
-            let x = w.editor_x() + 29.;
-            let track = w.body_track;
-            (0..track.h as i32).any(|y| p.link_at(x, track.y + y as f32).is_some())
+        let (left, top) = with_window(|w| (w.editor_x() + 20., w.body_track.y)).unwrap();
+        let point = |x: f32, y: f32| {
+            (((left + x) * scale).round() as isize) | ((((top + y) * scale).round() as isize) << 16)
+        };
+        let selected = || with_window(|w| w.preview.as_mut().unwrap().selected_text()).flatten();
+        let menu = with_window(|w| edit_menu::build(w, h)).flatten().unwrap();
+        assert_ne!(GetMenuState(menu, WM_COPY, MF_BYCOMMAND) & MF_GRAYED.0, 0);
+        DestroyMenu(menu).unwrap();
+        send(h, WM_LBUTTONDOWN, 1, point(1., 16.));
+        send(h, WM_MOUSEMOVE, 1, point(400., 16.));
+        send(h, WM_LBUTTONUP, 0, point(400., 16.));
+        paint();
+        assert_eq!(selected().as_deref().unwrap().trim_end(), "山药粉包装 · 第二版");
+        let menu = with_window(|w| edit_menu::build(w, h)).flatten().unwrap();
+        assert_eq!(GetMenuState(menu, WM_COPY, MF_BYCOMMAND) & MF_GRAYED.0, 0);
+        assert_eq!(GetMenuItemCount(Some(menu)), 2);
+        DestroyMenu(menu).unwrap();
+        edit_menu::execute(h, EM_SETSEL);
+        let rendered = selected().unwrap();
+        assert!(rendered.starts_with("山药粉包装 · 第二版\r\n净含量 200 克"));
+        assert!(rendered.contains("SKU = YAM-200\r\n参考资料"));
+        assert!(!rendered.contains("https://"));
+        send(h, WM_LBUTTONDOWN, 1, point(5., 16.));
+        send(h, WM_LBUTTONUP, 0, point(5., 16.));
+        assert!(selected().is_none());
+        with_window(|w| {
+            let g = &w.surface.as_ref().unwrap().2;
+            for (i, tag) in w.book.current().tags.iter().enumerate() {
+                let r = w.tag_anchor(Action::Chip(i)).unwrap();
+                let del = w.hits.iter().find(|(_, a)| *a == Action::Remove(i)).unwrap().0;
+                let text = g.text_width(&format!("#{tag}"), &g.fonts.tab);
+                assert!(r.x + 8. + text < del.x);
+                let input = w.tag_layout.input;
+                assert!(input.y > r.y || input.x >= r.x + r.w);
+            }
         })
         .unwrap();
-        assert!(found);
+        let link_y = with_window(|w| {
+            let p = w.preview.as_ref().unwrap();
+            (0..w.body_track.h as i32).find(|&y| p.link_at(left + 2., top + y as f32).is_some())
+        })
+        .flatten()
+        .unwrap() as f32
+            + 6.;
+        send(h, WM_LBUTTONDOWN, 1, point(2., link_y));
+        assert!(matches!(with_window(|w| w.pressed), Some(Some(Action::Link(..)))));
+        send(h, WM_MOUSEMOVE, 1, point(175., link_y));
+        send(h, WM_LBUTTONUP, 0, point(175., link_y));
+        assert_eq!(selected().as_deref().unwrap().trim(), "参考资料");
         assert!(flush());
         assert_eq!(
             Database::open(&path).unwrap().snapshot().current().body.as_ref(),
@@ -1132,7 +1312,11 @@ fn markdown_preview_keeps_the_native_editor_and_undo_history() {
         click();
         perform(h, Action::New);
         assert!(with_window(|w| w.preview.is_none()).unwrap());
+        assert!(IsWindowVisible(body).as_bool());
         assert!(text(body).is_empty());
+        perform(h, Action::Select(0));
+        assert!(with_window(|w| w.preview.is_some()).unwrap());
+        assert!(!IsWindowVisible(body).as_bool());
         assert!(flush());
         DestroyWindow(h).unwrap();
         CoUninitialize();

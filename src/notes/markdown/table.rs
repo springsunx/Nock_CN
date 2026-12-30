@@ -273,6 +273,41 @@ impl Table {
         Rect::new(r.x - self.scroll.offset, r.y, r.w, r.h)
     }
 
+    pub fn find(&self, query: &str) -> Option<((usize, usize), f32)> {
+        for row in &self.rows {
+            for cell in &row.cells {
+                if let Some((range, y)) = cell.find(query) {
+                    return Some((range, row.top + (row.height - cell.height) * 0.5 + y));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn parts(&mut self, visit: &mut dyn FnMut(&mut TextLayout, u16)) {
+        for row in &mut self.rows {
+            for (j, cell) in row.cells.iter_mut().enumerate() {
+                visit(cell, if j == 0 { 10 } else { 9 });
+            }
+        }
+    }
+
+    pub fn offset_at(&self, r: Rect, x: f32, y: f32) -> usize {
+        let i = self
+            .rows
+            .partition_point(|row| r.y + row.top + row.height <= y)
+            .min(self.rows.len() - 1);
+        let row = &self.rows[i];
+        let origin = self.origin(r);
+        let j = self
+            .columns
+            .partition_point(|col| origin.x + col.left + col.width <= x)
+            .min(row.cells.len() - 1);
+        let cell = &row.cells[j];
+        let rect = row.cell_rect(origin, &self.columns[j], cell);
+        cell.offset_at(rect, x, y)
+    }
+
     pub fn link(&self, index: usize) -> Option<&str> {
         let &(row, col, k) = self.links.get(index)?;
         Some(&self.rows[row].cells[col].doc.links[k].1)
@@ -480,6 +515,11 @@ mod tests {
             long.scroll = long.height;
             assert!(draw(&mut long, 300., 100).is_empty());
             assert!(long.scroll > 10000);
+            let mut search = Preview::parse(&format!("{}\n甲|乙\n--|--\nA|**关键词**", "前文\n".repeat(75)));
+            search.search("关键词");
+            draw(&mut search, 300., 100);
+            assert!(search.scroll > 0);
+            assert_eq!(search.selected_text().as_deref(), Some("关键词"));
         }
         unsafe { CoUninitialize() };
     }

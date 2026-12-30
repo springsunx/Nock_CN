@@ -1602,9 +1602,13 @@ pub(crate) fn clipboard_text_with_limit(hwnd: HWND, max_units: usize) -> Option<
 }
 
 pub fn set_clipboard_text(hwnd: HWND, s: &str) -> bool {
+    set_clipboard_utf16(hwnd, &s.encode_utf16().collect::<Vec<_>>())
+}
+
+/// Accept native text without a trailing NUL. Add it in the clipboard buffer.
+pub(crate) fn set_clipboard_utf16(hwnd: HWND, w: &[u16]) -> bool {
     unsafe {
-        let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) else {
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, (w.len() + 1) * 2) else {
             return false;
         };
         let p = GlobalLock(hmem) as *mut u16;
@@ -1613,6 +1617,7 @@ pub fn set_clipboard_text(hwnd: HWND, s: &str) -> bool {
             return false;
         }
         std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+        *p.add(w.len()) = 0;
         let _ = GlobalUnlock(hmem);
         if OpenClipboard(Some(hwnd)).is_err() {
             let _ = GlobalFree(Some(hmem));

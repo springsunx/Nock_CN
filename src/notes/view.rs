@@ -264,6 +264,12 @@ impl Window {
             .iter()
             .find(|(r, _)| r.contains(p.x as f32 / self.scale, p.y as f32 / self.scale))
             .map(|(_, a)| *a)
+            .or_else(|| {
+                self.preview
+                    .as_ref()?
+                    .contains(p.x as f32 / self.scale, p.y as f32 / self.scale)
+                    .then_some(Action::PreviewText)
+            })
     }
     pub(super) fn non_client(&self, p: POINT) -> u32 {
         let (w, h) = self.size();
