@@ -53,6 +53,7 @@ pub(crate) const WM_PREVIEW_NAV: u32 = preview_nav::WM_READY;
 mod agenda;
 mod alarms;
 mod recycle;
+mod shelf_folder;
 pub(crate) mod controls;
 mod icon_jobs;
 mod capture;
@@ -190,6 +191,7 @@ const T_LAUNCH_HOTKEY: usize = 25;
 const T_CONTROL_SORT: usize = 26;
 const T_DESKTOP_REFRESH: usize = 27;
 const T_MEDIA_PAUSE: usize = 29;
+const T_SHELF_UPDATE: usize = 340;
 /// How long a peek lasts, seconds.
 const PEEK_SECS: f32 = 1.5;
 
@@ -629,8 +631,8 @@ pub struct App {
     pub shelf_folders: Vec<PathBuf>,
     pub shelf_filter: String,
     pub shelf_folder_error: bool,
-    shelf_folder_files: Vec<String>,
-    shelf_folder_load: Option<Receiver<std::io::Result<Vec<String>>>>,
+    shelf_directory: crate::shelf::Directory,
+    shelf_folder_load: Option<shelf_folder::Folder>,
     shelf_matches: Option<Vec<usize>>,
     shelf_row: usize,
     /// a file is being dragged over the notch
@@ -903,7 +905,7 @@ impl App {
             shelf_folders: Vec::new(),
             shelf_filter: String::new(),
             shelf_folder_error: false,
-            shelf_folder_files: Vec::new(),
+            shelf_directory: Default::default(),
             shelf_folder_load: None,
             shelf_matches: None,
             shelf_tiles: Vec::new(),
@@ -1645,6 +1647,7 @@ impl App {
             agenda::CLOCK => self.clock_tick(),
             alarms::TICK | alarms::SOUND => self.alarm_tick(id),
             T_ANIM => self.on_anim_tick(),
+            T_SHELF_UPDATE => self.on_shelf_folder_ready(),
             T_EDGE => {
                 self.kill_timer(T_EDGE);
                 if self.fs_peekable && !self.peek && self.cursor_in_edge_zone() {
@@ -4383,7 +4386,7 @@ impl App {
     }
 
     fn shelf_entries(&self) -> &[String] {
-        if self.shelf_folders.is_empty() { &self.shelf } else { &self.shelf_folder_files }
+        if self.shelf_folders.is_empty() { &self.shelf } else { &self.shelf_directory.paths }
     }
 
     fn shelf_indices(&self) -> impl Iterator<Item = usize> + '_ {
@@ -4423,13 +4426,13 @@ impl App {
     }
 
     pub fn shelf_folder_loading(&self) -> bool {
-        self.shelf_folder_load.is_some()
+        self.shelf_folder_load.as_ref().is_some_and(|folder| folder.loading)
     }
 
     fn show_shelf_level(&mut self, depth: usize) {
         self.finish_entry(true, false);
         self.shelf_folders.truncate(depth);
-        self.shelf_folder_files.clear();
+        self.shelf_directory = Default::default();
         self.shelf_folder_error = false;
         self.shelf_folder_load = None;
         self.shelf_filter.clear();
@@ -4438,34 +4441,10 @@ impl App {
         self.update_shelf_matches();
         self.load_shelf_icons();
         if let Some(path) = self.shelf_folders.last().cloned() {
-            let hwnd = self.hwnd.0 as isize;
-            let (tx, rx) = mpsc::channel();
-            if std::thread::Builder::new().name("shelf-folder".into()).spawn(move || {
-                let entries = crate::shelf::directory_entries(&path);
-                if tx.send(entries).is_ok() {
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SHELF_FOLDER, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }).is_ok() {
-                self.shelf_folder_load = Some(rx);
-            } else {
-                self.shelf_folder_error = true;
-            }
+            self.shelf_folder_load = shelf_folder::Folder::open(path, self.hwnd);
+            self.shelf_folder_error = self.shelf_folder_load.is_none();
         }
         self.render();
-    }
-
-    pub fn on_shelf_folder_ready(&mut self) {
-        let Some(entries) = self.shelf_folder_load.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
-        self.shelf_folder_load = None;
-        self.shelf_folder_error = entries.is_err();
-        self.shelf_folder_files = entries.unwrap_or_default();
-        self.update_shelf_matches();
-        self.load_shelf_icons();
-        if self.expanded && self.page == Page::Shelf {
-            self.render();
-        }
     }
 
     fn max_shelf_row(&self) -> usize {
@@ -4621,14 +4600,19 @@ impl App {
         if i >= self.shelf_entries().len() { return; }
         if shift {
             let anchor = self.shelf_anchor.unwrap_or(i);
-            if !ctrl { self.shelf_selection.clear(); }
-            let order:Vec<_>=self.shelf_indices().collect();
-            let Some(end)=order.iter().position(|&k|k==i) else{return};
-            let start=order.iter().position(|&k|k==anchor).unwrap_or(end);
-            for &j in &order[start.min(end)..=start.max(end)] {
-                if !self.shelf_selection.contains(&j) {
-                    self.shelf_selection.push(j);
-                }
+            let position = |index| match &self.shelf_matches {
+                Some(order) => order.iter().position(|&j| j == index),
+                None => (index < self.shelf_entries().len()).then_some(index),
+            };
+            let Some(end) = position(i) else { return };
+            let start = position(anchor).unwrap_or(end);
+            let range = (start.min(end)..=start.max(end))
+                .map(|n| self.shelf_matches.as_ref().map_or(n, |order| order[n]));
+            if ctrl {
+                let selected: HashSet<_> = self.shelf_selection.iter().copied().collect();
+                self.shelf_selection.extend(range.filter(|j| !selected.contains(j)));
+            } else {
+                self.shelf_selection = range.collect();
             }
             self.shelf_anchor = Some(anchor);
         } else if ctrl {
@@ -4721,9 +4705,11 @@ impl App {
     }
 
     fn selected_paths(&self) -> Vec<String> {
-        self.shelf_entries().iter().enumerate()
-            .filter(|(i, _)| self.shelf_selection.contains(i))
-            .map(|(_, path)| path.clone()).collect()
+        let entries = self.shelf_entries();
+        let mut indices = self.shelf_selection.clone();
+        indices.sort_unstable();
+        indices.dedup();
+        indices.into_iter().filter_map(|i| entries.get(i).cloned()).collect()
     }
 
     pub fn on_shelf_key(&mut self, vk: u16) -> bool {
@@ -4838,13 +4824,8 @@ impl App {
         crate::shelf::drag_out(self.hwnd, &paths);
         self.shelf_out = false;
         self.mouse_down = false;
-        // the target may have moved the file away
-        let missing: Vec<_> = self.shelf.iter().enumerate()
-            .filter_map(|(i, p)| (paths.contains(p) && !std::path::Path::new(p).exists()).then_some(i))
-            .collect();
-        if !self.shelf_folders.is_empty() {
-            self.show_shelf_level(self.shelf_folders.len());
-        } else if !missing.is_empty() {
+        // The directory watcher handles moves without resetting the current search.
+        if self.shelf_folders.is_empty() && paths.iter().any(|path| !Path::new(path).exists()) {
             self.load_shelf_icons();
         }
         unsafe {
@@ -6559,6 +6540,42 @@ mod preview {
         assert!(a.rect_of(Act::ShelfItem(0)).is_some());
         assert!(a.rect_of(Act::ShelfPin(0)).is_none());
         assert!(a.rect_of(Act::ShelfDel(0)).is_none());
+        a.select_shelf_item(0, false, false);
+        let wait_for = |app: &mut App, target: &Path, present: bool| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                app.on_shelf_folder_ready();
+                if app.shelf_entries().iter().any(|p| Path::new(p) == target) == present { break; }
+                assert!(Instant::now() < deadline, "directory update timed out: {target:?}");
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        };
+        let added = folder.join("001-xqqd.txt");
+        std::fs::write(&added, "new file").unwrap();
+        wait_for(&mut a, &added, true);
+        assert_eq!(a.shelf_filter, "xqqd");
+        assert_eq!(a.shelf_visible_count(), 2);
+        assert_eq!(a.shelf_anchor, Some(1));
+        assert_eq!(a.selected_paths(), [document.to_string_lossy()]);
+        a.cfg.shelf_order = 3;
+        a.update_shelf_matches();
+        assert_eq!(a.shelf_matches.as_deref(), Some(&[0, 1][..]));
+        std::fs::write(&document, "updated and larger").unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while a.shelf_matches.as_deref() != Some(&[1, 0][..]) {
+            a.on_shelf_folder_ready();
+            assert!(Instant::now() < deadline, "size sorting did not update");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(a.selected_paths(), [document.to_string_lossy()]);
+        let renamed = folder.join("renamed.txt");
+        std::fs::rename(&added, &renamed).unwrap();
+        wait_for(&mut a, &renamed, true);
+        assert_eq!(a.shelf_visible_count(), 1);
+        std::fs::remove_file(&renamed).unwrap();
+        wait_for(&mut a, &renamed, false);
+        assert_eq!(a.shelf_selection, [0]);
+        assert_eq!(a.shelf_anchor, Some(0));
         assert!(a.shelf_key(0x41, true));
         assert!(a.shelf_key(VK_DELETE.0, false));
         assert!(document.is_file());

@@ -364,6 +364,8 @@ impl App {
         match self.cfg.shelf_order {
             1 => indices.sort_by_cached_key(|&i| name(i)),
             2 => indices.sort_by_cached_key(|&i| (extras::extension(&paths[i]), name(i))),
+            3 if !root => indices.sort_by_key(|&i| std::cmp::Reverse(self.shelf_directory.info[i].size)),
+            4 if !root => indices.sort_by_key(|&i| std::cmp::Reverse(self.shelf_directory.info[i].modified)),
             3 => indices
                 .sort_by_cached_key(|&i| std::cmp::Reverse(std::fs::metadata(&paths[i]).map_or(0, |m| m.len()))),
             4 => indices.sort_by_cached_key(|&i| {
@@ -480,6 +482,7 @@ impl App {
                 };
                 if !self.shelf_selection.contains(&i) {
                     self.shelf_selection = vec![i];
+                    self.shelf_anchor = Some(i);
                 }
                 self.render();
                 let items = [(1, "打开"), (3, "打开所在位置"), (4, "复制文件"), (5, "复制路径"), (6, "文件信息…")];

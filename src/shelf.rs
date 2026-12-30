@@ -15,17 +15,39 @@ use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::*;
 
-pub(crate) fn directory_entries(path: &Path) -> io::Result<Vec<String>> {
+#[derive(Default)]
+pub(crate) struct Directory {
+    pub paths: Vec<String>,
+    pub info: Vec<FileInfo>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct FileInfo {
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub is_file: bool,
+}
+
+// Windows already returns metadata with each directory entry. Keep it in the
+// same order as the paths so sorting or filtering never reopens each file.
+pub(crate) fn directory_entries(path: &Path) -> io::Result<Directory> {
     let mut entries: Vec<_> = std::fs::read_dir(path)?
         .filter_map(|entry| entry.ok())
         .map(|entry| {
-            let is_file = !entry.file_type().is_ok_and(|kind| kind.is_dir());
+            let meta = entry.metadata().ok();
+            let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            (is_file, name, entry.path().to_string_lossy().into_owned())
+            let info = FileInfo {
+                size: meta.as_ref().map_or(0, |m| m.len()),
+                modified: meta.as_ref().and_then(|m| m.modified().ok()),
+                is_file: meta.is_some_and(|m| m.is_file()),
+            };
+            ((!folder, name, entry.path().to_string_lossy().into_owned()), info)
         })
         .collect();
-    entries.sort_unstable();
-    Ok(entries.into_iter().map(|(_, _, path)| path).collect())
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let (paths, info) = entries.into_iter().map(|((_, _, path), info)| (path, info)).unzip();
+    Ok(Directory { paths, info })
 }
 
 pub(crate) fn item_type(path: &Path) -> &'static str {
