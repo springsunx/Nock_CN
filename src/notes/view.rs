@@ -1,9 +1,4 @@
 use super::*;
-use crate::ui::{MUTED, SECONDARY, T1};
-
-const BLUE: Color = Color::rgb(116, 178, 255);
-const CARD: Color = Color::rgb(28, 31, 37);
-const FIELD: Color = Color::rgb(34, 38, 45);
 const LIST_Y: f32 = 94.;
 const LIST_MIN: f32 = 184.;
 const EDITOR_MIN: f32 = 280.;
@@ -11,7 +6,10 @@ const GUTTERS: f32 = 45.; // outer margins and the gap between panes
 
 /// Shared by the notch, title bar and every note row.
 pub(crate) fn draw_icon(g: &Gfx, r: Rect, size: f32, opacity: f32) {
-    let color = BLUE.fade(opacity);
+    note_icon(g, r, size, Color::rgb(116, 178, 255).fade(opacity));
+}
+
+pub(super) fn note_icon(g: &Gfx, r: Rect, size: f32, color: Color) {
     let k = size / 24.;
     let (x, y) = (r.cx() - size / 2., r.cy() - size / 2.);
     let point = |a: f32, b: f32| (x + a * k, y + b * k);
@@ -28,14 +26,16 @@ pub(crate) fn draw_icon(g: &Gfx, r: Rect, size: f32, opacity: f32) {
     g.line(point(7., 12.), point(11., 12.), weight, color);
 }
 
+#[derive(Default)]
 pub(super) struct TagsLayout {
     chips: Vec<Rect>,
     more: Option<Rect>,
     pub input: Rect,
 }
 fn search_box(w: f32) -> Rect {
-    let width = (w - 360.).clamp(160., 314.);
-    Rect::new((w - width) / 2., 8., width, 31.)
+    let width = (w - 352.).clamp(180., 314.);
+    // Centre the field until the five caption buttons need the space.
+    Rect::new(((w - width) * 0.5).min(w - 223. - width), 8., width, 31.)
 }
 
 impl Window {
@@ -107,26 +107,22 @@ impl Window {
                     .position(|&row| row == Row::Group(i))?;
                 Some(self.row_rect(slot, self.editor_x() - 30.))
             }
-            Action::Chip(i) | Action::Remove(i) => self.tag_layout().chips.get(i).copied(),
+            Action::Chip(i) | Action::Remove(i) => self.tag_layout.chips.get(i).copied(),
             _ => None,
         }
     }
 
-    pub(super) fn tag_layout(&self) -> TagsLayout {
-        let left = self.editor_x() + 20.;
-        let right = self.size().0 as f32 / self.scale - 35.;
+    fn measure_tags(&self, g: &Gfx, left: f32, right: f32) -> TagsLayout {
         let (mut x, mut y) = (left, 105.);
         let mut chips = Vec::new();
         let mut more = None;
         let tags = &self.book.current().tags;
         for (i, name) in tags.iter().enumerate() {
-            let width = (name
-                .chars()
-                .map(|c| if c.is_ascii() { 8. } else { 13. })
-                .sum::<f32>()
-                + 42.)
-                .min(162.);
-            if x + width > right {
+            // Use the same font and prefix as the painted label. Reserve the
+            // left inset, a gap before the close button and its full hit area.
+            let text = g.text_width(&format!("#{name}"), &g.fonts.tab).ceil();
+            let width = (text + 8. + 5. + 23.).min((right - left).max(1.));
+            if x > left && x + width > right {
                 x = left;
                 y += 31.;
             }
@@ -363,6 +359,13 @@ impl Window {
             }
             let (w, h) = (pw as f32 / scale, ph as f32 / scale);
             let x = self.editor_x();
+            // Reuse the measured rectangles for painting, popups and hit testing.
+            if self.surface.is_none() {
+                self.ensure_surface(pw, ph);
+            }
+            if let Some((_, _, g)) = &self.surface {
+                self.tag_layout = self.measure_tags(g, x + 20., w - 35.);
+            }
             let px = |v: f32| (v * scale).round() as i32;
             let mut origin = POINT::default();
             let mapped = ClientToScreen(self.h, &mut origin).as_bool();
@@ -401,7 +404,7 @@ impl Window {
                 }
             };
             place(self.title, Rect::new(x + 20., 68., w - x - 194., 30.));
-            let input = self.tag_layout().input;
+            let input = self.tag_layout.input;
             place(
                 self.tag,
                 Rect::new(input.x + 5., input.y + 3., input.w - 10., 21.),
@@ -416,7 +419,7 @@ impl Window {
                 Rect::new(
                     r.x + 31.,
                     r.y + 6.,
-                    r.w - if self.searching { 61. } else { 80. },
+                    r.w - if self.searching { 61. } else { 87. },
                     21.,
                 ),
             );
@@ -427,11 +430,7 @@ impl Window {
         self.redraw();
     }
 
-    pub(super) fn paint(&mut self, dc: HDC) {
-        let (pw, ph) = self.size();
-        if pw <= 0 || ph <= 0 {
-            return;
-        }
+    fn ensure_surface(&mut self, pw: i32, ph: i32) -> bool {
         // Reuse the back buffer during live resizing. Release it on hide.
         if !self
             .surface
@@ -440,7 +439,7 @@ impl Window {
         {
             let (x, y) = ((pw + 127) & !127, (ph + 127) & !127);
             let Ok(g) = Gfx::new(x, y, self.scale) else {
-                return;
+                return false;
             };
             // The cached layout holds brushes belonging to the previous render target.
             if let Some(p) = &mut self.preview {
@@ -448,13 +447,23 @@ impl Window {
             }
             self.surface = Some((x, y, g));
         }
+        true
+    }
+
+    pub(super) fn paint(&mut self, dc: HDC) {
+        let (pw, ph) = self.size();
+        if pw <= 0 || ph <= 0 || !self.ensure_surface(pw, ph) {
+            return;
+        }
         let g = &self.surface.as_ref().unwrap().2;
+
         if g.begin(pw, ph).is_err() {
             return;
         }
         let (w, h) = (pw as f32 / self.scale, ph as f32 / self.scale);
         let x = self.editor_x();
         let f = &g.fonts;
+        let colors = theme::colors();
         let mut hits = std::mem::take(&mut self.hits);
         hits.clear();
         let mut button = |a: Action, r: Rect, glyph: char, on: bool| {
@@ -467,7 +476,7 @@ impl Window {
                     if danger {
                         Color::rgb(151, 51, 58)
                     } else {
-                        Color::white(0.1)
+                        colors.overlay(0.1)
                     },
                 );
             }
@@ -475,20 +484,34 @@ impl Window {
                 glyph,
                 r,
                 &f.icon16,
-                if hot {
-                    T1
+                if hot && danger {
+                    Color::rgb(255, 255, 255)
+                } else if hot {
+                    colors.text
                 } else if on {
-                    BLUE
+                    colors.blue
                 } else {
-                    SECONDARY
+                    colors.secondary
                 },
             );
             hits.push((r, a));
         };
-        g.fill_rrect(Rect::new(0., 0., w, h), 0., Color::rgb(18, 20, 24));
-        draw_icon(g, Rect::new(14., 0., 24., 46.), 18., 1.);
-        g.text("笔记", Rect::new(45., 0., 40., 46.), &f.menu, T1, Align::Left);
-        g.text("Nock", Rect::new(84., 0., 70., 46.), &f.tab, MUTED, Align::Left);
+        g.fill_rrect(Rect::new(0., 0., w, h), 0., colors.canvas);
+        note_icon(g, Rect::new(14., 0., 24., 46.), 18., colors.blue);
+        g.text(
+            "笔记",
+            Rect::new(45., 0., 40., 46.),
+            &f.menu,
+            colors.text,
+            Align::Left,
+        );
+        g.text(
+            "Nock",
+            Rect::new(84., 0., 70., 46.),
+            &f.tab,
+            colors.muted,
+            Align::Left,
+        );
         let top = unsafe { GetWindowLongPtrW(self.h, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
         let max = unsafe { IsZoomed(self.h) }.as_bool();
         for (i, (a, c, on)) in [
@@ -496,6 +519,7 @@ impl Window {
             (Action::Max, if max { '\u{E923}' } else { '\u{E922}' }, false),
             (Action::Min, '\u{E921}', false),
             (Action::Top, '\u{E718}', top),
+            (Action::Theme, self.mode.icon(), false),
         ]
         .into_iter()
         .enumerate()
@@ -504,15 +528,15 @@ impl Window {
         }
 
         let sr = search_box(w);
-        g.fill_rrect(sr, 9., FIELD);
+        g.fill_rrect(sr, 9., colors.field);
         let focus = unsafe { GetFocus() };
         g.stroke_rrect(
             sr,
             9.,
             if focus == self.search {
-                BLUE.fade(0.65)
+                colors.blue.fade(0.65)
             } else {
-                Color::white(0.07)
+                colors.overlay(0.07)
             },
             1.,
         );
@@ -520,7 +544,7 @@ impl Window {
             '\u{E721}',
             Rect::new(sr.x + 6., sr.y, 23., sr.h),
             &f.icon14,
-            SECONDARY,
+            colors.secondary,
         );
         let right = sr.x + sr.w;
         if self.searching {
@@ -531,11 +555,15 @@ impl Window {
                 false,
             );
         } else {
-            let hint = Rect::new(right - 44., sr.y + 6., 37., 19.);
-            g.stroke_rrect(hint, 5., Color::white(0.13), 1.);
-            g.text("Ctrl F", hint, &f.small, SECONDARY, Align::Center);
+            let hint = Rect::new(right - 51., sr.y + 6., 44., 19.);
+            g.stroke_rrect(hint, 5., colors.overlay(0.13), 1.);
+            g.text("Ctrl+F", hint, &f.small, colors.secondary, Align::Center);
         }
-        g.fill_rrect(Rect::new(x, 50., w - x - 15., h - 65.), 12., CARD);
+        let page = Rect::new(x, 50., w - x - 15., h - 65.);
+        g.fill_rrect(page, 12., colors.card);
+        if colors.light {
+            g.stroke_rrect(page, 12., colors.overlay(0.08), 1.);
+        }
         let note = self.book.current();
         button(
             Action::Preview,
@@ -573,10 +601,10 @@ impl Window {
             false,
         );
         hits.push((sr, Action::Search));
-        let layout = self.tag_layout();
+        let layout = &self.tag_layout;
         for (i, &r) in layout.chips.iter().enumerate() {
             let tag = &note.tags[i];
-            let color = self.book.tag_color(tag);
+            let color = colors.tag(self.book.tag_color(tag));
             g.fill_rrect(
                 r,
                 6.,
@@ -588,36 +616,36 @@ impl Window {
             );
             g.text(
                 &format!("#{tag}"),
-                Rect::new(r.x + 8., r.y, r.w - 30., r.h),
+                Rect::new(r.x + 8., r.y, r.w - 31., r.h),
                 &f.tab,
                 color,
                 Align::Left,
             );
             let remove = Rect::new(r.x + r.w - 23., r.y, 23., r.h);
             if self.hot == Some(Action::Remove(i)) {
-                g.fill_rrect(remove, 6., Color::white(0.1));
+                g.fill_rrect(remove, 6., colors.overlay(0.1));
             }
             g.text("×", remove, &f.menu, color, Align::Center);
             hits.push((remove, Action::Remove(i)));
             hits.push((r, Action::Chip(i)));
         }
         if let Some(r) = layout.more {
-            g.fill_rrect(r, 6., FIELD);
+            g.fill_rrect(r, 6., colors.field);
             g.text(
                 &format!("+{}", note.tags.len() - layout.chips.len()),
                 r,
                 &f.tab,
-                BLUE,
+                colors.blue,
                 Align::Center,
             );
             hits.push((r, Action::More));
         }
         if focus == self.tag {
-            g.stroke_rrect(layout.input, 6., BLUE.fade(0.55), 1.);
+            g.stroke_rrect(layout.input, 6., colors.blue.fade(0.55), 1.);
         }
         hits.push((layout.input, Action::AddTag));
         for y in [layout.input.y + 38., h - 62.] {
-            g.line((x + 20., y), (w - 34., y), 1., Color::white(0.07));
+            g.line((x + 20., y), (w - 34., y), 1., colors.overlay(0.07));
         }
         let hint = match self.hot {
             Some(Action::New) => Some("新建笔记  ·  Ctrl+N"),
@@ -637,6 +665,7 @@ impl Window {
             } else {
                 "置顶这条笔记"
             }),
+            Some(Action::Theme) => Some(self.mode.hint()),
             Some(Action::Top) => Some(if top {
                 "取消窗口置顶"
             } else {
@@ -688,9 +717,9 @@ impl Window {
             }
         };
         let color = if self.save_error.is_some() {
-            Color::rgb(255, 139, 139)
+            colors.error
         } else {
-            SECONDARY
+            colors.secondary
         };
         g.icon(
             if self.save_error.is_some() {
@@ -720,29 +749,29 @@ impl Window {
                     &format!("搜索结果   {} 篇", self.order.len()),
                     Rect::new(24., 50., width - 60., 35.),
                     &f.body,
-                    T1,
+                    colors.text,
                     Align::Left,
                 );
                 let back = Rect::new(x - 62., 50., 47., 35.);
-                g.text("返回", back, &f.body, BLUE, Align::Center);
+                g.text("返回", back, &f.body, colors.blue, Align::Center);
                 hits.push((back, Action::Clear));
             } else {
                 let tabs = Rect::new(15., 50., width - 42., 35.);
-                g.fill_rrect(tabs, 10., FIELD);
+                g.fill_rrect(tabs, 10., colors.field);
                 let half = (tabs.w - 6.) / 2.;
                 for (i, act, label) in [(0, Action::All, "全部笔记"), (1, Action::Tags, "标签分类")] {
                     let r = Rect::new(18. + half * i as f32, 53., half, 29.);
                     let on = self.book.tree == (i == 1);
                     if on {
-                        g.fill_rrect(r, 8., Color::rgb(37, 60, 87));
+                        g.fill_rrect(r, 8., colors.active);
                     } else if self.hot == Some(act) {
-                        g.fill_rrect(r, 8., Color::white(0.05));
+                        g.fill_rrect(r, 8., colors.overlay(0.05));
                     }
                     g.text(
                         label,
                         r,
                         &f.body,
-                        if on { BLUE } else { SECONDARY },
+                        if on { colors.blue } else { colors.secondary },
                         Align::Center,
                     );
                     hits.push((r, act));
@@ -752,12 +781,12 @@ impl Window {
                     add,
                     10.,
                     if self.hot == Some(Action::New) {
-                        Color::rgb(35, 50, 73)
+                        colors.selected
                     } else {
-                        FIELD
+                        colors.field
                     },
                 );
-                g.icon('\u{E710}', add, &f.icon16, BLUE);
+                g.icon('\u{E710}', add, &f.icon16, colors.blue);
                 hits.push((add, Action::New));
             }
             let rows = self.rows();
@@ -766,7 +795,7 @@ impl Window {
                     "没有匹配的笔记",
                     Rect::new(15., LIST_Y, x - 30., 44.),
                     &f.tab,
-                    MUTED,
+                    colors.muted,
                     Align::Center,
                 );
             }
@@ -777,19 +806,19 @@ impl Window {
                         let group = &self.groups[i];
                         let open = self.book.opened.as_ref() == Some(&group.name);
                         if self.hot == Some(Action::Group(i)) {
-                            g.fill_rrect(r, 7., Color::white(0.07));
+                            g.fill_rrect(r, 7., colors.overlay(0.07));
                         }
                         g.icon(
                             if open { '\u{E70D}' } else { '\u{E76C}' },
                             Rect::new(19., r.y, 17., r.h),
                             &f.icon14,
-                            MUTED,
+                            colors.muted,
                         );
                         let empty = group.name.is_empty();
                         let color = if empty {
-                            MUTED
+                            colors.muted
                         } else {
-                            self.book.tag_color(&group.name)
+                            colors.tag(self.book.tag_color(&group.name))
                         };
                         g.text(
                             "#",
@@ -808,7 +837,7 @@ impl Window {
                             if self.book.color(&group.name).is_some() {
                                 color
                             } else {
-                                T1
+                                colors.text
                             },
                             Align::Left,
                         );
@@ -816,7 +845,7 @@ impl Window {
                             &group.count.to_string(),
                             Rect::new(x - 56., r.y, 31., r.h),
                             &f.small,
-                            SECONDARY,
+                            colors.secondary,
                             Align::Right,
                         );
                         hits.push((r, Action::Group(i)));
@@ -825,19 +854,19 @@ impl Window {
                         let n = &self.book.notes[i];
                         let selected = i == self.book.selected;
                         if selected {
-                            g.fill_rrect(r, 8., Color::rgb(29, 50, 78));
+                            g.fill_rrect(r, 8., colors.selected);
                         } else if self.hot == Some(Action::Select(i)) {
-                            g.fill_rrect(r, 8., Color::white(0.07));
+                            g.fill_rrect(r, 8., colors.overlay(0.07));
                         }
-                        let color = if selected { BLUE } else { SECONDARY };
+                        let color = if selected { colors.blue } else { colors.secondary };
                         let icon_x = if self.tree() {
-                            g.line((28., r.y - 1.), (28., r.y + r.h + 1.), 1., Color::white(0.15));
+                            g.line((28., r.y - 1.), (28., r.y + r.h + 1.), 1., colors.overlay(0.15));
                             48.
                         } else {
                             24.
                         };
                         let height = if self.searching { 33. } else { r.h };
-                        draw_icon(g, Rect::new(icon_x, r.y, 20., height), 16., 1.);
+                        note_icon(g, Rect::new(icon_x, r.y, 20., height), 16., colors.blue);
                         let left = icon_x + 26.;
                         let header =
                             Rect::new(left, r.y, x - left - if n.pinned { 46. } else { 24. }, height);
@@ -853,7 +882,12 @@ impl Window {
                             );
                         }
                         if n.pinned {
-                            g.icon('\u{E718}', Rect::new(x - 44., r.y, 22., height), &f.icon14, BLUE);
+                            g.icon(
+                                '\u{E718}',
+                                Rect::new(x - 44., r.y, 22., height),
+                                &f.icon14,
+                                colors.blue,
+                            );
                         }
                         hits.push((r, Action::Select(i)));
                     }
@@ -863,12 +897,12 @@ impl Window {
                 let track = h - LIST_Y - 16.;
                 let thumb = (track * rows as f32 / self.order.len() as f32).max(20.);
                 let y = LIST_Y + (track - thumb) * self.scroll as f32 / (self.order.len() - rows) as f32;
-                g.fill_rrect(Rect::new(x - 14., y, 3., thumb), 1.5, Color::white(0.27));
+                g.fill_rrect(Rect::new(x - 14., y, 3., thumb), 1.5, colors.overlay(0.27));
                 hits.push((Rect::new(x - 15., LIST_Y, 6., track), Action::Scroll));
             }
             let divider = self.splitter();
             let active = self.hot == Some(Action::Splitter) || self.pressed == Some(Action::Splitter);
-            let tint = if active { BLUE } else { Color::white(0.22) };
+            let tint = if active { colors.blue } else { colors.overlay(0.22) };
             g.fill_rrect(
                 Rect::new(divider.cx() - 0.5, divider.y + 7., 1., divider.h - 14.),
                 0.5,
@@ -892,7 +926,7 @@ impl Window {
             } else {
                 0.27
             };
-            g.fill_rrect(thumb, thumb.w * 0.5, Color::white(opacity));
+            g.fill_rrect(thumb, thumb.w * 0.5, colors.overlay(opacity));
             hits.push((self.body_track, Action::BodyScroll));
         }
         self.hits = hits;
@@ -910,6 +944,7 @@ fn result(
     r: Rect,
     color: Color,
 ) {
+    let colors = theme::colors();
     let tag_only = query.starts_with(['#', '＃']);
     let key = book::clean_tag(query);
     let tag = n
@@ -935,7 +970,7 @@ fn result(
             body,
             Rect::new(r.x, r.y + 29., r.w, 23.),
             &g.fonts.tab,
-            SECONDARY,
+            colors.secondary,
             if tag.is_some() {
                 book::find_text(body, key)
             } else {
@@ -969,13 +1004,13 @@ fn result(
             g.fill_rrect(
                 Rect::new(start, rect.cy() - 8., end - start, 16.),
                 3.,
-                Color::rgb(126, 85, 34),
+                colors.mark_bg,
             );
             g.text(
                 found,
                 Rect::new(start, rect.y, end - start + 2., rect.h),
                 font,
-                Color::rgb(255, 222, 150),
+                colors.mark_text,
                 Align::Left,
             );
             if end < rect.x + rect.w {
@@ -992,7 +1027,7 @@ fn result(
 }
 
 // The standard edit cue depends on visual styles. Draw our own when the
-// field is idle so its hint remains legible in the dark editor.
+// field is idle so its hint remains legible in either theme.
 pub(super) unsafe extern "system" fn edit_proc(
     h: HWND,
     msg: u32,
@@ -1051,7 +1086,7 @@ pub(super) unsafe extern "system" fn edit_proc(
         let state = SaveDC(dc);
         let font = SendMessageW(h, WM_GETFONT, None, None);
         SelectObject(dc, HGDIOBJ(font.0 as _));
-        SetTextColor(dc, COLORREF(0x00b5a799));
+        SetTextColor(dc, theme::native(theme::colors().muted));
         SetBkMode(dc, TRANSPARENT);
         let mut label = PCWSTR(cue as _).as_wide().to_vec();
         DrawTextW(

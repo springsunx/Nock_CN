@@ -522,7 +522,7 @@ fn native_notes_window() {
             assert_eq!(w.book.opened.as_deref(), Some("包装设计"));
             assert_eq!(w.order.iter().filter(|r| matches!(r, Row::Note(_))).count(), 2);
             assert!(w.book.current().pinned);
-            assert_eq!(w.tag_layout().input.w, 165.);
+            assert_eq!(w.tag_layout.input.w, 165.);
             w.size()
         })
         .unwrap();
@@ -627,7 +627,13 @@ fn native_notes_window() {
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .any(|pixel| pixel[1] > 150 && pixel[2] > 150)
+                    .any(|pixel| {
+                        if theme::colors().light {
+                            pixel[1] < 140 && pixel[2] < 140
+                        } else {
+                            pixel[1] > 150 && pixel[2] > 150
+                        }
+                    })
             });
             assert!(ink, "missing text in the body after relayout");
         };
@@ -861,7 +867,7 @@ fn native_notes_window() {
         perform(h, Action::Search);
         set_text(search, "样品");
         with_window(|w| {
-            let input = w.tag_layout().input;
+            let input = w.tag_layout.input;
             assert!(w.editor_x() < preferred as f32 + 30.);
             assert_eq!(w.book.list_width, Some(preferred));
             assert!(input.y <= 136. && (84.0..=165.0).contains(&input.w));

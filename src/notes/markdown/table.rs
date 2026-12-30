@@ -307,8 +307,8 @@ impl Table {
             r.w - 1.,
             last.top + last.height - GAP - 1.,
         );
-        let border = Color::white(0.15);
-        let header = Color::rgb(42, 48, 59);
+        let border = theme::colors().overlay(0.15);
+        let header = theme::colors().table_head;
         let first = self
             .rows
             .partition_point(|row| r.y + row.top + row.height <= ui.area.y);
@@ -349,7 +349,7 @@ impl Table {
                     }
                     if let Some(cell) = row.cells.get(j) {
                         if let Some(layout) = &cell.layout {
-                            cell.draw(g, row.cell_rect(origin, col, cell), ui.area, layout);
+                            cell.draw(g, row.cell_rect(origin, col, cell), ui, layout);
                         }
                     }
                 }

@@ -8,7 +8,7 @@ mod syntax;
 mod table;
 use alert::Alert;
 use code::Code;
-use controls::{Buttons, Horizontal, BLUE, GAP, PAD};
+use controls::{Buttons, Horizontal, GAP, PAD};
 use table::Table;
 use windows::{core::Interface, Win32::Graphics::DirectWrite::*};
 
@@ -390,9 +390,9 @@ impl TextLayout {
             if self.doc.spans.is_empty() {
                 return Ok(layout);
             }
-            let spacing = layout.cast::<IDWriteTextLayout1>().ok();
-            let blue = g.text_brush(Color::rgb(125, 187, 255))?;
-            let code = g.text_brush(Color::rgb(152, 218, 194))?;
+            let colors = theme::colors();
+            let mut blue = None;
+            let mut code = None;
             for &(range, style) in &self.doc.spans {
                 match style {
                     Style::Heading(n) => {
@@ -401,15 +401,27 @@ impl TextLayout {
                     }
                     Style::Bold => layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?,
                     Style::Italic => layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)?,
-                    Style::Marker => layout.SetDrawingEffect(&blue, range)?,
-                    Style::Link => {
-                        layout.SetUnderline(true, range)?;
-                        layout.SetDrawingEffect(&blue, range)?;
+                    Style::Marker | Style::Link => {
+                        if style == Style::Link {
+                            layout.SetUnderline(true, range)?;
+                        }
+                        let brush = match &blue {
+                            Some(brush) => brush,
+                            None => blue.insert(g.text_brush(colors.link)?),
+                        };
+                        layout.SetDrawingEffect(brush, range)?;
                     }
                     Style::Code => {
                         layout.SetFontFamilyName(w!("Consolas"), range)?;
-                        layout.SetDrawingEffect(&code, range)?;
-                        if let Some(spacing) = &spacing {
+                        let (brush, spacing) = match &code {
+                            Some(pair) => pair,
+                            None => code.insert((
+                                g.text_brush(colors.inline_text)?,
+                                layout.cast::<IDWriteTextLayout1>().ok(),
+                            )),
+                        };
+                        layout.SetDrawingEffect(brush, range)?;
+                        if let Some(spacing) = spacing {
                             pad_code(spacing, range, text, 4.5 * factor)?;
                         }
                     }
@@ -420,7 +432,9 @@ impl TextLayout {
         Ok(layout)
     }
 
-    fn draw(&self, g: &Gfx, r: Rect, area: Rect, layout: &IDWriteTextLayout) {
+    fn draw(&self, g: &Gfx, r: Rect, ui: &Buttons, layout: &IDWriteTextLayout) {
+        let area = ui.area;
+        let colors = theme::colors();
         let y = r.y;
         let first = self
             .decorations
@@ -431,14 +445,10 @@ impl TextLayout {
                 break;
             }
             match style {
-                Style::Quote => g.fill_rrect(
-                    Rect::new(r.x, top, 3., bottom - top),
-                    1.,
-                    Color::rgb(107, 165, 231),
-                ),
+                Style::Quote => g.fill_rrect(Rect::new(r.x, top, 3., bottom - top), 1., colors.blue),
                 Style::Rule => {
                     let cy = (top + bottom) * 0.5;
-                    g.line((r.x, cy), (r.x + r.w, cy), 1., Color::white(0.19));
+                    g.line((r.x, cy), (r.x + r.w, cy), 1., colors.overlay(0.19));
                 }
                 _ => {}
             }
@@ -452,20 +462,15 @@ impl TextLayout {
         for &(style, rect) in visible.clone() {
             if style == Style::Code {
                 let bg = Rect::new(r.x + rect.x, y + rect.y, rect.w, rect.h);
-                g.fill_rrect(bg, 4., Color::rgb(40, 68, 65));
+                g.fill_rrect(bg, 4., colors.inline_bg);
             }
         }
-        g.draw_layout(layout, r.x, y, crate::ui::T1);
+        g.draw_layout(layout, r.x, y, colors.text);
         for &(style, rect) in visible {
             if style == Style::Strike {
                 let x = r.x + rect.x;
                 let cy = y + rect.cy() + rect.h * 0.06;
-                g.line(
-                    (x, cy),
-                    (x + rect.w, cy),
-                    (rect.h * 0.078).max(1.5),
-                    crate::ui::T1,
-                );
+                g.line((x, cy), (x + rect.w, cy), (rect.h * 0.078).max(1.5), colors.text);
             }
         }
     }
@@ -740,7 +745,13 @@ impl Preview {
         hits: &mut Vec<(Rect, Action)>,
     ) {
         if self.blocks.is_empty() {
-            g.text("暂无正文", area, &g.fonts.body, crate::ui::MUTED, Align::Center);
+            g.text(
+                "暂无正文",
+                area,
+                &g.fonts.body,
+                theme::colors().muted,
+                Align::Center,
+            );
             return;
         }
         if self.area.w != area.w || self.zoom != zoom {
@@ -753,7 +764,7 @@ impl Preview {
                         "无法预览，请返回编辑",
                         area,
                         &g.fonts.body,
-                        crate::ui::MUTED,
+                        theme::colors().muted,
                         Align::Center,
                     );
                     return;
@@ -784,12 +795,12 @@ impl Preview {
                     t.draw(g, r, &mut ui, i);
                 } else if let Some(layout) = &b.text.layout {
                     if let Some(code) = &b.code {
-                        code.draw(g, layout, r, &mut ui, i);
+                        code.draw(g, &b.text, r, &mut ui, i);
                     } else {
                         if let Some(a) = &b.alert {
                             a.draw(g, r);
                         }
-                        b.text.draw(g, b.body(r), area, layout);
+                        b.text.draw(g, b.body(r), &ui, layout);
                     }
                 }
             }

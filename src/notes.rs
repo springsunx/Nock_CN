@@ -13,6 +13,7 @@ pub(crate) use location::{change_directory, directory};
 mod properties;
 mod status;
 mod tags;
+pub(crate) mod theme;
 mod view;
 pub(crate) use view::draw_icon;
 
@@ -113,7 +114,7 @@ unsafe fn show(h: HWND) {
 pub(crate) fn flush() -> bool {
     with_window(|w| {
         w.remember_caret();
-        local::save(&w.book);
+        local::save(&w.book, w.mode);
         w.save()
     })
     .unwrap_or(true)
@@ -164,6 +165,7 @@ unsafe fn hide(h: HWND) {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
+    Theme,
     Top,
     Min,
     Max,
@@ -205,6 +207,7 @@ type Writer = crate::background::Latest<(Book, Database), std::io::Result<()>>;
 
 struct Window {
     h: HWND,
+    mode: theme::Mode,
     search: HWND,
     title: HWND,
     body: HWND,
@@ -221,6 +224,7 @@ struct Window {
     choice: usize,
     first_choice: usize,
     groups: Vec<book::Group>,
+    tag_layout: view::TagsLayout,
     query: String,
     body_matches: Vec<Option<std::ops::Range<usize>>>,
     prior_scroll: usize,
@@ -408,7 +412,8 @@ impl Window {
 
     unsafe fn create(notch: HWND, database: Database) -> windows::core::Result<Self> {
         let mut book = database.snapshot();
-        local::restore(&mut book);
+        let mode = local::restore(&mut book);
+        mode.apply();
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let class = w!("NockNotesWindow");
         let wc = WNDCLASSW {
@@ -479,6 +484,7 @@ impl Window {
         })?;
         let mut win = Self {
             h,
+            mode,
             search,
             title,
             body,
@@ -495,6 +501,7 @@ impl Window {
             choice: 0,
             first_choice: 0,
             groups: vec![],
+            tag_layout: Default::default(),
             query: String::new(),
             body_matches: Vec::new(),
             prior_scroll: 0,
@@ -954,6 +961,7 @@ unsafe fn perform(h: HWND, a: Action) {
             }
         }
         Action::More => tags::overflow(h),
+        Action::Theme => theme::menu(h),
         Action::Close => hide(h),
         Action::Min => {
             let _ = ShowWindow(h, SW_MINIMIZE);
@@ -1245,16 +1253,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-            let dc = HDC(wp.0 as _);
-            let bg = if GetDlgCtrlID(HWND(lp.0 as _)) == SEARCH {
-                COLORREF(0x002d2622)
-            } else {
-                COLORREF(0x00251f1c)
-            };
-            SetTextColor(dc, COLORREF(0x00f6f3f1));
-            SetBkColor(dc, bg);
-            SetDCBrushColor(dc, bg);
-            return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+            return theme::edit_colors(HDC(wp.0 as _), GetDlgCtrlID(HWND(lp.0 as _)) == SEARCH);
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            with_window(|w| {
+                if w.mode == theme::Mode::System {
+                    w.set_theme(w.mode);
+                }
+            });
+            return DefWindowProcW(h, m, wp, lp);
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PRINTCLIENT => {

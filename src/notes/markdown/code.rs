@@ -38,14 +38,24 @@ impl Code {
         2. * GAP + HEADER + 2. * PAD + metrics.height.ceil()
     }
 
-    pub fn draw(&self, g: &Gfx, layout: &IDWriteTextLayout, r: Rect, ui: &mut Buttons, i: usize) {
+    pub fn body(r: Rect) -> Rect {
+        Rect::new(
+            r.x + PAD,
+            r.y + GAP + HEADER + PAD,
+            Self::width(r.w),
+            r.h - 2. * GAP - HEADER - 2. * PAD,
+        )
+    }
+
+    pub fn draw(&self, g: &Gfx, text: &TextLayout, r: Rect, ui: &mut Buttons, i: usize) {
+        let colors = theme::colors();
         let card = Rect::new(r.x, r.y + GAP, r.w, r.h - 2. * GAP);
-        g.fill_rrect(card, 8., Color::rgb(19, 22, 28));
-        g.fill_rrect(Rect::new(card.x, card.y, r.w, HEADER), 8., Color::rgb(38, 43, 52));
+        g.fill_rrect(card, 8., colors.code_bg);
+        g.fill_rrect(Rect::new(card.x, card.y, r.w, HEADER), 8., colors.code_head);
         g.fill_rrect(
             Rect::new(card.x, card.y + HEADER - 8., r.w, 8.),
             0.,
-            Color::rgb(38, 43, 52),
+            colors.code_head,
         );
         let small = r.w < 335.;
         let copy = Rect::new(
@@ -57,44 +67,38 @@ impl Code {
         let width = if small { 43. } else { 68. };
         let toggle = Rect::new(copy.x - width - 4., copy.y, width, copy.h);
         let f = &g.fonts;
-        let text = crate::ui::T1;
-        let secondary = crate::ui::SECONDARY;
+        let ink = colors.text;
+        let secondary = colors.secondary;
         g.text(
             &self.label,
             Rect::new(r.x + PAD, card.y, (toggle.x - r.x - PAD - 4.).max(1.), HEADER),
             &f.menu,
-            text,
+            ink,
             Align::Left,
         );
         if self.wrap {
-            g.fill_rrect(toggle, 6., Color::rgb(38, 64, 93));
+            g.fill_rrect(toggle, 6., colors.active);
         }
         let a = Action::CodeWrap(i);
         ui.add(toggle, a);
         if ui.hot == Some(a) {
-            g.fill_rrect(toggle, 6., Color::white(0.1));
+            g.fill_rrect(toggle, 6., colors.overlay(0.1));
         }
         g.text(
             if small { "换行" } else { "自动换行" },
             toggle,
             &f.small,
-            if self.wrap { BLUE } else { secondary },
+            if self.wrap { colors.link } else { secondary },
             Align::Center,
         );
         ui.copy(g, copy, i, small);
-        let body = Rect::new(
-            r.x + PAD,
-            card.y + HEADER + PAD,
-            Self::width(r.w),
-            card.h - HEADER - 2. * PAD,
-        );
+        let body = Self::body(r);
         g.clipped(body, || {
-            g.draw_layout(
-                layout,
-                body.x - self.scroll.offset,
-                body.y,
-                Color::rgb(220, 226, 236),
-            )
+            let mut origin = body;
+            origin.x -= self.scroll.offset;
+            if let Some(layout) = &text.layout {
+                g.draw_layout(layout, origin.x, origin.y, colors.code_text);
+            }
         });
         self.scroll.draw(g, r, ui, i);
     }

@@ -1,12 +1,13 @@
 //! Per-user editor preferences. Never sync window geometry or caret positions
 //! with the note library. A reused id must not inherit a deleted note's caret.
-use super::{store, Book};
+use super::{store, theme::Mode, Book};
 use std::fmt::Write;
 
-pub(super) fn save(book: &Book) {
+pub(super) fn save(book: &Book, mode: Mode) {
     let n = book.current();
     let mut text = format!("selected={}.{}\ntree={}\n", n.id, n.created, book.tree);
     let _ = writeln!(text, "wrap={}\nzoom={}", book.wrap, book.zoom);
+    let _ = writeln!(text, "theme={}", mode.key());
     if let Some(tag) = &book.opened {
         let _ = writeln!(text, "expanded={tag}");
     }
@@ -22,14 +23,15 @@ pub(super) fn save(book: &Book) {
     store::save_notes_window(&text);
 }
 
-pub(super) fn restore(book: &mut Book) {
+pub(super) fn restore(book: &mut Book) -> Mode {
     let Some(text) = store::notes_window_path().and_then(|path| std::fs::read_to_string(path).ok()) else {
-        return;
+        return Mode::System;
     };
-    apply(book, &text);
+    apply(book, &text)
 }
 
-fn apply(book: &mut Book, text: &str) {
+fn apply(book: &mut Book, text: &str) -> Mode {
+    let mut mode = Mode::System;
     let index = |book: &Book, key: &str| {
         let (id, created) = key.split_once('.')?;
         let i = book
@@ -40,6 +42,13 @@ fn apply(book: &mut Book, text: &str) {
     };
     for (key, value) in text.lines().filter_map(|s| s.split_once('=')) {
         match key {
+            "theme" => {
+                mode = match value {
+                    "light" => Mode::Light,
+                    "dark" => Mode::Dark,
+                    _ => Mode::System,
+                }
+            }
             "selected" => {
                 if let Some(i) = index(book, value) {
                     book.selected = i;
@@ -71,4 +80,5 @@ fn apply(book: &mut Book, text: &str) {
             }
         }
     }
+    mode
 }

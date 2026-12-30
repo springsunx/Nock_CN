@@ -560,19 +560,28 @@ pub fn brightness_set(percent: u32) {
 
 /// True when Windows is set to the light theme for the system UI (taskbar etc.).
 pub fn light_theme() -> bool {
+    light_mode(w!("SystemUsesLightTheme")).unwrap_or(false)
+}
+
+/// Apps can use a different mode than the Windows taskbar.
+pub(crate) fn apps_light_theme() -> bool {
+    light_mode(w!("AppsUseLightTheme")).unwrap_or(true)
+}
+
+fn light_mode(name: PCWSTR) -> Option<bool> {
     unsafe {
         let mut v = 0u32;
         let mut n = 4u32;
         let r = RegGetValueW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("SystemUsesLightTheme"),
+            name,
             RRF_RT_REG_DWORD,
             None,
             Some(&mut v as *mut u32 as *mut _),
             Some(&mut n),
         );
-        r == ERROR_SUCCESS && v == 1
+        (r == ERROR_SUCCESS).then_some(v == 1)
     }
 }
 

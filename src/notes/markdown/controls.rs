@@ -2,7 +2,6 @@ use super::*;
 
 pub(super) const GAP: f32 = 10.;
 pub(super) const PAD: f32 = 12.;
-pub(super) const BLUE: Color = Color::rgb(127, 188, 255);
 
 #[derive(Default)]
 pub(super) struct Horizontal {
@@ -40,7 +39,7 @@ impl Horizontal {
             g.fill_rrect(
                 self.thumb(track),
                 2.,
-                Color::white(if ui.hot == Some(a) { 0.55 } else { 0.28 }),
+                theme::colors().overlay(if ui.hot == Some(a) { 0.55 } else { 0.28 }),
             );
         }
     }
@@ -68,12 +67,12 @@ impl Buttons<'_> {
         let a = Action::BlockCopy(i);
         self.add(copy, a);
         if self.hot == Some(a) {
-            g.fill_rrect(copy, 6., Color::white(0.1));
+            g.fill_rrect(copy, 6., theme::colors().overlay(0.1));
         }
         let f = &g.fonts;
-        let secondary = crate::ui::SECONDARY;
+        let secondary = theme::colors().secondary;
         let done = self.copied == Some(i);
-        let ink = if done { BLUE } else { secondary };
+        let ink = if done { theme::colors().link } else { secondary };
         let icon = if small {
             copy
         } else {

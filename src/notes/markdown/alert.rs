@@ -6,7 +6,7 @@ const TITLE: f32 = 35.;
 pub(super) struct Alert {
     label: &'static str,
     icon: char,
-    color: Color,
+    tone: usize,
 }
 
 fn quoted(line: &str) -> Option<&str> {
@@ -17,15 +17,15 @@ fn quoted(line: &str) -> Option<&str> {
 impl Alert {
     fn marker(line: &str) -> Option<Self> {
         let name = quoted(line)?.trim().strip_prefix("[!")?.strip_suffix(']')?;
-        let (label, icon, color) = match name.to_ascii_uppercase().as_str() {
-            "NOTE" => ("说明", '\u{E946}', Color::rgb(116, 181, 255)),
-            "TIP" => ("技巧", '\u{EA80}', Color::rgb(99, 211, 156)),
-            "IMPORTANT" => ("重要", '\u{E7C1}', Color::rgb(191, 156, 255)),
-            "WARNING" => ("警告", '\u{E7BA}', Color::rgb(247, 194, 90)),
-            "CAUTION" => ("注意", '\u{E783}', Color::rgb(255, 124, 129)),
+        let (label, icon, tone) = match name.to_ascii_uppercase().as_str() {
+            "NOTE" => ("说明", '\u{E946}', 0),
+            "TIP" => ("技巧", '\u{EA80}', 1),
+            "IMPORTANT" => ("重要", '\u{E7C1}', 2),
+            "WARNING" => ("警告", '\u{E7BA}', 3),
+            "CAUTION" => ("注意", '\u{E783}', 4),
             _ => return None,
         };
-        Some(Self { label, icon, color })
+        Some(Self { label, icon, tone })
     }
 
     pub fn parse(lines: &[&str]) -> Option<(Block, usize)> {
@@ -73,21 +73,22 @@ impl Alert {
     }
 
     pub fn draw(&self, g: &Gfx, r: Rect) {
+        let color = theme::colors().alerts[self.tone];
         let card = Rect::new(r.x, r.y + GAP, r.w, r.h - 2. * GAP);
-        g.fill_rrect(card, 8., self.color.fade(0.095));
-        g.fill_rrect(Rect::new(card.x, card.y + 4., 3., card.h - 8.), 1.5, self.color);
+        g.fill_rrect(card, 8., color.fade(0.095));
+        g.fill_rrect(Rect::new(card.x, card.y + 4., 3., card.h - 8.), 1.5, color);
         let x = card.x + INSET;
         g.icon(
             self.icon,
             Rect::new(x, card.y + 2., 17., TITLE),
             &g.fonts.icon16,
-            self.color,
+            color,
         );
         g.text(
             self.label,
             Rect::new(x + 24., card.y + 2., (card.w - 45.).max(1.), TITLE),
             &g.fonts.heading,
-            self.color,
+            color,
             Align::Left,
         );
     }

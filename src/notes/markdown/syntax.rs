@@ -199,15 +199,7 @@ pub(super) fn apply(g: &Gfx, layout: &IDWriteTextLayout, tokens: &[Token]) -> wi
     if tokens.is_empty() {
         return Ok(());
     }
-    let palette = [
-        Color::rgb(205, 164, 255),
-        Color::rgb(158, 218, 175),
-        Color::rgb(139, 157, 174),
-        Color::rgb(255, 187, 126),
-        Color::rgb(128, 194, 255),
-        Color::rgb(122, 220, 213),
-    ]
-    .map(|color| g.text_brush(color).ok());
+    let palette = theme::colors().syntax.map(|color| g.text_brush(color).ok());
     for token in tokens {
         if let Some(brush) = &palette[token.kind as usize] {
             unsafe {

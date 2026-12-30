@@ -1,7 +1,6 @@
 //! Tags belong to notes. The sidebar and completion menu are derived views.
 use super::*;
 use crate::gfx::{name_color, NAME_COLORS};
-use crate::ui::T1;
 
 const ITEM: f32 = 31.;
 pub(super) struct Choice {
@@ -179,10 +178,11 @@ impl Window {
         let name = book::clean_tag(&input);
         let change = self.change(&edit.original, name);
         let title = format!("编辑标签  ·  共 {} 篇笔记", edit.count);
-        let warning = Color::rgb(255, 190, 119);
+        let colors = theme::colors();
+        let warning = colors.warning;
         let (label, color) = match change {
-            Change::Invalid(reason) => (reason, Color::rgb(255, 149, 149)),
-            Change::Rename => (title.as_str(), T1),
+            Change::Invalid(reason) => (reason, colors.error),
+            Change::Rename => (title.as_str(), colors.text),
             Change::Merge(_) => ("标签已存在，合并后自动去重", warning),
         };
         g.text(
@@ -193,23 +193,23 @@ impl Window {
             Align::Left,
         );
         let field = Rect::new(9., 32., 201., 30.);
-        g.fill_rrect(field, 6., Color::rgb(28, 31, 37));
-        g.stroke_rrect(field, 6., Color::rgb(86, 141, 208), 1.);
+        g.fill_rrect(field, 6., colors.card);
+        g.stroke_rrect(field, 6., colors.blue, 1.);
         if let Change::Merge(target) = change {
             g.text(
                 &format!("合并到  #{target}"),
                 Rect::new(11., 67., 198., 28.),
                 &g.fonts.body,
-                self.book.tag_color(target),
+                colors.tag(self.book.tag_color(target)),
                 Align::Left,
             );
         } else {
-            let accent = name_color(name);
+            let accent = colors.tag(name_color(name));
             if edit.color.is_none() {
                 g.fill_rrect(AUTO, 6., accent.fade(0.16));
             }
             g.text("自动", AUTO, &g.fonts.tab, accent, Align::Center);
-            for (i, c) in NAME_COLORS.iter().enumerate() {
+            for (i, c) in colors.tags.iter().enumerate() {
                 let r = swatch(i);
                 if edit.color == Some(i as u8) {
                     g.stroke_rrect(r, 11.5, *c, 1.5);
@@ -219,8 +219,8 @@ impl Window {
         }
         let enabled = !matches!(change, Change::Invalid(_));
         let merge = matches!(change, Change::Merge(_));
-        g.fill_rrect(CANCEL, 6., Color::white(0.07));
-        g.text("取消", CANCEL, &g.fonts.tab, T1, Align::Center);
+        g.fill_rrect(CANCEL, 6., colors.overlay(0.07));
+        g.text("取消", CANCEL, &g.fonts.tab, colors.text, Align::Center);
         g.fill_rrect(
             APPLY,
             6.,
@@ -229,14 +229,18 @@ impl Window {
             } else if enabled {
                 Color::rgb(46, 96, 161)
             } else {
-                Color::white(0.04)
+                colors.overlay(0.04)
             },
         );
         g.text(
             if merge { "合并" } else { "保存" },
             APPLY,
             &g.fonts.tab,
-            T1.fade(if enabled { 1. } else { 0.4 }),
+            if enabled {
+                Color::rgb(255, 255, 255)
+            } else {
+                colors.text.fade(0.4)
+            },
             Align::Center,
         );
     }
@@ -354,7 +358,7 @@ impl Window {
 
     fn visible_choices(&self) -> usize {
         let (_, ph) = self.size();
-        let room = ph as f32 / self.scale - self.tag_layout().input.y - 45.;
+        let room = ph as f32 / self.scale - self.tag_layout.input.y - 45.;
         ((room / ITEM) as usize).clamp(1, 7).min(self.choices.len())
     }
 
@@ -393,7 +397,7 @@ impl Window {
                 );
                 (px(x), px(y))
             } else {
-                let input = self.tag_layout().input;
+                let input = self.tag_layout.input;
                 (px(input.x).min(pw - px(252.)), px(input.y + 30.))
             };
             let _ = SetWindowPos(
@@ -478,10 +482,11 @@ impl Window {
         if g.begin(pw, ph).is_err() {
             return;
         }
-        g.fill_rrect(Rect::new(0., 0., 220., h), 0., Color::rgb(28, 31, 37));
+        let colors = theme::colors();
+        g.fill_rrect(Rect::new(0., 0., 220., h), 0., colors.card);
         let panel = Rect::new(0.5, 0.5, 219., h - 1.);
-        g.fill_rrect(panel, 9., Color::rgb(36, 40, 48));
-        g.stroke_rrect(panel, 9., Color::white(0.16), 1.);
+        g.fill_rrect(panel, 9., colors.popup);
+        g.stroke_rrect(panel, 9., colors.overlay(0.16), 1.);
         if let Some(edit) = &self.tag_edit {
             self.paint_edit(&g, edit);
         }
@@ -489,12 +494,12 @@ impl Window {
         for (j, c) in self.choices.iter().skip(start).take(rows).enumerate() {
             let r = Rect::new(5., 5. + j as f32 * ITEM, 210., ITEM);
             if start + j == self.choice {
-                g.fill_rrect(r, 6., Color::rgb(43, 69, 103));
+                g.fill_rrect(r, 6., colors.active);
             }
             let accent = if c.create {
-                Color::rgb(116, 178, 255)
+                colors.blue
             } else {
-                self.book.tag_color(&c.name)
+                colors.tag(self.book.tag_color(&c.name))
             };
             g.text(
                 if c.create { "＋" } else { "#" },
@@ -515,7 +520,7 @@ impl Window {
                 if c.create || self.book.color(&c.name).is_some() {
                     accent
                 } else {
-                    T1
+                    colors.text
                 },
                 Align::Left,
             );
@@ -538,14 +543,7 @@ pub(super) unsafe extern "system" fn popup_proc(h: HWND, m: u32, wp: WPARAM, lp:
             }
             _ => {}
         },
-        WM_CTLCOLOREDIT => {
-            let dc = HDC(wp.0 as _);
-            let bg = COLORREF(0x00251f1c);
-            SetTextColor(dc, COLORREF(0x00f6f3f1));
-            SetBkColor(dc, bg);
-            SetDCBrushColor(dc, bg);
-            return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
-        }
+        WM_CTLCOLOREDIT => return theme::edit_colors(HDC(wp.0 as _), false),
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();

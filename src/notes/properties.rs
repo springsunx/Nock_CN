@@ -1,5 +1,4 @@
 use super::*;
-use crate::ui::{MUTED, SECONDARY, T1};
 
 const WIDTH: f32 = 252.;
 const HEIGHT: f32 = 210.;
@@ -57,20 +56,26 @@ impl Window {
             return;
         }
         let f = &g.fonts;
-        g.fill_rrect(Rect::new(0., 0., WIDTH, HEIGHT), 0., Color::rgb(28, 31, 37));
+        let colors = theme::colors();
+        g.fill_rrect(Rect::new(0., 0., WIDTH, HEIGHT), 0., colors.card);
         let panel = Rect::new(0.5, 0.5, WIDTH - 1., HEIGHT - 1.);
-        g.fill_rrect(panel, 11., Color::rgb(36, 40, 48));
-        g.stroke_rrect(panel, 11., Color::white(0.15), 1.);
-        draw_icon(&g, Rect::new(12., 0., 22., 42.), 17., 1.);
+        g.fill_rrect(panel, 11., colors.popup);
+        g.stroke_rrect(panel, 11., colors.overlay(0.15), 1.);
+        view::note_icon(&g, Rect::new(12., 0., 22., 42.), 17., colors.blue);
         g.text(
             &crate::app::ellipsize(n.label(), 48),
             Rect::new(39., 0., WIDTH - 80., 42.),
             &f.menu,
-            T1,
+            colors.text,
             Align::Left,
         );
-        g.icon('\u{E711}', Rect::new(WIDTH - 39., 0., 35., 42.), &f.icon14, MUTED);
-        g.line((14., 42.), (WIDTH - 14., 42.), 1., Color::white(0.08));
+        g.icon(
+            '\u{E711}',
+            Rect::new(WIDTH - 39., 0., 35., 42.),
+            &f.icon14,
+            colors.muted,
+        );
+        g.line((14., 42.), (WIDTH - 14., 42.), 1., colors.overlay(0.08));
         for (i, (label, value)) in [
             ("创建时间", local_time(n.created, "未记录")),
             ("内容修改", local_time(n.modified, "尚未编辑")),
@@ -90,8 +95,8 @@ impl Window {
         .enumerate()
         {
             let r = Rect::new(16., 48. + i as f32 * 25., WIDTH - 32., 25.);
-            g.text(label, r, &f.tab, SECONDARY, Align::Left);
-            g.text(&value, r, &f.tab, T1, Align::Right);
+            g.text(label, r, &f.tab, colors.secondary, Align::Left);
+            g.text(&value, r, &f.tab, colors.text, Align::Right);
         }
         if g.end().is_ok() {
             g.blit(dc, pw, ph);

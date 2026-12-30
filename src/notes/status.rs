@@ -1,7 +1,6 @@
 //! Editor-only state. Native selections are UTF-16 offsets. Count logical
 //! lines, not the visual rows produced by wrapping or zooming.
 use super::*;
-use crate::ui::{MUTED, SECONDARY, T1};
 
 #[derive(Default)]
 pub(super) struct TextIndex {
@@ -177,6 +176,7 @@ impl Window {
         color: Color,
         priority: bool,
     ) {
+        let colors = theme::colors();
         let font = &g.fonts.small;
         let measure = |s: &str| g.text_width(s, font).ceil() + 13.;
         let preview = self.preview.is_some();
@@ -194,9 +194,9 @@ impl Window {
                 wrap,
                 6.,
                 if self.hot == Some(action) {
-                    Color::white(0.12)
+                    colors.overlay(0.12)
                 } else {
-                    Color::rgb(37, 60, 87).fade(0.7)
+                    colors.active.fade(0.7)
                 },
             );
         }
@@ -205,9 +205,9 @@ impl Window {
             wrap,
             font,
             if preview || self.book.wrap {
-                Color::rgb(134, 192, 255)
+                colors.blue
             } else {
-                SECONDARY
+                colors.secondary
             },
             Align::Center,
         );
@@ -233,9 +233,9 @@ impl Window {
                 count_rect,
                 font,
                 if self.hot == Some(Action::Properties) {
-                    T1
+                    colors.text
                 } else {
-                    MUTED
+                    colors.muted
                 },
                 Align::Center,
             );
@@ -286,13 +286,13 @@ impl Window {
         let mut x = right - total;
         for i in 0..shown {
             if x > r.x + 1. {
-                g.line((x, r.y + 9.), (x, r.y + r.h - 9.), 1., Color::white(0.11));
+                g.line((x, r.y + 9.), (x, r.y + r.h - 9.), 1., colors.overlay(0.11));
             }
             g.text(
                 fields[i],
                 Rect::new(x, r.y, widths[i], r.h),
                 font,
-                SECONDARY,
+                colors.secondary,
                 Align::Center,
             );
             x += widths[i];
