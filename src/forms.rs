@@ -80,7 +80,19 @@ impl Field {
 enum Panel {
     Time(style::Picker),
     Icons(style::Gallery),
+    Confirm(Confirmation),
+}
+enum Confirmation {
     DeleteNote,
+    Recycle { files: Vec<std::path::PathBuf>, total: usize },
+}
+impl Confirmation {
+    fn action(&self) -> &'static str {
+        match self {
+            Self::DeleteNote => "删除",
+            Self::Recycle { .. } => "移到回收站",
+        }
+    }
 }
 struct Form<'a> {
     title: &'a str,
@@ -102,7 +114,7 @@ impl Template {
         self.0.extend(s.encode_utf16().chain([0]));
     }
     fn item(&mut self, class: u16, id: u16, style: u32, label: &str) {
-        if self.0.len() % 2 != 0 {
+        if !self.0.len().is_multiple_of(2) {
             self.0.push(0);
         }
         self.0[4] += 1;
@@ -132,7 +144,19 @@ pub(crate) fn pick_time(owner: HWND, value: &str) -> Option<String> {
 }
 
 pub(crate) fn confirm_delete_note(owner: HWND, label: &str) -> bool {
-    dialog(owner, "删除这篇笔记？", '\u{E74D}', vec![], label, &|_| None, Some(Panel::DeleteNote)).is_some()
+    dialog(owner, "删除这篇笔记？", '\u{E74D}', vec![], label, &|_| None,
+        Some(Panel::Confirm(Confirmation::DeleteNote))).is_some()
+}
+
+pub(crate) fn confirm_recycle(owner: HWND, paths: &[String]) -> bool {
+    let title = match paths.len() {
+        0 => return false,
+        1 => "移到回收站？".to_owned(),
+        n => format!("将 {n} 个文件移到回收站？"),
+    };
+    let files = paths.iter().take(5).map(std::path::PathBuf::from).collect();
+    dialog(owner, &title, '\u{E74D}', vec![], "原文件将从当前位置移除，可在回收站还原。", &|_| None,
+        Some(Panel::Confirm(Confirmation::Recycle { files, total: paths.len() }))).is_some()
 }
 
 fn dialog(
@@ -181,9 +205,9 @@ fn dialog(
             );
         }
     }
-    if matches!(form.panel, Some(Panel::DeleteNote)) {
+    if let Some(Panel::Confirm(confirm)) = &form.panel {
         t.button(2, "取消");
-        t.button(1, "删除");
+        t.button(1, confirm.action());
     } else if form.panel.is_some() {
         if matches!(form.panel, Some(Panel::Icons(_))) {
             t.button(7, "图标列表");
@@ -200,7 +224,9 @@ fn dialog(
     }
     t.button(3, "关闭");
     t.0.push(0);
-    let aligned: Vec<u32> = t.0.chunks_exact(2).map(|v| v[0] as u32 | ((v[1] as u32) << 16)).collect();
+    let aligned: Vec<u32> = t.0.as_chunks::<2>().0.iter()
+        .map(|&[low, high]| u32::from(low) | (u32::from(high) << 16))
+        .collect();
     unsafe {
         DialogBoxIndirectParamW(
             Some(GetModuleHandleW(None).ok()?.into()),
@@ -284,7 +310,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
             }
         }
         sync_fields(h, form);
-        if matches!(form.panel, Some(Panel::DeleteNote)) {
+        if matches!(form.panel, Some(Panel::Confirm(_))) {
             SendMessageW(h, DM_SETDEFID, Some(WPARAM(2)), None);
         }
         #[cfg(test)]
@@ -345,7 +371,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
                 SendMessageW(toggle, BM_CLICK, None, None);
             }
         }
-        if matches!(form.panel, Some(Panel::DeleteNote)) {
+        if matches!(form.panel, Some(Panel::Confirm(_))) {
             if CANCEL_PICKER.get() {
                 let _ = PostMessageW(Some(GetFocus()), WM_KEYDOWN, WPARAM(13), LPARAM(1));
                 let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(1), LPARAM(0));
@@ -433,7 +459,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize
                 }
             }
             let values: Vec<_> = match &form.panel {
-                Some(Panel::DeleteNote) => Vec::new(),
+                Some(Panel::Confirm(_)) => Vec::new(),
                 Some(Panel::Time(picker)) => vec![picker.text()],
                 Some(Panel::Icons(grid)) => {
                     let Some(selected) = grid.selection() else { return 1 };
@@ -543,6 +569,27 @@ pub fn menu(owner: HWND, items: &[(usize, &str)]) -> usize {
 thread_local! {
     pub(crate) static AUTO_ACCEPT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static CANCEL_PICKER:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Creates a self-closing Windows dialog"]
+fn recycle_requires_explicit_confirmation() {
+    use windows::Win32::System::Com::*;
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    AUTO_ACCEPT.set(true);
+    let image = r"D:\工作文件\包装设计\导出文件\产品包装设计稿-印刷确认版.jpg";
+    let mut paths = vec![image.to_owned()];
+    CANCEL_PICKER.set(true);
+    assert!(!confirm_recycle(HWND::default(), &paths));
+    CANCEL_PICKER.set(false);
+    assert!(confirm_recycle(HWND::default(), &paths));
+    for i in 1..7 {
+        paths.push(format!(r"D:\工作文件\包装设计\初稿\包装标签设计稿-客户确认-第{i}版-导出文件-生产打样-审核记录.png"));
+    }
+    assert!(confirm_recycle(HWND::default(), &paths));
+    AUTO_ACCEPT.set(false);
+    unsafe { CoUninitialize() };
 }
 
 #[cfg(test)]
@@ -663,7 +710,7 @@ fn icon_library_round_trip() {
     let lib = Library::open(path.to_str().unwrap()).unwrap();
     assert!(lib.count > 32);
     assert!(Location::validate(&format!("{raw},{}", lib.count)).is_err());
-    assert!(Location::validate(&raw).is_ok());
+    assert!(Location::validate(raw).is_ok());
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
     }

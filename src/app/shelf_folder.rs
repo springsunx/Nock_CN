@@ -144,6 +144,7 @@ impl App {
             self.set_timer(T_SHELF_UPDATE, 100);
             return;
         }
+        self.finish_shelf_recycle();
         let Some(folder) = self.shelf_folder_load.as_mut() else {
             return;
         };

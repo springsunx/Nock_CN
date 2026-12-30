@@ -485,7 +485,16 @@ impl App {
                     self.shelf_anchor = Some(i);
                 }
                 self.render();
-                let items = [(1, "打开"), (3, "打开所在位置"), (4, "复制文件"), (5, "复制路径"), (6, "文件信息…")];
+                let mut items = vec![(1, "打开"), (3, "打开所在位置"), (4, "复制文件"), (5, "复制路径"), (6, "文件信息…")];
+                if self.shelf_recycling.is_none() && self.shelf_selection.iter().all(|&i| {
+                    if self.shelf_folders.is_empty() {
+                        self.shelf.get(i).is_some_and(|path| Path::new(path).is_file())
+                    } else {
+                        self.shelf_directory.info.get(i).is_some_and(|info| info.is_file)
+                    }
+                }) {
+                    items.extend([(0, ""), (7, "移到回收站…")]);
+                }
                 self.modal_open = true;
                 match forms::menu(h, &items) {
                     1 => self.shelf_open(self.shelf_selection.clone()),
@@ -502,6 +511,7 @@ impl App {
                             forms::warn(h, "无法读取文件属性，路径可能已失效");
                         }
                     },
+                    7 => self.recycle_shelf_files(),
                     _ => {}
                 }
                 self.modal_open = false;

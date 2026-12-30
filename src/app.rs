@@ -54,6 +54,7 @@ mod agenda;
 mod alarms;
 mod recycle;
 mod shelf_folder;
+mod shelf_recycle;
 pub(crate) mod controls;
 mod icon_jobs;
 mod capture;
@@ -633,6 +634,7 @@ pub struct App {
     pub shelf_folder_error: bool,
     shelf_directory: crate::shelf::Directory,
     shelf_folder_load: Option<shelf_folder::Folder>,
+    shelf_recycling: Option<Receiver<shelf_recycle::Outcome>>,
     shelf_matches: Option<Vec<usize>>,
     shelf_row: usize,
     /// a file is being dragged over the notch
@@ -907,6 +909,7 @@ impl App {
             shelf_folder_error: false,
             shelf_directory: Default::default(),
             shelf_folder_load: None,
+            shelf_recycling: None,
             shelf_matches: None,
             shelf_tiles: Vec::new(),
             shelf_row: 0,

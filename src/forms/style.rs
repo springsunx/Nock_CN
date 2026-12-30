@@ -3,7 +3,7 @@
 use super::*;
 mod gallery;
 mod picker;
-mod delete_note;
+mod confirm;
 use crate::gfx::{Align, Color, Gfx, Rect};
 pub(super) use gallery::Gallery;
 pub(super) use picker::Picker;
@@ -312,12 +312,12 @@ unsafe extern "system" fn button_events(
 
 pub(super) unsafe fn layout(h: HWND, p: *mut Form, change: Option<(u16, RECT)>) -> bool {
     let owner = GetWindow(h, GW_OWNER).unwrap_or(h);
-    let delete = matches!((*p).panel, Some(Panel::DeleteNote));
-    let dpi = change.map_or_else(|| GetDpiForWindow(if delete { owner } else { h }), |(dpi, _)| dpi as u32);
+    let confirmation = matches!((*p).panel, Some(Panel::Confirm(_)));
+    let dpi = change.map_or_else(|| GetDpiForWindow(if confirmation { owner } else { h }), |(dpi, _)| dpi as u32);
     let scale = dpi.max(96) as f32 / 96.;
     let px = |v: f32| (v * scale).round() as i32;
     let (width, height) = match &(*p).panel {
-        Some(Panel::DeleteNote) => delete_note::SIZE,
+        Some(Panel::Confirm(kind)) => kind.size(),
         Some(Panel::Icons(_)) => (WIDTH, 472.),
         Some(Panel::Time(_)) => (WIDTH, 448.),
         None => (WIDTH, TOP + (*p).fields.len() as f32 * STEP + 106.
@@ -334,8 +334,8 @@ pub(super) unsafe fn layout(h: HWND, p: *mut Form, change: Option<(u16, RECT)>) 
         let _ = GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut mi);
         let r = mi.rcWork;
         let mut anchor = RECT::default();
-        if delete && owner != h && GetWindowRect(owner, &mut anchor).is_ok() {
-            delete_note::position(anchor, r, pw, ph)
+        if confirmation && owner != h && GetWindowRect(owner, &mut anchor).is_ok() {
+            confirm::position(anchor, r, pw, ph)
         } else {
             ((r.left + r.right - pw) / 2, (r.top + r.bottom - ph) / 2)
         }
@@ -357,7 +357,7 @@ pub(super) unsafe fn layout(h: HWND, p: *mut Form, change: Option<(u16, RECT)>) 
             {
                 let _ = SetWindowSubclass(child, Some(tag_events), 9, 0);
             } else if change.is_none()
-                && ((id < 100 || id >= 200) || !(&*p).fields[(id - 100) as usize].editable())
+                && (!(100..200).contains(&id) || !(&*p).fields[(id - 100) as usize].editable())
             {
                 let _ = SetWindowSubclass(child, Some(button_events), 1, 0);
             }
@@ -416,8 +416,13 @@ pub(super) unsafe fn layout(h: HWND, p: *mut Form, change: Option<(u16, RECT)>) 
         place(6, Rect::new(420., 80., 68., 280.));
     }
     let right = width - 24.;
-    place(1, Rect::new(right - 90., height - 55., 90., 36.));
-    place(2, Rect::new(right - 190., height - 55., 90., 36.));
+    if matches!((*p).panel, Some(Panel::Confirm(Confirmation::Recycle { .. }))) {
+        place(1, Rect::new(right - 212., height - 55., 112., 36.));
+        place(2, Rect::new(right - 90., height - 55., 90., 36.));
+    } else {
+        place(1, Rect::new(right - 90., height - 55., 90., 36.));
+        place(2, Rect::new(right - 190., height - 55., 90., 36.));
+    }
     place(3, Rect::new(right - 28., 18., 32., 32.));
     tag_sync_all(h, &*p);
     let _ = InvalidateRect(Some(h), None, true);
@@ -447,8 +452,8 @@ impl View {
         if g.begin(w, b).is_err() {
             return;
         }
-        if matches!(form.panel, Some(Panel::DeleteNote)) {
-            delete_note::paint(g, form);
+        if let Some(Panel::Confirm(kind)) = &form.panel {
+            confirm::paint(g, form, kind);
             if g.end().is_ok() {
                 g.blit(dc, w, b);
             }
@@ -563,9 +568,6 @@ impl View {
         let id = d.CtlID;
         let (pw, ph) = (d.rcItem.right, d.rcItem.bottom);
         let (w, b) = (pw as f32 / self.scale, ph as f32 / self.scale);
-        let mut buf = [0u16; 128];
-        let n = GetWindowTextW(d.hwndItem, &mut buf);
-        let title = String::from_utf16_lossy(&buf[..n as usize]);
         let g = &self.g;
         if g.begin(pw, ph).is_err() {
             return;
@@ -583,13 +585,16 @@ impl View {
         } else {
             WELL
         };
-        if matches!(form.panel, Some(Panel::DeleteNote)) {
-            delete_note::button(g, id, &title, full, pressed, hover, focus);
+        if let Some(Panel::Confirm(kind)) = &form.panel {
+            confirm::button(g, id, kind, full, pressed, hover, focus);
             if g.end().is_ok() {
                 g.blit(d.hDC, pw, ph);
             }
             return;
         }
+        let mut buf = [0u16; 128];
+        let n = GetWindowTextW(d.hwndItem, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..n as usize]);
         g.fill_rrect(full, 0., if (300..=399).contains(&id) { WELL } else { BG });
         match id {
             1 | 2 => {
@@ -744,7 +749,7 @@ pub(super) unsafe fn message(h: HWND, form: &Form, msg: u32, w: WPARAM, l: LPARA
                 match &form.panel {
                     Some(Panel::Time(_)) => picker::wheel(h, form, w, l),
                     Some(Panel::Icons(grid)) => grid.wheel(h, w),
-                    Some(Panel::DeleteNote) | None => 0,
+                    Some(Panel::Confirm(_)) | None => 0,
                 }
             }
         }
