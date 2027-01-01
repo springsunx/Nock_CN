@@ -27,11 +27,17 @@
 
 3. 运行 `target\release\nock.exe`。便携程序可放在固定目录使用，应用数据保存在 `%APPDATA%\Nock\`。如需文件搜索，请将 `rs.exe` 与 `nock.exe` 放在同一目录，并在「选项 → 应用与系统」中点击「安装搜索服务」。
 
-如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=6.5.5 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
+如需制作安装包，安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，完成构建后运行 `ISCC.exe /DMyAppVersion=6.5.6 installer\nock.iss`。安装版可从 Windows「设置 → 应用」中卸载。自行构建的可执行文件通常没有代码签名，Windows 可能显示 SmartScreen 提示，启用智能应用控制的设备也可能阻止运行。
 
-制作完整便携压缩包可运行 `packaging\windows\package.ps1 -Version 6.5.5`，输出到 `packaging\windows\out\`。脚本会校验随仓库提供的 foobar2000 插件，并逐一核对压缩包中的文件。默认构建已包含 PSD 预览，`preview-probe` 仅供开发测量，正式发布不启用。
+制作完整便携压缩包可运行 `packaging\windows\package.ps1 -Version 6.5.6`，输出到 `packaging\windows\out\`。脚本会校验随仓库提供的 foobar2000 插件，并逐一核对压缩包中的文件。默认构建已包含 PSD 预览，`preview-probe` 仅供开发测量，正式发布不启用。
 
-「选项 → 应用与系统」提供「随 Windows 启动」「在开始菜单和搜索中显示」「查看上游版本」、搜索服务的安装与卸载，以及文件管理器的「用 Total Commander 显示文件」、程序路径选择与自定义参数模板。「查看上游版本」会查询上游并提供发布页入口，汉化版的更新通过本仓库获取。
+「选项 → 应用与系统」提供开机启动、开始菜单入口、搜索服务管理和 Total Commander 的路径与参数设置。
+
+### 检查更新
+
+在「选项 → 关于」查看中文版版本、检查更新或打开发布页。默认每天在后台检查一次，只接收 Nock_CN 正式版。齿轮旁的蓝点表示有更新可用。可忽略当前版本，手动检查仍可再次查看。打开「自动下载新版本」后，检查到新版本会先下载，仍需点击「重启并更新」才能安装。
+
+更新前会保存笔记，保存失败时取消重启。便携版只替换主程序和已有的搜索组件，安装版使用安装包升级。搜索服务的副本有变化时，可在「关于」中单独更新服务。签名清单缺失、校验失败或下载失败时，可点「手动下载」前往发布页。发布维护说明见[更新签名](packaging/windows/updates.md)。
 
 ## 选项面板
 
@@ -49,7 +55,8 @@
 | 文件预览 | 面板与桌面空格预览、长按松开关闭、默认全屏，以及 PDF / AI 复制图片 DPI |
 | 提醒与专注 | 智能提示、提示音、自动休息、喝水和远眺提醒，以及音量、亮度、麦克风和锁定键的动态提示与常驻状态 |
 | 桌面伙伴 | 伙伴角色、偶尔探头、自动播放小剧场，也可手动播放指定场景 |
-| 应用与系统 | 开机启动、开始菜单与搜索、编辑或重新加载固定应用、查看上游版本、安装或卸载搜索服务（`rs.exe`）、用 Total Commander 定位文件 |
+| 应用与系统 | 开机启动、开始菜单与搜索、编辑或重新加载固定应用、安装或卸载搜索服务（`rs.exe`）、用 Total Commander 定位文件 |
+| 关于 | 中文版与上游版本、更新检查、自动下载、更新日志与项目链接 |
 
 选项窗口底部的「打开设置文件夹」可直接打开数据目录。还可以用 `Tab` 移动焦点，`Enter` 或空格操作当前选项，`Esc` 关闭窗口。
 
@@ -493,8 +500,10 @@ packaging/linux/package.sh
 - Wi-Fi、蓝牙和亮度依赖 Windows API 与硬件支持。系统没有提供控制接口时，可使用相应的 Windows 设置。
 - 录屏软件在捕获整个屏幕时可能会录入刘海和顶部栏。系统启用休眠时，「睡眠」结果由 Windows 电源配置决定。
 
+<a id="credits"></a>
+
 ## 反馈与许可
 
 欢迎在 [Nock_CN Issues](https://github.com/springsunx/Nock_CN/issues) 报告汉化版问题或提出建议。贡献流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，起步任务见 [GOOD_FIRST_ISSUES.md](GOOD_FIRST_ISSUES.md)，项目历史见 [CHANGELOG.md](CHANGELOG.md)。
 
-本项目采用 [MIT 许可证](LICENSE)。
+本项目采用 [MIT 许可证](LICENSE)。感谢 [Akhilesh Varute 和 Nock 上游贡献者](https://github.com/Akhilesh-Varute/Nock)、[PixelPerch](https://github.com/Rover1218/PixelPerch) 以及 [oar-ocr](https://github.com/GreatV/oar-ocr) 和 PaddleOCR 社区。
