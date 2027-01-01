@@ -67,6 +67,16 @@ fn is_fragmented_line(full: Region, boxes: &[Region]) -> bool {
             return false;
         }
     }
+    // A narrow list can fill the selection just like a vertical line. Keep
+    // distinct wide rows separate, allowing for overlapping detector padding.
+    if full.vertical() {
+        let mut rows = boxes.iter().filter(|r| 2 * r.w >= 3 * r.h);
+        if let Some(first) = rows.next() {
+            if rows.any(|r| 4 * r.middle().abs_diff(first.middle()) >= 3 * r.h.max(first.h)) {
+                return false;
+            }
+        }
+    }
     let mut spans_height = false;
     let (mut start, mut end) = (width, 0);
     for &area in boxes {
@@ -729,6 +739,26 @@ fn ocr_fragmented_short_line_must_fill_the_selection() {
         h: 75,
     };
     assert!(!is_fragmented_line(full, &parts));
+}
+
+#[test]
+fn narrow_list_keeps_rows_but_stacked_glyphs_still_form_a_column() {
+    let rect = |x, y, w, h| Region { x, y, w, h };
+    let full = rect(0, 0, 83, 247);
+    let mut rows = vec![
+        rect(9, 0, 62, 37),
+        rect(9, 31, 63, 41),
+        rect(9, 66, 63, 41),
+        rect(9, 102, 62, 38),
+        rect(9, 136, 62, 40),
+        rect(2, 204, 76, 41),
+    ];
+    assert!(!is_fragmented_line(full, &rows));
+    repair_lines(&mut rows, false, full.w);
+    assert_eq!(reading_order(&mut rows).len(), 6);
+
+    let glyphs = [0, 61, 122, 183].map(|y| rect(10, y, 63, 64));
+    assert!(is_fragmented_line(full, &glyphs));
 }
 
 #[test]
