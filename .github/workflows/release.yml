@@ -1,12 +1,15 @@
 name: Release
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "nock-cn-v*"]
 permissions:
   contents: write
+  actions: read
 jobs:
   release:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.cn }}
     env:
       # Signing is skipped until the SignPath secret exists, so releases keep working.
       SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -14,6 +17,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release --workspace --locked
+      - name: Verify Chinese version against the tag
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^(?:nock-cn-v\d+\.\d+\.\d+-|v)(\d+\.\d+\.\d+)$') { throw 'Invalid release tag' }
+          $v = $Matches[1]
+          if ((Get-Item target\release\nock.exe).VersionInfo.ProductVersion -ne $v) { throw 'Version mismatch' }
+          "CN_VERSION=$v" >> $env:GITHUB_ENV
+          "cn=$v" >> $env:GITHUB_OUTPUT
 
       # Sign nock.exe first, so the installer packages the signed copy.
       - name: Upload unsigned nock.exe
@@ -44,7 +56,7 @@ jobs:
         shell: pwsh
         run: |
           choco install innosetup --no-progress -y
-          $v = "${{ github.ref_name }}".TrimStart('v')
+          $v = $env:CN_VERSION
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$v" installer\nock.iss
       - name: Upload unsigned installer
         if: env.SIGNPATH_API_TOKEN != ''
@@ -73,26 +85,49 @@ jobs:
       - name: Package the portable version with file search
         shell: pwsh
         run: |
-          $v = "${{ github.ref_name }}".TrimStart('v')
+          $v = $env:CN_VERSION
           Copy-Item target\release\nock.exe "Nock-portable-$v.exe"
           packaging/windows/package.ps1 -Version $v
+      - name: Sign Chinese update manifest
+        id: manifest
+        shell: pwsh
+        env:
+          NOCK_UPDATE_KEY: ${{ secrets.NOCK_UPDATE_KEY }}
+        run: |
+          if (-not $env:NOCK_UPDATE_KEY) {
+            Write-Output '::warning::No update key. Only manual downloads will be available.'
+            exit 0
+          }
+          Copy-Item target\release\rs.exe rs.exe
+          packaging/windows/sign-update.ps1 -Tag $env:GITHUB_REF_NAME -Directory $PWD.Path -Installer "installer\Output\NockSetup-$env:CN_VERSION.exe"
+          $bytes = [IO.File]::ReadAllBytes("$PWD/Nock-cn.update")
+          $notes = [Text.Encoding]::UTF8.GetString($bytes, 64, $bytes.Length - 64) -split "`n" | Select-Object -Skip 5
+          $end = [guid]::NewGuid().ToString()
+          "notes<<$end" >> $env:GITHUB_OUTPUT
+          $notes | ForEach-Object { "- $_" } >> $env:GITHUB_OUTPUT
+          $end >> $env:GITHUB_OUTPUT
       - uses: softprops/action-gh-release@v2
         with:
+          name: Nock 简体中文版 v${{ steps.version.outputs.cn }}
           files: |
             installer/Output/NockSetup-*.exe
             Nock-portable-*.exe
             packaging/windows/out/Nock-portable-*.zip
+            Nock-cn.update
+            rs.exe
           body: |
+            ${{ steps.manifest.outputs.notes }}
+
             **安装版：下载 `NockSetup-...exe`。** 包含主程序和文件搜索组件，可添加开始菜单入口和开机启动。
 
             **便携版：下载并解压 `Nock-portable-...zip`。** 保持 `Nock.exe` 与 `rs.exe` 在同一目录，再运行 `Nock.exe`；文件搜索需在「选项 → 应用与系统」安装搜索服务。单独的便携 EXE 不包含搜索组件。
 
             便携 ZIP 附带适用于 32 位和 64 位 foobar2000 的媒体插件 `foobar2000/foo_mediacontrol.fb2k-component`，支持进度拖动、音量和静音。升级时请先移除旧的独立音量插件。
 
-            **汉化版更新：从本仓库下载新版。** 应用内「查看上游版本」仅查询上游发布，不会自动更新汉化版。
+            **汉化版更新**：在「选项 → 关于」中检查更新。自动更新需要本页的签名清单；没有清单时请手动下载。
 
             **Linux (preview): use `nock_...amd64.deb` or `nock-...-x86_64-linux.tar.gz`.** Needs an X11 session (or XWayland) and the DejaVu Sans font. The `.deb` installs with `sudo apt install ./nock_...amd64.deb`; the tarball installs for your user with `./install.sh`. It is a preview, with fewer features and far less testing than the Windows version. See the README for what is missing.
-          generate_release_notes: true
+          generate_release_notes: false
 
   # Linux preview packages join the release the Windows job created.
   linux:
@@ -103,7 +138,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release -p nock
       - name: Build packages
-        run: packaging/linux/package.sh "${{ github.ref_name }}"
+        run: packaging/linux/package.sh "${{ needs.release.outputs.version }}"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
