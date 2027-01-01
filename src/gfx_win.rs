@@ -119,8 +119,7 @@ pub struct Gfx {
     /// whole-window opacity used by `present` (255 = solid); lets a window fade
     alpha: std::cell::Cell<u8>,
     caret: std::cell::Cell<Option<Rect>>,
-    /// backing bitmap size; only the test snapshot helper reads it
-    #[allow(dead_code)]
+    /// Backing bitmap size in physical pixels.
     dims: (i32, i32),
 }
 
@@ -188,8 +187,16 @@ impl Gfx {
 
     /// Copy the backing bitmap as top-down premultiplied BGRA (also used by icon workers).
     pub fn snapshot(&self) -> (i32, i32, Vec<u8>) {
+        let (w, h) = self.dims;
+        let mut buf = vec![0u8; w as usize * h as usize * 4];
+        self.read_bgra(&mut buf);
+        (w, h, buf)
+    }
+
+    pub(crate) fn read_bgra(&self, buf: &mut [u8]) -> bool {
         unsafe {
             let (w, h) = self.dims;
+            if buf.len() != w as usize * h as usize * 4 { return false; }
             let mut bmi = BITMAPINFO::default();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             bmi.bmiHeader.biWidth = w;
@@ -197,12 +204,11 @@ impl Gfx {
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB.0;
-            let mut buf = vec![0u8; (w * h * 4) as usize];
             // GetDIBits requires the source bitmap to be deselected from its DC.
             let selected = SelectObject(self.memdc, self.old);
-            GetDIBits(self.memdc, self.dib, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
+            let rows = GetDIBits(self.memdc, self.dib, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
             let _ = SelectObject(self.memdc, selected);
-            (w, h, buf)
+            rows == h
         }
     }
 
@@ -349,6 +355,23 @@ impl Gfx {
                 width,
                 None,
             );
+        }
+    }
+
+    pub(crate) fn stroke_ellipse(&self, r: Rect, c: Color, width: f32) {
+        unsafe {
+            self.brush.SetColor(&c.d2d());
+            let ellipse = D2D1_ELLIPSE {
+                point: windows_numerics::Vector2 { X: r.cx(), Y: r.cy() },
+                radiusX: r.w * 0.5, radiusY: r.h * 0.5,
+            };
+            self.rt.DrawEllipse(&ellipse, &self.brush, width, None);
+        }
+    }
+
+    pub(crate) fn draw_pixelated(&self, bmp: &ID2D1Bitmap, r: Rect) {
+        unsafe {
+            self.rt.DrawBitmap(bmp, Some(&r.d2d()), 1., D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
         }
     }
 

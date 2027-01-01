@@ -179,6 +179,10 @@ pub struct Config {
     #[cfg(windows)]
     pub ocr_enabled: bool,
     #[cfg(windows)]
+    pub capture_edit: bool,
+    #[cfg(windows)]
+    pub capture_pen: (u8, u8),
+    #[cfg(windows)]
     pub ocr_model: u16,
     #[cfg(windows)]
     pub ocr_layout: u16,
@@ -368,6 +372,10 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         ocr_enabled: false,
         #[cfg(windows)]
+        capture_edit: false,
+        #[cfg(windows)]
+        capture_pen: (0, 1),
+        #[cfg(windows)]
         ocr_model: 1,
         #[cfg(windows)]
         ocr_layout: 0,
@@ -487,6 +495,12 @@ pub fn load_config() -> Config {
                 "ocr_ready" => cfg.ocr_ready = on,
                 #[cfg(windows)]
                 "ocr_enabled" => cfg.ocr_enabled = on,
+                #[cfg(windows)]
+                "capture_edit" => cfg.capture_edit = on,
+                #[cfg(windows)]
+                "capture_color" => cfg.capture_pen.0 = v.trim().parse().unwrap_or(0),
+                #[cfg(windows)]
+                "capture_width" => cfg.capture_pen.1 = v.trim().parse().unwrap_or(1),
                 #[cfg(windows)]
                 "ocr_model" => cfg.ocr_model = v.trim().parse().ok().filter(|n| *n <= 2).unwrap_or(1),
                 #[cfg(windows)]
@@ -712,6 +726,9 @@ fn config_text(c: &Config) -> String {
     #[cfg(windows)]
     let text = text + &format!("use_date_pattern={}\ndate_pattern={}\nshow_seconds={}\nsync_date={}\nshelf_order={}\nmedia_pause_seconds={}\n",
         b(c.use_date_pattern), c.date_pattern, b(c.show_seconds), b(c.sync_date), c.shelf_order, c.media_pause_seconds);
+    #[cfg(windows)]
+    let text = text + &format!("capture_edit={}\ncapture_color={}\ncapture_width={}\n",
+        b(c.capture_edit), c.capture_pen.0, c.capture_pen.1);
     #[cfg(windows)]
     let text = text + &format!("ocr_enabled={}\nocr_model={}\nocr_dir={}\nocr_models={}\nocr_ready={}\nocr_layout={}\n",
         b(c.ocr_enabled), c.ocr_model, c.ocr_dir, c.ocr_models, b(c.ocr_ready), c.ocr_layout);

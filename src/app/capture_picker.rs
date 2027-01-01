@@ -6,8 +6,19 @@ use super::*;
 #[path = "capture_cursor.rs"]
 mod cursor;
 use cursor::Crosshair;
+#[path = "capture_editor.rs"]
+mod editor;
+use editor::{Editor, Event};
 
-const HINT: &str = "移动鼠标切换屏幕 · 拖动框选或单击窗口 · Enter 截取本屏 · Esc";
+#[derive(Default)]
+pub(super) struct EditOptions {
+    pub enabled: bool,
+    pub pen: (u8, u8),
+    pub save: Option<PathBuf>,
+}
+
+const HINT: &str = "拖动框选或单击窗口 · 按住 Shift 编辑 · Enter 截取本屏 · Esc 取消";
+const EDIT_HINT: &str = "框选或单击窗口后编辑 · 按住 Shift 直接复制 · Enter 截取本屏 · Esc 取消";
 const OCR_HINT: &str = "移动鼠标切换屏幕 · 拖动框选 · Esc 或右键取消";
 
 // A topmost window with mouse capture is not necessarily the foreground
@@ -68,6 +79,9 @@ pub(super) struct Picker {
     pub(super) origin: Option<POINT>,
     dragging: bool,
     area: Option<RECT>,
+    editor: Option<Editor>,
+    edit_default: bool,
+    dialog: bool,
     finished: bool,
 }
 struct Canvas {
@@ -94,6 +108,9 @@ impl Picker {
             origin: None,
             dragging: false,
             area: None,
+            editor: None,
+            edit_default: false,
+            dialog: false,
             finished: false,
         }
     }
@@ -174,8 +191,11 @@ impl Picker {
                 (area.right - area.left) as f32,
                 (area.bottom - area.top) as f32,
             );
-            if self.brighten(area) {
+            if self.editor.is_some() || self.brighten(area) {
                 g.clipped(selected, || g.draw_bitmap(&canvas.picture, full, 0., 1.));
+            }
+            if let Some(editor) = &self.editor {
+                editor.draw_marks(g);
             }
             let line = 1.5 * scale;
             g.stroke_rrect(
@@ -201,9 +221,11 @@ impl Picker {
             );
             smooth_pill(g, &size, label, scale);
         }
-        if !self.dragging {
+        if let Some(editor) = &self.editor {
+            editor.toolbar(g,self.bounds());
+        } else if !self.dragging {
             let screen = self.bounds();
-            let hint = if self.mode == CaptureMode::Ocr { OCR_HINT } else { HINT };
+            let hint = if self.mode == CaptureMode::Ocr { OCR_HINT } else if self.edit_default { EDIT_HINT } else { HINT };
             let width = (g.text_width(hint, &g.fonts.small) * scale + 36. * scale).ceil() as i32;
             let width = width.min((screen.right - screen.left - 16).max(1));
             let left = screen.left + (screen.right - screen.left - width) / 2;
@@ -240,7 +262,7 @@ impl Picker {
         pt: POINT,
         load: impl FnOnce() -> Option<(RECT, Self)>,
     ) -> Option<bool> {
-        if self.origin.is_some() || (pt.x >= bounds.left && pt.x < bounds.right
+        if self.editor.is_some() || self.origin.is_some() || (pt.x >= bounds.left && pt.x < bounds.right
             && pt.y >= bounds.top && pt.y < bounds.bottom) {
             return Some(false);
         }
@@ -250,6 +272,7 @@ impl Picker {
         }
         self.canvas = None;
         next.mode = self.mode;
+        next.edit_default = self.edit_default;
         next.canvas = Some(Canvas::new(&next.frame).ok()?);
         next.crosshair = self.crosshair.take();
         *bounds = rect;
@@ -258,8 +281,10 @@ impl Picker {
         Some(true)
     }
 
-    pub(super) unsafe fn pick(mut self, mut bounds: RECT, keys: &PickerKeys) -> Option<Frame> {
+    pub(super) unsafe fn pick(mut self, mut bounds: RECT, keys: PickerKeys, options: &mut EditOptions) -> Option<Frame> {
         self.mode = keys.mode;
+        self.edit_default = options.enabled;
+        let mut keys = Some(keys);
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_ok() {
             self.follow_cursor(&mut bounds, cursor)?;
@@ -271,6 +296,7 @@ impl Picker {
         let class = w!("NockRegionPick");
         let inst = GetModuleHandleW(None).ok()?.into();
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: inst,
             lpszClassName: class,
@@ -309,7 +335,38 @@ impl Picker {
         while !self.finished && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             // A synchronous focus/capture change can cancel us inside GetMessage.
             if self.finished { break; }
-            keys.route(&mut msg, hwnd);
+            if let Some(keys) = &keys { keys.route(&mut msg, hwnd); }
+            if msg.hwnd == hwnd && self.editor.is_none() && msg.message == WM_LBUTTONDBLCLK {
+                msg.message = WM_LBUTTONDOWN;
+            }
+            if msg.hwnd == hwnd && self.editor.is_some()
+                && (matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_KEYDOWN)
+                    || (msg.message == WM_TIMER && msg.wParam.0 == editor::TEXT_TIMER))
+            {
+                let event = self.editor.as_mut().unwrap().input(&msg, bounds, self.crosshair.as_ref());
+                match event {
+                    Event::Idle => continue,
+                    Event::Redraw => {}
+                    Event::Copy => self.finished = true,
+                    Event::Cancel => self.cancel(),
+                    Event::Type(_) | Event::Save => {
+                        // Modal dialogs pump their own messages and need Esc/Enter.
+                        self.dialog = true;
+                        drop(keys.take());
+                        let _ = ReleaseCapture();
+                        self.editor_dialog(hwnd, event, options);
+                        self.dialog = false;
+                        if !self.finished {
+                            keys = Some(PickerKeys::register(self.mode));
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = SetFocus(Some(hwnd));
+                            SetCapture(hwnd);
+                        }
+                    }
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                continue;
+            }
             if msg.hwnd == hwnd && (matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP)
                 || (self.mode == CaptureMode::Region && msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize)) {
                 let mut pt = msg.pt;
@@ -337,6 +394,9 @@ impl Picker {
                 }
             }
             DispatchMessageW(&msg);
+            if msg.hwnd == hwnd && msg.message == WM_LBUTTONUP && self.begin_edit(msg.wParam, options.pen) {
+                let _ = InvalidateRect(Some(hwnd),None,false);
+            }
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         if GetCapture() == hwnd {
@@ -346,13 +406,37 @@ impl Picker {
             let _ = SetForegroundWindow(previous);
         }
         let _ = DestroyWindow(hwnd);
+        drop(keys);
+        if let Some(editor) = &self.editor { options.pen = editor.pen; }
         if !self.finished {
             return None;
         }
         self.into_selection()
     }
+    fn begin_edit(&mut self, modifiers: WPARAM, pen: (u8, u8)) -> bool {
+        let shift = modifiers.0 & 4 != 0; // MK_SHIFT at mouse release
+        if !self.finished || self.mode != CaptureMode::Region || self.edit_default == shift {
+            return false;
+        }
+        let (Some(area), Some(canvas)) = (self.area, &self.canvas) else { return false };
+        self.finished = false;
+        self.editor = Some(Editor::new(area, self.scale, pen, &self.frame, &canvas.gfx));
+        true
+    }
+
     fn into_selection(mut self) -> Option<Frame> {
         let area = self.area?;
+        if let Some(editor) = self.editor.take().filter(Editor::annotated) {
+            // Repaint only the frozen image and marks, without the picker UI.
+            let canvas = self.canvas.as_ref()?;
+            let g = &canvas.gfx;
+            let (w,h) = (self.frame.w,self.frame.h);
+            g.begin(w,h).ok()?;
+            g.draw_bitmap(&canvas.picture,Rect::new(0.,0.,w as f32,h as f32),0.,1.);
+            editor.draw_marks(g);
+            g.end().ok()?;
+            if !g.read_bgra(&mut self.frame.bytes[54..]) { return None; }
+        }
         self.canvas = None;
         if area == self.bounds() {
             Some(self.frame)
@@ -420,6 +504,9 @@ pub(super) unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM)
         return DefWindowProcW(h, m, w, l);
     }
     let picker = &mut *ptr;
+    if picker.dialog && !matches!(m, WM_PAINT | WM_ERASEBKGND | WM_CLOSE | WM_DISPLAYCHANGE) {
+        return DefWindowProcW(h,m,w,l);
+    }
     let p = POINT {
         x: l.0 as i16 as i32,
         y: (l.0 >> 16) as i16 as i32,
@@ -487,7 +574,7 @@ mod tests {
     }
     #[test]
     fn picker_hotkeys_route_only_the_owned_thread_messages() {
-        let hwnd = HWND(1usize as *mut _);
+        let hwnd = HWND(std::ptr::dangling_mut());
         // Synthetic registrations must never unregister keys from this test thread.
         let mut keys = std::mem::ManuallyDrop::new(PickerKeys { mode: CaptureMode::Region, cancel: false, screen: false });
         let mut event = MSG { message: WM_HOTKEY, wParam: WPARAM(SCREEN_KEY as usize), ..Default::default() };

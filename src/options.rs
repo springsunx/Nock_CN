@@ -54,6 +54,7 @@ const CATEGORIES: [(Category, &str, char); 9] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
+    CaptureEdit,
     Ocr,
     Lyrics,
     AutoHide, Fullscreen, Covered, AutoClose, TopBar, Stats, Reserve, Clock24,
@@ -68,6 +69,7 @@ impl Switch {
     fn value(self, config: &store::Config, autostart: bool) -> bool {
         match self {
             Self::Ocr => config.ocr_enabled,
+            Self::CaptureEdit => config.capture_edit,
             Self::Lyrics => config.top_bar && config.lyrics_enabled,
             Self::NoticeVolume => config.notices.volume,
             Self::NoticeBrightness => config.notices.brightness,
@@ -108,6 +110,10 @@ impl Switch {
     fn toggle(self, app: &mut App) {
         match self {
             Self::Ocr => ocr::toggle(app),
+            Self::CaptureEdit => {
+                app.cfg.capture_edit = !app.cfg.capture_edit;
+                store::save_config(&app.cfg);
+            }
             Self::Lyrics => app.toggle_lyrics(),
             Self::NoticeVolume | Self::NoticeBrightness | Self::NoticeMicrophone | Self::NoticeCaps
             | Self::NoticeNum | Self::NoticeScroll | Self::Pinned(_) => {
@@ -429,6 +435,9 @@ impl Category {
                     Row { label: "选择 Total Commander 程序", detail: "未指定时自动查找运行中的程序或默认安装位置", action: Action::Run(Command::PickTc) },
                     Row { label: "自定义定位文件参数", detail: "“在文件夹中显示”等操作使用，支持 {path} 与 {dir} 占位符", action: Action::Run(Command::EditTcArgs) },
                     Row { label: "自定义打开目录参数", detail: "搜索框打开文件夹时使用，支持 {path} 与 {dir} 占位符，留空使用默认参数", action: Action::Run(Command::EditTcOpenArgs) },
+                ] },
+                Group { title: "截图", rows: &[
+                    detail("区域截图后进入编辑模式", "框选时按住 Shift 可临时切换编辑和直接复制", Switch::CaptureEdit),
                 ] },
                 Group { title: "OCR 文字识别 · 多语言自动识别", rows: &[
                     toggle("启用截图文字识别", Switch::Ocr),

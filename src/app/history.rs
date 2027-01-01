@@ -62,7 +62,7 @@ fn image_name() -> String {
     format!("截图_{y}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}_{ms:03}.png")
 }
 
-fn choose_png(hwnd: HWND) -> Option<PathBuf> {
+pub(super) fn choose_png(hwnd: HWND) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         dialog.SetTitle(w!("图片另存为")).ok()?;
@@ -244,7 +244,7 @@ impl App {
         self.render();
     }
 
-    fn write_png(path: &Path, bytes: &[u8]) -> bool {
+    pub(super) fn write_png(path: &Path, bytes: &[u8]) -> bool {
         path.extension().is_some_and(|s| s.eq_ignore_ascii_case("png")) && std::fs::write(path, bytes).is_ok()
     }
 

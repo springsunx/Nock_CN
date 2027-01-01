@@ -656,12 +656,12 @@ fn screen_picker(monitor: &sys::Monitor, mode: CaptureMode) -> Option<Picker> {
     let windows = windows.into_iter().filter_map(|r| window_on_screen(r, bounds)).collect();
     Some(Picker::new(frame, windows, monitor.scale))
 }
-fn capture(keys: Option<&picker::PickerKeys>, monitor: sys::Monitor) -> std::result::Result<Option<Frame>, ()> {
+fn capture(keys: Option<picker::PickerKeys>, monitor: sys::Monitor, edit: &mut picker::EditOptions) -> std::result::Result<Option<Frame>, ()> {
     let Some(keys) = keys else {
         return Frame::desktop(monitor.rect).map(Some).ok_or(());
     };
     let picker = screen_picker(&monitor, keys.mode).ok_or(())?;
-    Ok(unsafe { picker.pick(monitor.rect, keys) })
+    Ok(unsafe { picker.pick(monitor.rect, keys, edit) })
 }
 
 pub struct Picture {
@@ -738,6 +738,7 @@ enum CaptureMode {
 }
 enum Captured {
     Picture(Frame, ClipboardImage),
+    Saved(bool),
     Ocr(Frame),
 }
 type Outcome = std::result::Result<Option<Captured>, ()>;
@@ -765,7 +766,7 @@ fn prepare_paste(job: PasteJob) -> PasteReady {
 #[derive(Default)]
 pub struct Pictures {
     pub items: HashMap<String, Picture>,
-    rx: Option<Receiver<Outcome>>,
+    rx: Option<Receiver<(Outcome, (u8, u8))>>,
     ocr: Option<ocr::Worker>,
     saved_seq: Option<u32>,
     received_seq: Option<u32>,
@@ -1269,23 +1270,31 @@ impl App {
         }
         let (tx, rx) = mpsc::channel();
         self.pictures.rx = Some(rx);
+        let mut edit = picker::EditOptions {
+            enabled: self.cfg.capture_edit,
+            pen: self.cfg.capture_pen,
+            save: None,
+        };
         let _ = std::thread::Builder::new().name("nock-capture".into()).spawn(move || {
             let keys = (mode != CaptureMode::Screen).then(|| picker::PickerKeys::register(mode));
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             std::thread::sleep(std::time::Duration::from_millis(65));
-            let result = capture(keys.as_ref(), monitor);
-            drop(keys);
-            let result = result.map(|frame| {
-                frame.map(|frame| {
-                    if mode == CaptureMode::Ocr {
-                        Captured::Ocr(frame)
-                    } else {
-                        let image = ClipboardImage::on_capture_thread(&frame);
-                        Captured::Picture(frame, image)
-                    }
-                })
-            });
-            let _ = tx.send(result);
+            let result = capture(keys, monitor, &mut edit);
+            let result = result.map(|frame| frame.map(|frame| {
+                if mode == CaptureMode::Ocr {
+                    Captured::Ocr(frame)
+                } else if let Some(path) = edit.save {
+                    let wic: Option<IWICImagingFactory> = unsafe {
+                        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+                    };
+                    let png = wic.and_then(|wic| frame.png(&wic));
+                    Captured::Saved(png.is_some_and(|bytes| App::write_png(&path, &bytes)))
+                } else {
+                    let image = ClipboardImage::on_capture_thread(&frame);
+                    Captured::Picture(frame, image)
+                }
+            }));
+            let _ = tx.send((result, edit.pen));
             if com { unsafe { CoUninitialize(); } }
         });
         self.set_timer(T_CAPTURE, 35);
@@ -1297,7 +1306,13 @@ impl App {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(_) => Err(()),
-                Ok(result) => result,
+                Ok((result, pen)) => {
+                    if self.cfg.capture_pen != pen {
+                        self.cfg.capture_pen = pen;
+                        store::save_config(&self.cfg);
+                    }
+                    result
+                }
             }
         } else {
             self.kill_timer(T_CAPTURE);
@@ -1305,6 +1320,7 @@ impl App {
         };
         let notice = match result {
             Ok(Some(Captured::Ocr(frame))) => self.submit_ocr(frame),
+            Ok(Some(Captured::Saved(ok))) => Some(if ok { "截图已保存" } else { "截图保存失败" }),
             Ok(Some(Captured::Picture(frame, image))) => {
                 if let Some(seq) = image.put(self.hwnd) {
                     self.pictures.saved_seq = Some(seq);
@@ -1624,7 +1640,8 @@ mod tests {
             let r = display.rect;
             let selected = sys::monitor_at_point((r.left + r.right) / 2, (r.top + r.bottom) / 2).unwrap();
             assert_eq!(selected.rect, r);
-            let frame = capture(None, selected).unwrap_or_else(|_| panic!("cannot capture {r:?}")).unwrap();
+            let frame = capture(None, selected, &mut picker::EditOptions::default())
+                .unwrap_or_else(|_| panic!("cannot capture {r:?}")).unwrap();
             assert_eq!((frame.w, frame.h), (r.right - r.left, r.bottom - r.top));
             eprintln!("display at ({}, {}), scale {}: {} x {}", r.left, r.top, display.scale, frame.w, frame.h);
         }
