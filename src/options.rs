@@ -17,6 +17,7 @@ use crate::gfx::{Align, Color, Gfx, Rect};
 use crate::{store, sys, ui};
 use crate::shortcuts::Command as Shortcut;
 mod keys;
+mod about;
 mod lyrics;
 mod ocr;
 pub(crate) use ocr::{open_ocr, ocr_checked, resume_ocr};
@@ -38,9 +39,9 @@ use crate::ui::{
 const LINE: Color = Color::rgb(49, 53, 61);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Category { Display, Tabs, Media, Clock, Keys, Preview, Focus, Buddy, System }
+enum Category { Display, Tabs, Media, Clock, Keys, Preview, Focus, Buddy, System, About }
 
-const CATEGORIES: [(Category, &str, char); 9] = [
+const CATEGORIES: [(Category, &str, char); 10] = [
     (Category::Display, "显示", '\u{E7F4}'),
     (Category::Tabs, "标签页", '\u{E8A9}'),
     (Category::Media, "媒体", '\u{E8D6}'),
@@ -50,10 +51,12 @@ const CATEGORIES: [(Category, &str, char); 9] = [
     (Category::Focus, "提醒与专注", '\u{EA8F}'),
     (Category::Buddy, "桌面伙伴", '\u{E716}'),
     (Category::System, "应用与系统", '\u{E713}'),
+    (Category::About, "关于", '\u{E946}'),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
+    AutoUpdateCheck, AutoDownload,
     CaptureEdit,
     Ocr,
     Lyrics,
@@ -69,6 +72,8 @@ impl Switch {
     fn value(self, config: &store::Config, autostart: bool) -> bool {
         match self {
             Self::Ocr => config.ocr_enabled,
+            Self::AutoUpdateCheck => config.auto_update_check,
+            Self::AutoDownload => config.auto_download,
             Self::CaptureEdit => config.capture_edit,
             Self::Lyrics => config.top_bar && config.lyrics_enabled,
             Self::NoticeVolume => config.notices.volume,
@@ -110,6 +115,15 @@ impl Switch {
     fn toggle(self, app: &mut App) {
         match self {
             Self::Ocr => ocr::toggle(app),
+            Self::AutoUpdateCheck | Self::AutoDownload => {
+                if self == Self::AutoUpdateCheck {
+                    app.cfg.auto_update_check = !app.cfg.auto_update_check;
+                } else {
+                    app.cfg.auto_download = !app.cfg.auto_download;
+                }
+                store::save_config(&app.cfg);
+                app.updates.settings(app.hwnd, &app.cfg);
+            }
             Self::CaptureEdit => {
                 app.cfg.capture_edit = !app.cfg.capture_edit;
                 store::save_config(&app.cfg);
@@ -307,10 +321,11 @@ impl Choice {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Command { DateSettings, NotesFolder, OpenFolder, EditApps, ReloadApps, CheckUpdate, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs, PreviewNotice, LyricsReload, OcrComponent, OcrModels, OcrCheck, OcrReset, OcrDownload, OcrManual, OcrPaths }
+enum Command { DateSettings, NotesFolder, OpenFolder, EditApps, ReloadApps, PlayScene, InstallSearch, UninstallSearch, PickTc, EditTcArgs, EditTcOpenArgs, PreviewNotice, LyricsReload, OcrComponent, OcrModels, OcrCheck, OcrReset, OcrDownload, OcrManual, OcrPaths }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
+    Update(crate::update::Action),
     Category(Category),
     Toggle(Switch),
     Pick(Choice),
@@ -344,6 +359,7 @@ struct Group { title: &'static str, rows: &'static [Row] }
 impl Category {
     fn groups(self) -> &'static [Group] {
         match self {
+            Self::About => &[],
             Self::Display => const { &[
                 Group { title: "", rows: &[
                     detail("自动隐藏", "鼠标移到屏幕顶边时显示刘海", Switch::AutoHide),
@@ -424,7 +440,6 @@ impl Category {
                 Group { title: "", rows: &[
                     row("编辑固定的应用", Action::Run(Command::EditApps)),
                     row("重新加载固定的应用", Action::Run(Command::ReloadApps)),
-                    row("查看上游版本", Action::Run(Command::CheckUpdate)),
                 ] },
                 Group { title: "搜索服务", rows: &[
                     Row { label: "安装搜索服务", detail: "安装并启动 rs.exe 后台索引，需要管理员权限", action: Action::Run(Command::InstallSearch) },
@@ -474,6 +489,7 @@ pub(crate) struct Options {
     source_test: Option<crate::lyrics::probe::Tester>,
     source_editing: bool,
     ocr: ocr::State,
+    about: crate::update::View,
     hits: Vec<Hit>,
     hot: Option<Action>,
     focus: Option<Action>,
@@ -530,6 +546,7 @@ impl Options {
             autostart: sys::autostart_enabled(), scene: 0, category: Category::Display,
             scroll: 0.0, scroll_max: 0.0, track: None, scroll_grab: None, source_drag: None, source_test: None, source_editing: false,
             ocr: ocr::State::default(),
+            about: Default::default(),
             hits: Vec::new(), hot: None, focus: None, tracking: false, status: "", recording: None, key_error: None,
         })
     }
@@ -604,6 +621,9 @@ impl Options {
             let (offset, font) = if r.w < 120. { (30., &f.small) } else { (35., &f.tab) };
             g.icon(glyph, Rect::new(r.x + 7., r.y, 20., r.h), &f.icon16, ink);
             g.text(label, Rect::new(r.x + offset, r.y, r.w - offset - 2., r.h), font, ink, Align::Left);
+            if category == Category::About && self.about.badge() {
+                g.fill_circle(r.x + r.w - 12., r.cy(), 3., Color::rgb(77, 162, 255));
+            }
         }
         let view = self.view();
         g.text(heading, Rect::new(view.x, 68.0, view.w, 30.0), &f.panel_title, TEXT, Align::Left);
@@ -611,6 +631,7 @@ impl Options {
             g.text("点击组合键录入，或点铅笔手动输入", Rect::new(view.x + 80.0, 68.0, view.w - 80.0, 30.0), &f.small, MUTED, Align::Right);
         }
         let length = if self.category == Category::Tabs { self.tabs_height(view, cfg) }
+            else if self.category == Category::About { self.about_height(view) }
             else if self.category == Category::Keys { keys::height(view, cfg) }
             else if self.category == Category::Media { lyrics::height(cfg) }
             else { self.category.groups().iter().map(|g| group_height(g, self.ocr.rows(g, cfg))).sum() };
@@ -620,6 +641,8 @@ impl Options {
             let y = view.y - self.scroll;
             if self.category == Category::Tabs {
                 self.draw_tabs(view, y, cfg, accent, &mut hits);
+            } else if self.category == Category::About {
+                self.draw_about(view, y, cfg, accent, &mut hits);
             } else if self.category == Category::Keys {
                 self.draw_keys(view, y, cfg, accent, &mut hits);
             } else if self.category == Category::Media {
@@ -637,6 +660,8 @@ impl Options {
         let status = if self.category == Category::Media && !cfg.lyrics_sources.is_empty()
             && !cfg.lyrics_sources.iter().any(|s| s.enabled) {
             "所有歌词来源均已禁用，请启用至少一个来源"
+        } else if self.status.is_empty() && self.category == Category::About {
+            concat!("基于 Nock ", env!("CARGO_PKG_VERSION"), "  ·  MIT License")
         } else if self.status.is_empty() { "更改即时生效" } else { self.status };
         let status = if self.recording.is_some() {
             "请按组合键，Esc 取消，Delete 清除"
@@ -945,6 +970,7 @@ fn open_with_ocr_error(app: &mut App, problem: Option<&'static str>) {
         options.key_error = None;
         options.status = "";
         options.ocr.refresh(&app.cfg);
+        options.about = app.updates.view.clone();
         if let Some(problem) = problem {
             options.ocr.paths = true;
             options.category = Category::System;
@@ -972,6 +998,9 @@ pub(crate) fn display_changed(app: &App) {
 pub(crate) fn redraw(app: &mut App) {
     let accent = app.theme_color();
     if let Some(options) = &mut app.options {
+        if options.about != app.updates.view {
+            options.about.clone_from(&app.updates.view);
+        }
         let _ = options.paint(&app.cfg, accent);
     }
 }
@@ -1091,6 +1120,10 @@ fn activate(app: &mut App, hit: Hit) {
     options.key_error = None;
     let scene = options.scene;
     match hit.action {
+        Action::Update(action) => {
+            app.updates.action(app.hwnd, &mut app.cfg, action);
+            app.render();
+        }
         Action::Category(category) => {
             options.cancel_source_drag();
             if options.category != category {
@@ -1157,10 +1190,6 @@ fn activate(app: &mut App, hit: Hit) {
             Command::ReloadApps => {
                 app.reload_apps();
                 if let Some(options) = &mut app.options { options.status = "已重新加载固定的应用"; }
-            }
-            Command::CheckUpdate => {
-                options.status = "正在查询上游版本…";
-                sys::check_update(app.hwnd.0 as isize);
             }
             Command::InstallSearch | Command::UninstallSearch => {
                 let uninstall = matches!(command, Command::UninstallSearch);
@@ -1260,12 +1289,8 @@ fn activate(app: &mut App, hit: Hit) {
     redraw(app);
 }
 
-pub(crate) fn update_finished(app: &mut App) {
-    if let Some(options) = &mut app.options { options.status = ""; }
-    if visible_window(app).is_some() { redraw(app); }
-}
-
 pub(crate) fn search_service_finished(app: &mut App, wp: usize) {
+    if wp & 0xff == 0 { app.updates.view.service = false; app.render(); }
     let uninstall = (wp >> 8) != 0;
     let status = match (wp & 0xff, uninstall) {
         (0, false) => "搜索服务已安装并启动",
@@ -1475,6 +1500,17 @@ mod tests {
                 assert!(o.hits.iter().all(|hit| hit.rect.x >= 0. && hit.rect.x + hit.rect.w <= WIDTH));
                 check_switch_hits(&o);
                 crate::app::panel_layout_tests::snapshot_gfx(&o.gfx, &format!("options-{i}"), scale, w as u32, h as u32);
+                if category == Category::About {
+                    use crate::update::{Action as Link, Phase, View};
+                    assert!(o.hits.iter().any(|h| h.action == Action::Update(Link::Check)));
+                    o.about = View { phase: Phase::Ready, version: "6.5.6".into(),
+                        notes: vec!["新增截图标注工具，双击复制选区。".into(), "优化多行数字和竖排文字识别。".into()],
+                        ..Default::default() };
+                    o.paint(&app.cfg, accent).unwrap();
+                    assert!(o.hits.iter().any(|h| h.action == Action::Update(Link::Restart)));
+                    crate::app::panel_layout_tests::snapshot_gfx(&o.gfx, "update-ready", scale, w as u32, h as u32);
+                    o.about = View::default();
+                }
                 if o.scroll_max > 0. {
                     o.scroll = o.scroll_max;
                     o.paint(&app.cfg, accent).unwrap();

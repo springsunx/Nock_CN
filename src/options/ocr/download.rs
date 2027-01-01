@@ -1,4 +1,5 @@
 //! Pinned PP-OCRv6 assets. No executable or model is used before hash verification.
+use crate::download::{self, CANCEL};
 use crate::{
     app::OcrPaths,
     background::{Cancellation, Latest},
@@ -12,17 +13,12 @@ use std::{
         Arc,
     },
 };
-use windows::{
-    core::{w, HSTRING, PCWSTR},
-    Win32::{Foundation::HWND, Networking::WinHttp::*, Security::Cryptography::*},
-};
+use windows::Win32::Foundation::HWND;
 
 pub(crate) const READY: u32 = 0x8000 + 60;
 type Outcome<T> = Result<T, &'static str>;
-const NETWORK: &str = "下载失败，请检查 GitHub 连接后重试";
 const WRITE: &str = "无法写入程序目录，请检查可用空间和写入权限";
 const VERIFY: &str = "文件校验失败，请重新下载";
-const CANCEL: &str = "已取消下载";
 const RELEASE: &str = "/GreatV/oar-ocr/releases/download/v0.7.0/";
 const RUNTIME: &str =
     "/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip";
@@ -135,14 +131,7 @@ impl File {
         if bytes.len() != self.size {
             return false;
         }
-        let mut digest = [0u8; 32];
-        let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut digest) };
-        status.is_ok()
-            && digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-                == self.hash
+        download::hash(bytes).is_ok_and(|hash| hash == self.hash)
     }
 }
 
@@ -198,24 +187,6 @@ pub(super) fn estimate(model: u16) -> Estimate {
     sizes
 }
 
-struct Internet(*mut std::ffi::c_void);
-impl Internet {
-    fn new(p: *mut std::ffi::c_void) -> Outcome<Self> {
-        if p.is_null() {
-            Err(NETWORK)
-        } else {
-            Ok(Self(p))
-        }
-    }
-}
-impl Drop for Internet {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = WinHttpCloseHandle(self.0);
-        }
-    }
-}
-
 fn fetch(file: File, cancel: &Cancellation, progress: &AtomicUsize) -> Outcome<Vec<u8>> {
     let dll = file.name == DLL.name;
     let path = if dll {
@@ -224,71 +195,9 @@ fn fetch(file: File, cancel: &Cancellation, progress: &AtomicUsize) -> Outcome<V
         format!("{RELEASE}{}", file.name)
     };
     let len = file.transfer();
-    let mut bytes = Vec::with_capacity(len);
-    unsafe {
-        let session = Internet::new(WinHttpOpen(
-            w!("Nock OCR"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, 10000, 15000, 15000, 30000).map_err(|_| NETWORK)?;
-        let connection = Internet::new(WinHttpConnect(session.0, w!("github.com"), 443, 0))?;
-        let request = Internet::new(WinHttpOpenRequest(
-            connection.0,
-            w!("GET"),
-            &HSTRING::from(path),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        WinHttpSetOption(
-            Some(request.0),
-            WINHTTP_OPTION_AUTOLOGON_POLICY,
-            Some(&WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH.to_ne_bytes()),
-        )
-        .map_err(|_| NETWORK)?;
-        let range = format!("Range: bytes=0-{}\r\n", len - 1)
-            .encode_utf16()
-            .collect::<Vec<_>>();
-        WinHttpSendRequest(request.0, dll.then_some(range.as_slice()), None, 0, 0, 0)
-            .map_err(|_| NETWORK)?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|_| NETWORK)?;
-        let (mut status, mut size) = (0u32, 4);
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&mut status as *mut u32).cast()),
-            &mut size,
-            std::ptr::null_mut(),
-        )
-        .map_err(|_| NETWORK)?;
-        if status != 200 && !(dll && status == 206) {
-            return Err(NETWORK);
-        }
-        let mut block = [0u8; 64 * 1024];
-        while bytes.len() < len {
-            if cancel.cancelled() {
-                return Err(CANCEL);
-            }
-            let mut read = 0;
-            let limit = block.len().min(len - bytes.len());
-            WinHttpReadData(
-                request.0,
-                block.as_mut_ptr().cast(),
-                limit as u32,
-                &mut read,
-            )
-            .map_err(|_| NETWORK)?;
-            if read == 0 {
-                return Err(NETWORK);
-            }
-            bytes.extend_from_slice(&block[..read as usize]);
-            progress.fetch_add(read as usize, Ordering::Relaxed);
-        }
+    let bytes = download::get(&path, len, dll, cancel, progress)?;
+    if bytes.len() != len {
+        return Err(VERIFY);
     }
     if dll {
         miniz_oxide::inflate::decompress_to_vec_with_limit(&bytes[DLL_START..], file.size)

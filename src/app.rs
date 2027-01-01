@@ -534,6 +534,7 @@ pub struct Skip {
 pub struct App {
     pub(crate) ime: crate::ime::ImeCaret,
     pub(crate) options: Option<crate::options::Options>,
+    pub(crate) updates: crate::update::State,
     pub hwnd: HWND,
     pub gfx: Gfx,
     pub scale: f32,
@@ -835,6 +836,7 @@ impl App {
         let mut a = App {
             ime: crate::ime::ImeCaret::default(),
             options: None,
+            updates: Default::default(),
             hwnd,
             gfx,
             scale,
@@ -1741,6 +1743,7 @@ impl App {
             }
             T_MIN => {
                 self.arm_minute_timer();
+                self.updates.tick(self.hwnd, &self.cfg);
                 self.smart_tick();
                 self.check_tasks();
                 if self.bar_visible() {

@@ -181,6 +181,12 @@ pub struct Config {
     #[cfg(windows)]
     pub capture_edit: bool,
     #[cfg(windows)]
+    pub auto_update_check: bool,
+    #[cfg(windows)]
+    pub auto_download: bool,
+    #[cfg(windows)]
+    pub ignore_update: String,
+    #[cfg(windows)]
     pub capture_pen: (u8, u8),
     #[cfg(windows)]
     pub ocr_model: u16,
@@ -374,6 +380,12 @@ pub fn load_config() -> Config {
         #[cfg(windows)]
         capture_edit: false,
         #[cfg(windows)]
+        auto_update_check: true,
+        #[cfg(windows)]
+        auto_download: false,
+        #[cfg(windows)]
+        ignore_update: String::new(),
+        #[cfg(windows)]
         capture_pen: (0, 1),
         #[cfg(windows)]
         ocr_model: 1,
@@ -497,6 +509,12 @@ pub fn load_config() -> Config {
                 "ocr_enabled" => cfg.ocr_enabled = on,
                 #[cfg(windows)]
                 "capture_edit" => cfg.capture_edit = on,
+                #[cfg(windows)]
+                "auto_update_check" => cfg.auto_update_check = on,
+                #[cfg(windows)]
+                "auto_download" => cfg.auto_download = on,
+                #[cfg(windows)]
+                "ignore_update" => cfg.ignore_update = v.trim().to_owned(),
                 #[cfg(windows)]
                 "capture_color" => cfg.capture_pen.0 = v.trim().parse().unwrap_or(0),
                 #[cfg(windows)]
@@ -729,6 +747,9 @@ fn config_text(c: &Config) -> String {
     #[cfg(windows)]
     let text = text + &format!("capture_edit={}\ncapture_color={}\ncapture_width={}\n",
         b(c.capture_edit), c.capture_pen.0, c.capture_pen.1);
+    #[cfg(windows)]
+    let text = text + &format!("auto_update_check={}\nauto_download={}\nignore_update={}\n",
+        b(c.auto_update_check), b(c.auto_download), c.ignore_update);
     #[cfg(windows)]
     let text = text + &format!("ocr_enabled={}\nocr_model={}\nocr_dir={}\nocr_models={}\nocr_ready={}\nocr_layout={}\n",
         b(c.ocr_enabled), c.ocr_model, c.ocr_dir, c.ocr_models, b(c.ocr_ready), c.ocr_layout);

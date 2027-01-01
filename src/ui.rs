@@ -569,6 +569,9 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         g.fill_rrect(settings, 10.0, HOVER.fade(ca));
     }
     g.icon('\u{E713}', settings, &f.icon16, (if hot(a, Act::Options) { T1 } else { T2 }).fade(ca));
+        if a.updates.view.badge() {
+            g.fill_circle(settings.cx() + 8., settings.cy() - 8., 3., Color::rgb(77, 162, 255).fade(ca));
+        }
 
     let chev = Rect::new(EXP_W - 40.0, 8.0, 28.0, 28.0);
     hits.push(Hit { r: chev, act: Act::Collapse });

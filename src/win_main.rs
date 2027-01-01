@@ -44,6 +44,7 @@ fn hi(lp: LPARAM) -> i32 {
 }
 
 fn main() -> Result<()> {
+    if update::helper_entry() { return Ok(()); }
     #[cfg(feature = "preview-probe")]
     if let Some(result) = app::preview_probe::entry() { return result; }
     if let Some(result) = alarm_visual::cursor_guard_entry() {
@@ -233,6 +234,8 @@ fn main() -> Result<()> {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             a.arm_minute_timer();
+            a.updates.tick(hwnd, &a.cfg);
+            update::started();
             a.check_tasks();
         }
 
@@ -256,28 +259,6 @@ fn main() -> Result<()> {
 
         #[allow(unreachable_code)]
         quit_now(hwnd)
-    }
-}
-
-/// Remove everything we registered and terminate the process immediately.
-/// Result of the background update check (see sys::check_update).
-fn on_update(hwnd: HWND, code: usize) {
-    let cur = env!("CARGO_PKG_VERSION");
-    let latest = sys::LATEST.lock().unwrap().clone();
-    let show = |text: &str, flags: MESSAGEBOX_STYLE| unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), w!("Nock 简体中文版"), flags | MB_SETFOREGROUND) };
-    match code {
-        0 => {
-            show("无法查询上游版本，请检查网络连接。", MB_OK | MB_ICONINFORMATION);
-        }
-        1 => {
-            show(&format!("当前版本为 {cur}，上游暂无更新。"), MB_OK | MB_ICONINFORMATION);
-        }
-        _ => {
-            let q = format!("上游已有 {}，当前汉化版基于 {cur}。\n\n要打开上游发布页查看详情吗？", latest.trim_start_matches('v'));
-            if show(&q, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                sys::open_releases();
-            }
-        }
     }
 }
 
@@ -326,6 +307,25 @@ unsafe extern "system" fn win_event(
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == sys::WM_UPDATE {
+        if let Some(a) = app() {
+            let restart = a.updates.finish(hwnd, &a.cfg);
+            if restart {
+                if !notes::flush() {
+                    if let Some(a) = app() {
+                        if let Some(o) = a.options.as_mut() { o.update_save_failed(); }
+                    }
+                } else if app().is_some_and(|a| a.updates.launch()) {
+                    exit_nock(hwnd);
+                }
+            }
+        }
+        if let Some(a) = app() {
+            if options::visible_window(a).is_some() { options::redraw(a); }
+            a.render();
+        }
+        return LRESULT(0);
+    }
     if msg == notes::WM_OPEN {
         notes::open(hwnd, wp.0 != 0);
         return LRESULT(0);
@@ -460,10 +460,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == sys::WM_EDGE => a.on_edge(),
         m if m == sys::WM_FSCHK => a.on_fullscreen_check(),
         m if m == sys::WM_APPLIST => a.on_app_list(),
-        m if m == sys::WM_UPDATE => {
-            options::update_finished(a);
-            on_update(options::visible_window(a).unwrap_or(hwnd), wp.0);
-        }
         m if m == sys::WM_SEARCH_SVC => {
             options::search_service_finished(a, wp.0);
             on_search_service(options::visible_window(a).unwrap_or(hwnd), wp.0);
@@ -572,9 +568,7 @@ fn open_app_menu(hwnd: HWND) {
         }
         9 => {
             if !notes::prepare_exit() { return; }
-            let layout = app().and_then(|a| a.desktop_on_exit());
-            desktop_layout::close_with_layout(layout, || unsafe { let _ = DestroyWindow(hwnd); });
-            quit_now(hwnd);
+            exit_nock(hwnd);
         }
         _ => {
             if let Some(a) = app() {
@@ -582,6 +576,12 @@ fn open_app_menu(hwnd: HWND) {
             }
         }
     }
+}
+
+fn exit_nock(hwnd: HWND) -> ! {
+    let layout = app().and_then(|a| a.desktop_on_exit());
+    desktop_layout::close_with_layout(layout, || unsafe { let _ = DestroyWindow(hwnd); });
+    quit_now(hwnd)
 }
 
 fn show_tray_menu(notch: &str) -> i32 {

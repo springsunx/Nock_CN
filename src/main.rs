@@ -18,6 +18,10 @@ mod alarm_visual;
 #[cfg(windows)]
 mod background;
 #[cfg(windows)]
+mod download;
+#[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod icon_work;
 #[cfg(windows)]
 mod forms;

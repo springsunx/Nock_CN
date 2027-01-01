@@ -10,8 +10,8 @@ AppName=Nock
 AppVersion={#MyAppVersion}
 AppVerName=Nock {#MyAppVersion}
 AppPublisher=Akhilesh Varute
-AppPublisherURL=https://github.com/Akhilesh-Varute/Nock
-AppSupportURL=https://github.com/Akhilesh-Varute/Nock/issues
+AppPublisherURL=https://github.com/springsunx/Nock_CN
+AppSupportURL=https://github.com/springsunx/Nock_CN/issues
 DefaultDirName={localappdata}\Programs\Nock
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -25,7 +25,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
-CloseApplications=yes
+CloseApplications=no
+AppMutex=Local\NockSingleInstance
 VersionInfoProductName=Nock
 
 [Languages]
@@ -52,25 +53,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\nock.exe"; Description: "Start Nock now"; Flags: nowait postinstall skipifsilent
 
 [Code]
-// Nock has no window to close, so stop it before replacing or removing the file.
-procedure StopNock();
-var
-  rc: Integer;
-begin
-  Exec('taskkill.exe', '/F /IM nock.exe', '', SW_HIDE, ewWaitUntilTerminated, rc);
-end;
-
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  StopNock();
-  Result := '';
-end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    StopNock();
     // also remove the start-with-Windows entry if Nock's own tray menu created it
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Nock');
   end;

@@ -4,6 +4,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/notch.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/version.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -15,16 +16,17 @@ fn main() {
 fn windows_icon() {
     use winresource::VersionInfo;
 
-    // The Cargo package version identifies the upstream base for update checks.
-    const NOCK_CN_VERSION: (u16, u16, u16) = (6, 5, 5);
-    let (major, minor, patch) = NOCK_CN_VERSION;
-    let version = format!("{major}.{minor}.{patch}");
+    #[path = "src/version.rs"]
+    mod cn;
+    let version = cn::VERSION;
+    let parts: Vec<u16> = version.split('.').map(|v| v.parse().unwrap()).collect();
+    let [major, minor, patch]: [u16; 3] = parts.try_into().expect("three version components");
     let version_info = (u64::from(major) << 48) | (u64::from(minor) << 32) | (u64::from(patch) << 16);
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/notch.ico");
     res.set("ProductName", "Nock");
-    res.set("FileVersion", &version);
-    res.set("ProductVersion", &version);
+    res.set("FileVersion", version);
+    res.set("ProductVersion", version);
     res.set_version_info(VersionInfo::FILEVERSION, version_info);
     res.set_version_info(VersionInfo::PRODUCTVERSION, version_info);
     res.set("FileDescription", "Nock - Windows 刘海面板和顶部栏");
