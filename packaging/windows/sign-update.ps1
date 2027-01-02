@@ -61,6 +61,9 @@ try {
         }
         if ($found -and $line.StartsWith('- ')) { $lines += $line.Substring(2).Trim() }
     }
+    $rsVersion = (Get-Item -LiteralPath (Join-Path $Directory 'rs.exe')).VersionInfo.FileVersion
+    if ($rsVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing or invalid rs.exe version.' }
+    $lines += "搜索服务版本 $rsVersion"
     $body = [Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
     if ($body.Length -gt 32000) { throw 'Update notes too large.' }
     $signature = $key.SignData($body, [Security.Cryptography.HashAlgorithmName]::SHA256)

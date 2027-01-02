@@ -87,9 +87,38 @@ struct Release {
     version: String,
     app: Asset,
     search: Asset,
+    search_version: Option<[u16; 3]>,
     setup: Option<Asset>,
     notes: Vec<String>,
 }
+impl Release {
+    fn needs_search(&self, local: &Path) -> bool {
+        if !local.is_file() {
+            return false;
+        }
+        if let Some(target) = self.search_version {
+            if let Some(current) = install::search_version(local) {
+                return target > current;
+            }
+        }
+        // Older manifests have no service version. Also repair unreadable resources.
+        !self.search.matches(local)
+    }
+}
+
+fn search_trailer(lines: &mut std::str::Lines<'_>) -> Outcome<Option<[u16; 3]>> {
+    // Keep the signed v1 layout readable by 6.5.6, which treats the trailer as a note.
+    let Some(v) = lines
+        .clone()
+        .next_back()
+        .and_then(|s| s.strip_prefix("搜索服务版本 "))
+    else {
+        return Ok(None);
+    };
+    lines.next_back();
+    version(v).map(Some).ok_or(VERIFY)
+}
+
 fn signed(data: &[u8], current: &str) -> Outcome<Release> {
     let (signature, body) = data.split_at_checked(64).ok_or(VERIFY)?;
     let digest = download::sha256(body)?;
@@ -131,6 +160,7 @@ fn signed(data: &[u8], current: &str) -> Outcome<Release> {
         version: v.into(),
         app,
         search,
+        search_version: search_trailer(&mut lines)?,
         setup,
         notes: lines
             .filter(|s| !s.trim().is_empty())
@@ -221,7 +251,7 @@ pub struct View {
     pub size: usize,
     pub error: &'static str,
     pub installed: bool,
-    pub service: bool,
+    pub service: Option<String>,
     pub checked: u64,
 }
 impl View {
@@ -230,7 +260,7 @@ impl View {
             self.phase,
             Phase::Available | Phase::Ready | Phase::Downloading | Phase::Error
         ) && !self.version.is_empty()
-            || self.service
+            || self.service.is_some()
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -266,7 +296,7 @@ fn staged(dir: &Path, exe: &Path, installed: bool, r: &Release) -> bool {
     }
     let search = exe.with_file_name("rs.exe");
     r.app.matches(&dir.join("nock.exe"))
-        && (!search.is_file() || r.search.matches(&search) || r.search.matches(&dir.join("rs.exe")))
+        && (!r.needs_search(&search) || r.search.matches(&dir.join("rs.exe")))
 }
 fn run(job: Job, cancel: &Cancellation) -> Outcome<View> {
     let dir = cache()?;
@@ -275,7 +305,7 @@ fn run(job: Job, cancel: &Cancellation) -> Outcome<View> {
     let installed = install::installed(&exe);
     let mut view = View {
         installed,
-        service: install::service_changed(&exe),
+        service: install::service_update(&exe),
         ..View::default()
     };
     if matches!(job.work, Work::Restore(_)) {
@@ -333,7 +363,6 @@ fn run(job: Job, cancel: &Cancellation) -> Outcome<View> {
         view.phase = Phase::Ignored;
         return Ok(view);
     }
-    view.notes = r.notes;
     let search = exe.with_file_name("rs.exe");
     let mut files = vec![];
     if installed {
@@ -349,10 +378,11 @@ fn run(job: Job, cancel: &Cancellation) -> Outcome<View> {
             "nock.exe",
             &r.app,
         ));
-        if search.is_file() && !r.search.matches(&search) {
+        if r.needs_search(&search) {
             files.push(("rs.exe".into(), "rs.exe", &r.search))
         }
     }
+    view.notes = r.notes;
     view.size = files.iter().map(|(_, _, a)| a.size).sum();
     view.phase = Phase::Ready;
     for (name, local, file) in files {
@@ -525,6 +555,16 @@ impl State {
 mod tests {
     use super::*;
     #[test]
+    fn service_version_preserves_v1_notes() {
+        let mut old = "第一条\n第二条".lines();
+        assert_eq!(search_trailer(&mut old), Ok(None));
+        let mut new = "第一条\n第二条\n搜索服务版本 0.10.2".lines();
+        assert_eq!(search_trailer(&mut new), Ok(Some([0, 10, 2])));
+        assert!(old.eq(new));
+        assert!(search_trailer(&mut "搜索服务版本 0.x.1".lines()).is_err());
+    }
+
+    #[test]
     fn stable_cn_tags_and_no_preview_or_path_segments() {
         assert_eq!(release_version("nock-cn-v0.13.0-6.5.5"), Ok("6.5.5"));
         assert_eq!(release_version("v6.10.2"), Ok("6.10.2"));
@@ -554,7 +594,18 @@ mod tests {
         assert!(r
             .app
             .matches(&dir.join(format!("Nock-portable-{}.exe", r.version))));
-        assert!(r.search.matches(&dir.join("rs.exe")));
+        let bundled = dir.join("rs.exe");
+        assert!(r.search.matches(&bundled));
+        let current = install::search_version(&bundled).unwrap();
+        assert_eq!(r.search_version.unwrap_or([0, 1, 0]), current);
+        let mut rebuilt = r.clone();
+        rebuilt.search.hash.clear();
+        rebuilt.search_version = Some(current);
+        assert!(!rebuilt.needs_search(&bundled));
+        rebuilt.search_version = Some([0; 3]);
+        assert!(!rebuilt.needs_search(&bundled));
+        rebuilt.search_version = Some([u16::MAX; 3]);
+        assert!(rebuilt.needs_search(&bundled));
         assert!(!r.notes.is_empty());
         let stage = dir.join(format!(
             "test-{}",

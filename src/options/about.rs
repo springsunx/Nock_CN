@@ -16,7 +16,7 @@ impl Options {
     pub(super) fn about_height(&self, v: Rect) -> f32 {
         let small = v.w < 352.;
         let rows = if small { 6. } else { 3. };
-        let service = if self.about.service {
+        let service = if self.about.service.is_some() {
             if small {
                 68.
             } else {
@@ -187,12 +187,12 @@ impl Options {
             );
         }
         y += 10.;
-        if info.service {
+        if let Some(label) = &info.service {
             let height = if small { 60. } else { 34. };
             g.fill_rrect(Rect::new(x, y, w, height), 9., GROUP);
             g.text(
-                "搜索服务有更新",
-                Rect::new(x + 12., y, w - 20., 30.),
+                label,
+                Rect::new(x + 12., y, w - if small { 20. } else { 116. }, 30.),
                 &f.small,
                 TEXT,
                 Align::Left,

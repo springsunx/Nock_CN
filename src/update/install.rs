@@ -30,22 +30,54 @@ pub(super) fn installed(exe: &Path) -> bool {
             .eq_ignore_ascii_case(&exe.to_string_lossy())
 }
 
-pub(super) fn service_changed(exe: &Path) -> bool {
-    let Some(base) = env::var_os("ProgramFiles") else {
-        return false;
+// Read the fixed file version without starting rs.exe or loading its code.
+pub(super) fn search_version(path: &Path) -> Option<[u16; 3]> {
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_RESOURCE_TYPE_NOT_FOUND},
+        Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+        },
     };
-    let installed = PathBuf::from(base).join("rs-search/rs.exe");
-    let local = exe.with_file_name("rs.exe");
-    if !installed.is_file() || !local.is_file() {
-        return false;
+    let path = HSTRING::from(path.as_os_str());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            // Through 6.5.6, rs 0.1.0 shipped with an icon but no VERSIONINFO.
+            return (GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND).then_some([0, 1, 0]);
+        }
+        if size > 1024 * 1024 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0;
+        if GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0
+            || VerQueryValueW(data.as_ptr().cast(), w!("\\").as_ptr(), &mut ptr, &mut len) == 0
+            || ptr.is_null()
+            || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
+        {
+            return None;
+        }
+        let info = ptr.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        (info.dwSignature == 0xFEEF04BD).then_some([
+            (info.dwFileVersionMS >> 16) as u16,
+            info.dwFileVersionMS as u16,
+            (info.dwFileVersionLS >> 16) as u16,
+        ])
     }
-    let hash = |p: &Path| {
-        p.metadata()
-            .ok()
-            .filter(|m| m.len() <= 64 * 1024 * 1024)
-            .and_then(|_| download::hash(&fs::read(p).ok()?).ok())
-    };
-    matches!((hash(&installed),hash(&local)),(Some(a),Some(b)) if a!=b)
+}
+
+pub(super) fn service_update(exe: &Path) -> Option<String> {
+    let installed = PathBuf::from(env::var_os("ProgramFiles")?).join("rs-search/rs.exe");
+    let current = search_version(&installed)?;
+    let bundled = search_version(&exe.with_file_name("rs.exe"))?;
+    service_label(current, bundled)
+}
+
+fn service_label(current: [u16; 3], bundled: [u16; 3]) -> Option<String> {
+    let [a, b, c] = current;
+    let [x, y, z] = bundled;
+    (bundled > current).then(|| format!("搜索服务 {a}.{b}.{c} → {x}.{y}.{z}"))
 }
 
 pub(super) fn launch(version: &str) -> Outcome<()> {
@@ -183,7 +215,7 @@ pub(super) fn apply_files(
     let search = exe.with_file_name("rs.exe");
     let setup = installed(exe);
     let has_search = search.is_file();
-    let update_search = has_search && !r.search.matches(&search);
+    let update_search = !setup && r.needs_search(&search);
     transaction(
         exe,
         (has_search && (setup || update_search)).then_some(search.as_path()),
@@ -299,6 +331,17 @@ pub fn helper_entry() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_offer_newer_service() {
+        assert!(service_label([0, 1, 0], [0, 1, 0]).is_none());
+        assert!(service_label([1, 0, 0], [0, 9, 9]).is_none());
+        assert_eq!(
+            service_label([0, 9, 12], [0, 10, 0]).as_deref(),
+            Some("搜索服务 0.9.12 → 0.10.0")
+        );
+        assert_eq!(search_version(Path::new("missing-rs-test-file.exe")), None);
+    }
+
     #[test]
     fn failed_second_file_rolls_back_without_touching_notes() {
         let d = env::temp_dir().join(format!(

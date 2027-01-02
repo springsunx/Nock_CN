@@ -1290,7 +1290,7 @@ fn activate(app: &mut App, hit: Hit) {
 }
 
 pub(crate) fn search_service_finished(app: &mut App, wp: usize) {
-    if wp & 0xff == 0 { app.updates.view.service = false; app.render(); }
+    if wp & 0xff == 0 { app.updates.view.service = None; app.render(); }
     let uninstall = (wp >> 8) != 0;
     let status = match (wp & 0xff, uninstall) {
         (0, false) => "搜索服务已安装并启动",
