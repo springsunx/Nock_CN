@@ -710,6 +710,13 @@ const LYRICS_CHOICE_X: f32 = 96.0;
 const LYRICS_LABEL_W: f32 = 28.0;
 const LYRICS_ARROW_W: f32 = 22.0;
 
+fn open_arrow(g: &Gfx, x: f32, y: f32, size: f32, color: Color) {
+    let tip = (x + size, y - size);
+    for start in [(x - size, y + size), (x - size, y - size), (x + size, y + size)] {
+        g.line(start, tip, (size * 0.28).max(1.4), color);
+    }
+}
+
 fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let g = &a.gfx;
     let f = &g.fonts;
@@ -758,7 +765,25 @@ fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
         None if m.artist.is_empty() => &m.album,
         None => &m.artist,
     };
-    g.text(&m.app, Rect::new(tx, 18.0, tw, 19.0), &f.media_meta, Color::rgb(160, 165, 176).fade(ca), Align::Left);
+    let mut name = Rect::new(tx, 18.0, tw, 19.0);
+    let mut name_color = Color::rgb(160, 165, 176);
+    if m.has_session && !m.source_app_id.is_empty() {
+        let art_act = Act::OpenCover(m.source_gen);
+        let name_act = Act::OpenSource(m.source_gen);
+        hits.push(Hit { r: cover, act: art_act });
+        if hot(a, art_act) && loading.is_none() {
+            g.fill_rrect(cover, 12.0, BLACK.fade(0.45 * ca));
+            open_arrow(g, cover.cx(), cover.cy(), 9.0, T1.fade(ca));
+        }
+        let width = (g.text_width(&m.app, &f.media_meta).ceil() + 18.0).min(tw);
+        hits.push(Hit { r: Rect::new(tx, name.y, width, name.h), act: name_act });
+        if hot(a, name_act) {
+            name_color = T1;
+            name.w = width - 16.0;
+            open_arrow(g, tx + width - 8.0, name.cy(), 3.5, name_color.fade(ca));
+        }
+    }
+    g.text(&m.app, name, &f.media_meta, name_color.fade(ca), Align::Left);
     g.text(title, Rect::new(tx, 38.0, tw, 29.0), &f.panel_title, T1.fade(ca), Align::Left);
     g.text(sub, Rect::new(tx, 69.0, 430.0, 21.0), &f.body,
         (if loading.is_some() { accent } else { Color::rgb(187, 188, 194) }).fade(ca), Align::Left);

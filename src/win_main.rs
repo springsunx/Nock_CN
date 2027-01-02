@@ -437,6 +437,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m == app::WM_PREVIEW_CLOSE => a.dismiss_image(HWND(wp.0 as *mut _)),
         m if m == app::WM_FRAME => a.on_frame(),
         m if m == media::WM_MEDIA => a.on_media(),
+        m if m == app::WM_MEDIA_TAB => a.on_media_tab(),
         m if m == lyrics::WM_READY => a.on_lyrics_ready(),
         m if m == player_volume::WM_PLAYER_VOLUME => a.on_player_volume(),
         m if m == notice::sources::WM_NOTICE => a.on_system_notice(),

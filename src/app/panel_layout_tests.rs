@@ -110,7 +110,8 @@ fn cover_color_follows_playback_on_black_notch_and_media_controls() {
             a.sw = Spring::new(w);
             a.sh = Spring::new(h);
             a.gfx.begin(w as i32, h as i32).unwrap();
-            crate::ui::draw(a, w, h, &mut Vec::new());
+            let mut hits = Vec::new();
+            crate::ui::draw(a, w, h, &mut hits);
             a.gfx.end().unwrap();
             let (stride, _, pixels) = a.gfx.snapshot();
             let pixel = |x: i32, y: i32| {
@@ -132,7 +133,9 @@ fn cover_color_follows_playback_on_black_notch_and_media_controls() {
             if expanded {
                 let top = crate::ui::CONTENT_Y as i32;
                 color_at(100, top + 129); // seek
-                color_at(284, top + 170); // play/pause
+                let play = hits.iter().find(|hit| hit.act == Act::PlayPause).unwrap().r;
+                // Sample the button fill clear of the antialiased glyph.
+                color_at(play.cx() as i32 - 16, play.cy() as i32);
                 // Sample the tinted capsule outside the text bounds.
                 let tint = [expected.2, expected.1, expected.0]
                     .map(|v| (v * 0.17 * 255.).round() as u8);
@@ -144,7 +147,8 @@ fn cover_color_follows_playback_on_black_notch_and_media_controls() {
                 assert_eq!(pixel(34, 5), [0, 0, 0, 255]);
                 color_at(right + 9, h as i32 / 2);
                 if a.mstate.playing {
-                    color_at(right - 29, h as i32 / 2);
+                    // The equaliser ends before the optional notes button.
+                    color_at(right - a.notes_space() as i32 - 29, h as i32 / 2);
                 }
             }
         }

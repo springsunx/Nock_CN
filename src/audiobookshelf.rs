@@ -1,4 +1,4 @@
-//! Match the Windows media session to the selected Audiobookshelf player.
+//! Browser tab and Audiobookshelf controls for Windows media sessions.
 
 use windows::core::{BOOL, Interface};
 use windows::Win32::Foundation::{HWND, LPARAM};
@@ -48,16 +48,13 @@ pub(crate) fn browser_exe(source: &str) -> Option<&'static str> {
     match source.strip_suffix(".exe").unwrap_or(&source) {
         "chrome" => Some("chrome.exe"),
         "msedge" | "edge" => Some("msedge.exe"),
-        "firefox" => Some("firefox.exe"),
+        "firefox" | "308046b0af4a39cb" => Some("firefox.exe"),
+        id if id.starts_with("mozilla.firefox.") => Some("firefox.exe"),
         _ => None,
     }
 }
 
-pub(crate) fn find_player(source: &str, media_title: &str) -> Option<Player> {
-    let browser = browser_exe(source)?;
-    if media_title.is_empty() {
-        return None;
-    }
+fn browser_windows(browser: &str) -> Vec<HWND> {
     let mut windows = Vec::<HWND>::new();
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         let mut class = [0u16; 32];
@@ -73,6 +70,15 @@ pub(crate) fn find_player(source: &str, media_title: &str) -> Option<Player> {
         let _ = EnumWindows(Some(collect), LPARAM(&mut windows as *mut _ as isize));
     }
 
+    windows.retain(|&hwnd| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        crate::sys::process_matches_source(pid, browser)
+    });
+    windows
+}
+
+fn browser_automation() -> Option<IUIAutomation> {
     let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.ok()?;
     if let Ok(options) = automation.cast::<IUIAutomation2>() {
         unsafe {
@@ -81,14 +87,67 @@ pub(crate) fn find_player(source: &str, media_title: &str) -> Option<Player> {
             let _ = options.SetTransactionTimeout(400);
         }
     }
+    Some(automation)
+}
+
+pub(crate) fn select_media_tab(source: &str, title: &str, current: impl Fn() -> bool) -> Option<HWND> {
+    let browser = if source.contains(['/', '\\']) { source } else { browser_exe(source)? };
+    let title = title.trim().to_lowercase();
+    if title.is_empty() || !current() { return None; }
+    let automation = browser_automation()?;
+    // Stop at document boundaries so tabs implemented inside websites never qualify.
+    let tab = role(&automation, UIA_TabItemControlTypeId)?;
+    let document = role(&automation, UIA_DocumentControlTypeId)?;
+    unsafe {
+        let filter = automation.CreateOrCondition(&tab, &document).ok()?;
+        let walker = automation.CreateTreeWalker(&filter).ok()?;
+        let mut found = None;
+        for hwnd in browser_windows(browser) {
+            if !current() { return None; }
+            let root = automation.ElementFromHandle(hwnd).ok()?;
+            let mut item = walker.GetFirstChildElement(&root);
+            loop {
+                // A successful null COM pointer marks the end. A provider failure
+                // leaves the scan incomplete, so uniqueness cannot be established.
+                let element = match item {
+                    Ok(element) => element,
+                    Err(e) if e.code() == windows::core::Error::empty().code() => break,
+                    Err(_) => return None,
+                };
+                if !current() { return None; }
+                if element.CurrentControlType().ok()? == UIA_TabItemControlTypeId
+                    && crate::sys::media_title_matches(&element.CurrentName().ok()?.to_string(), &title)
+                {
+                    if found.is_some() { return None; }
+                    found = Some((hwnd, element.clone()));
+                }
+                item = walker.GetNextSiblingElement(&element);
+            }
+        }
+        let (hwnd, element) = found?;
+        let selection = element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+            UIA_SelectionItemPatternId).ok()?;
+        if !crate::sys::media_title_matches(&element.CurrentName().ok()?.to_string(), &title) {
+            return None;
+        }
+        let selected = selection.CurrentIsSelected().ok()?.as_bool();
+        if !current() { return None; }
+        if !selected {
+            selection.Select().ok()?;
+        }
+        Some(hwnd)
+    }
+}
+
+pub(crate) fn find_player(source: &str, media_title: &str) -> Option<Player> {
+    let browser = browser_exe(source)?;
+    if media_title.is_empty() {
+        return None;
+    }
+    let automation = browser_automation()?;
     let document = role(&automation, UIA_DocumentControlTypeId)?;
     let mut found = None;
-    for hwnd in windows {
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if !crate::sys::process_matches_source(pid, browser) {
-            continue;
-        }
+    for hwnd in browser_windows(browser) {
         let Ok(root) = (unsafe { automation.ElementFromHandle(hwnd) }) else { continue };
         let Ok(documents) = (unsafe { root.FindAll(TreeScope_Descendants, &document) }) else { continue };
         for i in 0..unsafe { documents.Length() }.unwrap_or_default() {

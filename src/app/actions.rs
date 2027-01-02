@@ -6,6 +6,7 @@ impl App {
         match act {
             Act::PrevSource | Act::NextSource => {
                 if self.mstate.source_count > 1 {
+                    self.pending_media_tab = None;
                     let _ = self.media.tx.send(Cmd::SwitchSource {
                         forward: act == Act::NextSource,
                     });
@@ -19,6 +20,7 @@ impl App {
                 });
             }
             Act::Prev | Act::Next => {
+                self.pending_media_tab = None;
                 let forward = act == Act::Next;
                 self.begin_skip(forward);
                 let command = if self.mstate.audiobook.is_some() {

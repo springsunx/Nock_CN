@@ -232,6 +232,111 @@ pub(crate) fn process_matches_source(pid: u32, source: &str) -> bool {
     }
 }
 
+pub(crate) fn media_title_matches(caption: &str, lowercase_title: &str) -> bool {
+    if lowercase_title.is_empty() { return false; }
+    let name = caption.to_lowercase();
+    name.match_indices(lowercase_title).any(|(start, _)| {
+        let end = start + lowercase_title.len();
+        !name[..start].ends_with(char::is_alphanumeric)
+            && !name[end..].starts_with(char::is_alphanumeric)
+    })
+}
+
+#[test]
+fn media_titles_allow_site_suffixes_but_not_partial_words() {
+    assert!(media_title_matches("正在播放：夜曲 - 哔哩哔哩", "夜曲"));
+    assert!(media_title_matches("(3) Track Name - YouTube", "track name"));
+    assert!(!media_title_matches("夜曲合集", "夜曲"));
+    assert!(!media_title_matches("Songbook", "song"));
+    assert!(!media_title_matches("首页", ""));
+}
+
+// A session identifies an application, not necessarily a single window.
+// Require a unique best match instead of relying on enumeration order.
+fn player_candidate<T: Copy>(windows: &[(T, String, bool)], title: &str) -> Option<T> {
+    let title = title.trim().to_lowercase();
+    let mut best = None;
+    let mut result = None;
+    for (window, caption, visible) in windows {
+        let rank = (media_title_matches(caption, &title), *visible);
+        if best < Some(rank) {
+            best = Some(rank);
+            result = Some(*window);
+        } else if best == Some(rank) {
+            result = None;
+        }
+    }
+    result
+}
+
+pub(crate) fn activate_player(source: &str, title: &str, preferred: Option<HWND>) -> bool {
+    if source.is_empty() { return false; }
+    let source = if source.eq_ignore_ascii_case("edge") { "msedge.exe" } else { source };
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 == 0
+            && (ex & WS_EX_APPWINDOW.0 != 0 || GetWindow(hwnd, GW_OWNER).is_err())
+        {
+            (*(data.0 as *mut Vec<HWND>)).push(hwnd);
+        }
+        true.into()
+    }
+    let mut windows = Vec::<HWND>::new();
+    let mut candidates = Vec::new();
+    let mut processes = HashMap::new();
+    unsafe {
+        let data = LPARAM(&mut windows as *mut _ as isize);
+        if let Some(hwnd) = preferred {
+            let _ = collect(hwnd, data);
+        } else if EnumWindows(Some(collect), data).is_err() {
+            return false;
+        }
+        for hwnd in windows {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == std::process::id() || !*processes.entry(pid).or_insert_with(|| process_matches_source(pid, source)) {
+                continue;
+            }
+            let visible = IsWindowVisible(hwnd).as_bool();
+            // Tray players may hide their main window. Never expose hidden helper popups.
+            if !visible && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_SYSMENU.0 == 0 {
+                continue;
+            }
+            let mut buf = [0u16; 1024];
+            let len = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+            if len > 0 {
+                candidates.push(((hwnd, pid), String::from_utf16_lossy(&buf[..len]), visible));
+            }
+        }
+        let Some((hwnd, pid)) = player_candidate(&candidates, title) else { return false };
+        let mut current = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut current));
+        if current != pid { return false; }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd
+    }
+}
+
+#[test]
+fn player_window_requires_a_unique_best_match() {
+    let windows = [
+        (1, "播放器".into(), false),
+        (2, "首页 - 浏览器".into(), true),
+        (3, "曲名 - 浏览器".into(), true),
+        (4, "曲名 - 第二个窗口".into(), true),
+    ];
+    assert_eq!(player_candidate(&windows[..0], ""), None);
+    assert_eq!(player_candidate(&windows[..1], ""), Some(1));
+    assert_eq!(player_candidate(&windows[..2], ""), Some(2));
+    assert_eq!(player_candidate(&windows[..3], "未知"), None);
+    assert_eq!(player_candidate(&windows[..3], "曲名"), Some(3));
+    assert_eq!(player_candidate(&windows, "曲名"), None);
+}
+
 fn desktop_source_matches(source: &str, image: &str) -> bool {
     let normalize = |path: &str| {
         let path = path.strip_prefix(r"\\?\").unwrap_or(path);

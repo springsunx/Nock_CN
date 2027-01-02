@@ -114,6 +114,7 @@ pub const WM_ICONS_READY: u32 = icon_jobs::WM_READY;
 pub const WM_PREVIEW_READY: u32 = preview_input::WM_READY;
 pub const WM_RICH_CLIPBOARD: u32 = capture::WM_RICH_READY;
 pub const WM_OCR_READY: u32 = WM_APP + 59;
+pub const WM_MEDIA_TAB: u32 = WM_APP + 61;
 pub const WM_PICTURE_PASTE: u32 = capture::WM_PASTE_READY;
 pub const WM_CONTROLS_READY: u32 = controls::WM_READY;
 pub const WM_PREVIEW_CLOSE: u32 = WM_APP + 39;
@@ -308,6 +309,8 @@ pub enum Act {
     Tab(Page),
     PrevSource,
     NextSource,
+    OpenCover(u64),
+    OpenSource(u64),
     Prev,
     PlayPause,
     Next,
@@ -599,6 +602,7 @@ pub struct App {
     // media
     pub media: media::Handle,
     pub mstate: MediaState,
+    pending_media_tab: Option<Arc<std::sync::OnceLock<Option<isize>>>>,
     media_caption: std::cell::OnceCell<(String, f32, f32)>,
     media_time_measure: std::cell::Cell<(&'static str, f32)>,
     pub(crate) lyrics: crate::lyrics::Lyrics,
@@ -882,6 +886,7 @@ impl App {
             tracking: false,
             media: media::start(hwnd.0 as isize),
             mstate: MediaState::default(),
+            pending_media_tab: None,
             media_caption: Default::default(),
             media_time_measure: Default::default(),
             lyrics: crate::lyrics::Lyrics::default(),
@@ -1827,6 +1832,7 @@ impl App {
         }
         if !on {self.clock.editing=None;}
         self.expanded = on;
+        if !on { self.pending_media_tab = None; }
         self.cancel_panel_tip();
         if on && !self.page.visible(self.cfg.hidden_tabs) {
             self.page = self.first_visible_page();
@@ -2405,6 +2411,7 @@ impl App {
                 }
             } else {
                 let detail = match act {
+                    Act::OpenCover(_) | Act::OpenSource(_) => Some(format!("打开{}", self.mstate.app)),
                     Act::Player(slot) => self.players.order.get(slot).and_then(|&i| self.apps.get(i)).map(|e| e.name.clone()),
                     Act::PlayerPick(i) => self.apps.get(i).map(|e| e.name.clone()),
                     _ => self.control_tip(act),
@@ -2476,6 +2483,7 @@ impl App {
             Some(act @ Act::Tab(page)) if self.expanded && self.control_shortcut(act).is_some() => Some(crate::ui::tab_label(page)),
             Some(act) if self.expanded && self.page == Page::Media => match act {
                 Act::PrevSource => Some("上一个播放源"),
+                Act::OpenCover(_) | Act::OpenSource(_) => Some("打开当前播放器"),
                 Act::NextSource => Some("下一个播放源"),
                 Act::Prev if self.mstate.audiobook.is_some() => Some("上一项"),
                 Act::Next if self.mstate.audiobook.is_some() => Some("下一项"),
@@ -3068,6 +3076,7 @@ impl App {
         }
         self.close_preview();
         self.prev_page = self.page;
+        self.pending_media_tab = None;
         self.page = p;
         self.page_t = if self.expanded { 0.0 } else { 1.0 };
         if p == Page::Usage {self.usage.summary(crate::cal::now().0/86400);}
@@ -3142,6 +3151,16 @@ impl App {
                 if p == Page::Shelf || (p == Page::Clipboard && self.cfg.panel_preview) {
                     self.focus_panel();
                 }
+            }
+            Act::OpenCover(gen) | Act::OpenSource(gen) => {
+                let m = &self.mstate;
+                if !m.has_session || m.source_gen != gen { return; }
+                #[cfg(feature = "media")]
+                if crate::audiobookshelf::browser_exe(&m.source_app_id).is_some() {
+                    self.find_media_tab();
+                    return;
+                }
+                self.open_player_window(None);
             }
             Act::PrevSource | Act::NextSource | Act::PlayPause | Act::Prev | Act::Next | Act::JumpBackward | Act::JumpForward | Act::Seek | Act::SeekUnavailable | Act::MediaVolume | Act::MediaMute => self.media_action(act, x),
             Act::Quick(i) => match i {
@@ -3929,6 +3948,58 @@ impl App {
         self.skip.as_ref().filter(|s| s.t0.elapsed().as_secs_f32() <= 4.0)
     }
 
+    #[cfg(feature = "media")]
+    fn find_media_tab(&mut self) {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        let track = self.mstate.track_gen;
+        if self.pending_media_tab.is_some() { return; }
+        // Dropping the panel's request cancels the scan, even if the same track is reopened.
+        let request = Arc::downgrade(self.pending_media_tab.insert(Arc::default()));
+        let source = self.mstate.source_app_id.clone();
+        let title = self.mstate.title.clone();
+        let state = self.media.state.clone();
+        let hwnd = self.hwnd.0 as isize;
+        let started = Instant::now();
+        std::thread::spawn(move || unsafe {
+            let current = || {
+                if request.strong_count() == 0 || started.elapsed().as_secs() >= 2 { return false; }
+                let m = state.lock().unwrap();
+                m.has_session && m.track_gen == track && m.source_app_id == source
+            };
+            let target = if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+                let result = crate::audiobookshelf::select_media_tab(&source, &title, current);
+                CoUninitialize();
+                result
+            } else { None };
+            if let Some(result) = request.upgrade() {
+                let _ = result.set(target.map(|h| h.0 as isize));
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_MEDIA_TAB, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    pub(crate) fn on_media_tab(&mut self) {
+        let Some(&target) = self.pending_media_tab.as_ref().and_then(|r| r.get()) else { return };
+        self.pending_media_tab = None;
+        if self.expanded && self.page == Page::Media && self.mstate.has_session
+            && self.media.state.lock().unwrap().track_gen == self.mstate.track_gen
+        {
+            self.open_player_window(target.map(|h| HWND(h as *mut _)));
+        }
+    }
+
+    fn open_player_window(&mut self, target: Option<HWND>) {
+        if sys::activate_player(&self.mstate.source_app_id, &self.mstate.title, target) {
+            self.pinned = false;
+            self.set_expanded(false);
+        } else {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                self.show_panel_tip("无法打开当前播放器", cursor.x, cursor.y + (18.0 * self.scale) as i32);
+            }
+        }
+    }
+
     pub fn on_media(&mut self) {
         let st = self.media.state.lock().unwrap().clone();
         self.apply_media_state(st);
@@ -3942,7 +4013,13 @@ impl App {
         }
         let player_changed = self.mstate.source_app_id != st.source_app_id;
         let source_changed = self.mstate.source_gen != st.source_gen || player_changed;
+        if source_changed || self.mstate.track_gen != st.track_gen {
+            self.pending_media_tab = None;
+        }
         if source_changed {
+            if matches!(self.hot, Some(Act::OpenCover(_) | Act::OpenSource(_))) {
+                self.cancel_panel_tip();
+            }
             self.skip = None;
         }
         if self.mstate.track_gen != st.track_gen && matches!(self.drag, Some(Drag::Seek { .. })) {
@@ -6862,13 +6939,24 @@ mod preview {
         app.sh = Spring::new(EXP_H);
         app.mstate.has_session = true;
         app.mstate.title = "同名曲目".into();
+        app.mstate.app = "测试播放器".into();
+        app.mstate.source_app_id = "nock-test-player.exe".into();
         app.mstate.source_count = 3;
         app.mstate.source_gen = 7;
         app.render();
+        for act in [Act::OpenCover(7), Act::OpenSource(7)] {
+            let r = app.rect_of(act).unwrap();
+            assert_eq!(app.hit_at(r.cx(), r.cy()), Some(act));
+            app.hot = Some(act);
+            assert_eq!(app.panel_tip_text(), Some("打开当前播放器"));
+            app.render();
+        }
         for (act, direction) in [(Act::NextSource, true), (Act::PrevSource, false)] {
+            let request = Arc::downgrade(app.pending_media_tab.insert(Arc::default()));
             let r = app.rect_of(act).unwrap();
             app.on_lbutton_down(r.cx() as i32, r.cy() as i32);
             app.on_lbutton_up(r.cx() as i32, r.cy() as i32);
+            assert!(request.upgrade().is_none());
             assert!(matches!(rx.try_recv(), Ok(Cmd::SwitchSource { forward }) if forward == direction));
             assert!(app.skip.is_none() && rx.try_recv().is_err());
         }
@@ -6878,12 +6966,24 @@ mod preview {
         next.source_gen += 1;
         next.track_gen += 1;
         next.source_count = 1;
+        app.pending_media_tab = Some(Arc::default());
         app.apply_media_state(next);
+        assert!(app.pending_media_tab.is_none());
         assert!(app.skip.is_none());
+        app.render();
+        assert!(app.rect_of(Act::OpenCover(7)).is_none());
+        assert!(app.rect_of(Act::OpenSource(8)).is_some());
+        app.do_act(Act::OpenCover(7), 0.);
+        assert!(app.expanded && rx.try_recv().is_err());
         app.do_act(Act::PrevSource, 0.);
         app.do_act(Act::PlayPause, 0.);
         assert!(matches!(rx.try_recv(), Ok(Cmd::SetPlaying { source_gen: 8, play: true, .. })));
         assert!(rx.try_recv().is_err());
+        app.pending_media_tab = Some(Arc::default());
+        app.on_media_tab(); // A stale notification cannot consume an unfinished request.
+        assert!(app.pending_media_tab.is_some());
+        app.set_expanded(false);
+        assert!(app.pending_media_tab.is_none());
     }
 
     #[test]
