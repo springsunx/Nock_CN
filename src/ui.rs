@@ -1755,8 +1755,9 @@ fn page_apps_all(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let small = a.cfg.app_small_icons;
     let (cols, _) = a.app_grid_shape();
     let (tw, th, row_gap) = if small { (64.0, 47.0, 5.0) } else { (86.0, 70.0, 6.0) };
-    let gap = (PANEL_W - cols as f32 * tw) / (cols as f32 - 1.0);
-    let viewport = Rect::new(PANEL_X, APP_GRID_Y, PANEL_W - 18.0, PANEL_BODY_END - APP_GRID_Y);
+    // The scrollbar already sits in the right margin, outside the grid.
+    let viewport = Rect::new(PANEL_X, APP_GRID_Y, PANEL_W, PANEL_BODY_END - APP_GRID_Y);
+    let gap = (viewport.w - cols as f32 * tw) / (cols as f32 - 1.0);
     let max_scroll = app_all_scroll_max(a);
     let scroll = a.app_all_scroll.clamp(0.0, max_scroll);
     let mut y = APP_GRID_Y - scroll;
